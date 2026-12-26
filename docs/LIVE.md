@@ -7,16 +7,22 @@ the first start asks for your consent.
 
 ## Starting and ending
 
-- **Start:** click **Live** in the menu bar, press ⌃⌥L, or say "Hey Aether"
-  while wake listening is on. "Hey Aether, open my Downloads" starts Live and
-  runs that request. Only the `speech` and `porcupine` wake engines start Live.
+- **Start:** choose **Start Live** in the menu bar, press ⌃⌥L, or say "Hey Aether"
+  while wake listening is on. Only the `speech` and `porcupine` wake engines start
+  Live. With `speech`, "Hey Aether, open my Downloads" starts Live and runs that
+  request. With `porcupine`, say the request once Live is on.
+- **You can see that it is on:** the menu bar icon is a filled waveform, and the HUD
+  shows what Live is doing (Connecting, Listening, Hearing you, Thinking, Speaking or
+  Working) and where your voice and screen go, for example "Mic and screen → OpenAI"
+  or "Stays on this Mac".
 - **Interrupt:** talk over it and it stops speaking.
 - **Stop the work:** say "stop". This is the same STOP as everywhere in
   Aether: it halts every run, fleet agent and talk. Live stays on.
   After a STOP, new requests wait up to 15 seconds for the stopped work to wind
   down.
-- **End:** say "that's all", "goodbye" or "stop listening", or click Live
-  again. The STOP button, ⌃⇧S and Escape twice stop the work and end Live.
+- **End:** say "that's all", "goodbye" or "stop listening", press ⌃⌥L again, or
+  choose **Stop Live** in the menu bar. The STOP button, ⌃⇧S and Escape twice
+  stop the work and end Live.
 - With nothing said and nothing running, it ends by itself after 2 minutes.
 
 Ending Live does not stop a task that is running. It finishes, and its result
@@ -26,6 +32,11 @@ panel and needs a click.
 One Live session can be on at a time, and one task can run at a time in it.
 Tasks go through the same policy checks, confirmations, audit log and limit
 on concurrent runs as any other run.
+
+Push-to-talk (⌃Space) and the wake word are off while Live is on. While you use talk
+mode, dictation or a spoken quick skill, or record a meeting, Live does not hear
+anything, and it listens again afterwards. A recording longer than the idle time ends
+Live.
 
 ## The two brains
 
@@ -89,7 +100,8 @@ send `{"accept": false}` to `POST /live/consent`.
 ## Confirmations by voice
 
 When a task needs a yes, Aether reads the confirmation out loud and shows its
-panel. After it has finished reading, say "yes" or "no", or click. Only a whole
+panel. The same goes for a draft, such as a calendar event, which is approved as shown.
+After it has finished reading, say "yes" or "no", or click. Only a whole
 "yes" or "no" counts ("go ahead", "nope" and so on work too). "Yes, but change
 the title" is a normal turn, and the confirmation keeps waiting. The model
 cannot answer a confirmation.
@@ -105,6 +117,9 @@ These always need a click, at both levels: anything that spends money,
 anything whose content looks like a prompt injection, tools that Aether wants to
 write for itself, and confirmations about sending private data out after reading
 untrusted content.
+
+For those, Aether says "This one needs a click." A draft that needs a click is only
+shown, not read out.
 
 The microphone hears everybody in the room. If that worries you, use `safe`.
 
@@ -150,6 +165,7 @@ The realtime brain also uses `voice.realtime_model` and
   take a few seconds. If a task takes longer than that to wind down, replies
   from the pipeline brain stay silent until it has, or until Aether gives up on
   it.
+- A task that Live started does not show its steps in the HUD, only its result.
 - Groq's speech has to arrive as 16-bit WAV. A sentence in another format is
   shown but not spoken, and the sidecar log says so.
 
