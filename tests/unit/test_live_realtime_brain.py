@@ -25,6 +25,8 @@ class Server(FakeWS):
     def __init__(self) -> None:
         super().__init__()
         self.events: asyncio.Queue[str | None] = asyncio.Queue()
+        self.answered = 0          # requests for a response, created or refused
+        self.echoes = True         # a response carries the metadata of its request
 
     async def __anext__(self) -> str:
         event = await self.events.get()
@@ -51,8 +53,20 @@ class Server(FakeWS):
     def heard(self, item: str, text: str) -> None:
         self.push("conversation.item.input_audio_transcription.completed", item_id=item, transcript=text)
 
+    def _next_request(self) -> dict:
+        requests = [m for m in self.sent if m["type"] == "response.create"][self.answered:]
+        self.answered += bool(requests)
+        return requests[0] if requests else {}
+
     def created(self, response: str) -> None:
-        self.push("response.created", response={"id": response, "status": "in_progress"})
+        metadata = self._next_request().get("response", {}).get("metadata") if self.echoes else None
+        self.push("response.created",
+                  response={"id": response, "status": "in_progress", "metadata": metadata})
+
+    def refuse(self, message: str, code: str, *, named: bool = True) -> None:
+        """Answer the oldest request with an error, which may or may not say which it was."""
+        event_id = self._next_request().get("event_id")
+        self.error(message, code, event_id if named else None)
 
     def audio(self, response: str, item: str, ms: int = 100) -> None:
         self.push("response.output_audio.delta", response_id=response, item_id=item,
@@ -346,8 +360,10 @@ def test_new_reply_cancels_the_old_and_drops_the_rest_of_it() -> None:
     assert play(scenario).sink.log == [("audio", MS, "a2"), ("done",)]
 
 
-def test_reply_replaced_before_it_was_created() -> None:
+@pytest.mark.parametrize("echoes", [True, False])
+def test_reply_replaced_before_it_was_created(echoes) -> None:
     async def scenario(rig, server) -> None:
+        server.echoes = echoes
         await rig.brain.respond()
         await rig.brain.interrupt(None, 0)
         await rig.brain.respond()
@@ -469,6 +485,7 @@ def test_interrupt_of_an_earlier_item_of_the_same_reply_cuts_it() -> None:
         server.audio("r1", "a1", 500)
         server.call("r1", "c1", "do_task", '{"goal": "x"}')
         server.done("r1")
+        await settle()
         server.created("r2")
         await settle()
         await rig.brain.interrupt("a1", 200)
@@ -552,6 +569,26 @@ def test_the_model_is_told_when_the_screen_could_not_be_attached(tmp_path) -> No
     assert play(scenario).server.outputs() == {"c1": "The screen could not be captured."}
 
 
+def test_calls_of_an_incomplete_response_do_not_run() -> None:
+    async def scenario(rig, server) -> None:
+        await rig.reply("r1")
+        server.call("r1", "c1", "do_task", '{"goal": "delete')
+        server.done("r1", "incomplete", status_details={"reason": "max_output_tokens"})
+
+    rig = play(scenario)
+    assert [entry[0] for entry in rig.sink.log] == ["transcript", "done"]
+    assert rig.server.kinds() == ["response.create"]
+
+
+def test_incomplete_speech_still_ends_the_reply() -> None:
+    async def scenario(rig, server) -> None:
+        await rig.reply("r1")
+        server.audio("r1", "a1", 1)
+        server.done("r1", "incomplete")
+
+    assert play(scenario).sink.log == [("audio", MS, "a1"), ("done",)]
+
+
 def test_calls_of_a_cancelled_response_do_not_run() -> None:
     async def scenario(rig, server) -> None:
         await rig.reply("r1")
@@ -623,7 +660,7 @@ def test_expected_errors_are_not_warned_about(caplog) -> None:
 def test_refused_request_ends_its_reply_and_the_next_one_works() -> None:
     async def scenario(rig, server) -> None:
         await rig.brain.respond()
-        server.error("Too many requests.", "rate_limited", event_id=server.sent[-1]["event_id"])
+        server.refuse("Too many requests.", "rate_limited")
         await settle()
         assert [entry[0] for entry in rig.sink.log] == ["transcript", "done"]
         await rig.reply("r2")
@@ -631,6 +668,34 @@ def test_refused_request_ends_its_reply_and_the_next_one_works() -> None:
         server.done("r2")
 
     assert play(scenario).sink.log[2:] == [("audio", MS, "a2"), ("done",)]
+
+
+def test_refusal_that_names_no_request_costs_only_that_reply() -> None:
+    async def scenario(rig, server) -> None:
+        await rig.brain.respond()
+        server.refuse("Something went wrong.", "odd", named=False)
+        for n in (1, 2):
+            server.started(f"u{n}")
+            server.committed(f"u{n}")
+            await settle()
+            await rig.reply(f"r{n}")
+            server.audio(f"r{n}", f"a{n}", 1)
+            server.done(f"r{n}")
+            await settle()
+
+    rig = play(scenario)
+    assert rig.sink.of("audio") == [(MS, "a1"), (MS, "a2")] and len(rig.sink.of("done")) == 2
+    assert rig.server.kinds().count("response.cancel") == 1     # the refused one, for all we know
+
+
+def test_failure_to_take_in_an_event_is_logged(caplog) -> None:
+    async def scenario(rig, server) -> None:
+        server.push("response.created")     # without the response
+        server.started("u1")
+
+    with caplog.at_level("WARNING"):
+        assert play(scenario).sink.log == [("speech_start",)]
+    assert caplog.records[0].exc_info
 
 
 def test_session_never_confirmed_is_an_error() -> None:
@@ -659,8 +724,8 @@ def test_request_refused_while_the_old_response_ends_is_sent_again() -> None:
     async def scenario(rig, server) -> None:
         await rig.reply("r1")
         await rig.brain.respond()
-        server.error("Conversation already has an active response",
-                     "conversation_already_has_active_response")
+        server.refuse("Conversation already has an active response",
+                      "conversation_already_has_active_response")
         await settle()
         assert server.kinds().count("response.create") == 2
         server.done("r1", "cancelled")
@@ -725,8 +790,9 @@ def test_close_from_inside_any_report(method) -> None:
     assert play(scenario).server.closed and closed == [method]
 
 
-def test_closed_while_connecting(monkeypatch) -> None:
-    async def main() -> Server:
+def connect_slowly(monkeypatch, scenario) -> tuple[Server, Sink]:
+    """Run ``scenario(brain)`` while the brain is still connecting, then let it connect."""
+    async def main() -> tuple[Server, Sink]:
         server, sink, gate = Server(), Sink(), asyncio.Event()
 
         async def connect(*args, **kwargs) -> Server:
@@ -737,13 +803,35 @@ def test_closed_while_connecting(monkeypatch) -> None:
         brain = RealtimeBrain(rt.RealtimeConfig(api_key="k"))
         starting = asyncio.create_task(brain.start(sink))
         await settle()
-        await brain.close()
+        await scenario(brain)
+        assert not sink.log
         gate.set()
         await starting
-        assert not sink.log
-        return server
+        await settle()
+        await brain.close()
+        return server, sink
 
-    assert asyncio.run(main()).closed
+    return asyncio.run(main())
+
+
+def test_closed_while_connecting(monkeypatch) -> None:
+    async def scenario(brain) -> None:
+        await brain.user_text("hello")
+        await brain.close()
+
+    server, sink = connect_slowly(monkeypatch, scenario)
+    assert server.closed and not sink.log and not server.kinds()
+
+
+def test_early_audio_is_dropped_and_early_text_waits(monkeypatch) -> None:
+    async def scenario(brain) -> None:
+        await brain.feed_audio(MS)
+        await brain.user_text("one")
+        await brain.user_text("two")
+
+    server, sink = connect_slowly(monkeypatch, scenario)
+    assert server.kinds() == ["user:input_text"] * 2
+    assert [t._text for t in sink.turns] == ["one", "two"]  # noqa: SLF001
 
 
 # ---- with the real session --------------------------------------------------------------------

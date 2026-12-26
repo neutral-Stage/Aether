@@ -75,6 +75,8 @@ class RealtimeBrain:
         self._ws = ws
         self._sink: BrainSink | None = None
         self._closed = False
+        self._connected = False
+        self._early_texts: list[str] = []     # typed before we were connected
         self._confirm_seconds = confirm_seconds
         self._confirmed = asyncio.Event()     # the server accepted the session settings
         self._reports: set[asyncio.Task[None]] = set()     # calls to the sink under way
@@ -103,6 +105,9 @@ class RealtimeBrain:
             return
         self._report(self._deliver_output())
         self._report(self._expect_confirmation())
+        self._connected = True
+        for text in self._early_texts:
+            await self.user_text(text)
 
     async def close(self) -> None:
         # This may run in one of our own tasks. Tool calls are left to finish: cutting one off
@@ -119,11 +124,14 @@ class RealtimeBrain:
     # ---- hearing ---------------------------------------------------------------------------
 
     async def feed_audio(self, pcm16: bytes) -> None:
-        if not self._closed:
+        if self._connected and not self._closed:
             await self._session.send_audio_chunk(pcm16)
 
     async def user_text(self, text: str) -> None:
-        if self._closed or not self._sink:
+        if self._closed:
+            return
+        if not self._connected:
+            self._early_texts.append(text)
             return
         await self._session.add_user_text(text)
         if not self._closed:
@@ -244,7 +252,7 @@ class RealtimeBrain:
             case "conversation.item.input_audio_transcription.failed":
                 log.warning("Live speech was not transcribed: %s", event.get("error"))
             case "response.created":
-                self._response_created(str(event["response"]["id"]))
+                self._response_created(event["response"])
             case "response.output_audio.delta":
                 self._audio(event, item_id)
             case "response.output_audio_transcript.done":
@@ -267,13 +275,19 @@ class RealtimeBrain:
             return response
         return None
 
-    def _response_created(self, response_id: str) -> None:
-        # The server takes requests in order, so this is the oldest one.
-        if self._requests:
-            self._active = self._requests.popleft()
-            self._active.id = response_id
+    def _response_created(self, created: dict[str, Any]) -> None:
+        if request_id := (created.get("metadata") or {}).get("request_id"):
+            request = next((r for r in self._requests if r.request_id == request_id), None)
         else:
+            request = self._requests[0] if self._requests else None     # they are taken in order
+        if not request:
             log.warning("The speech model started a response that was not asked for")
+            return
+        # An older request can only have been refused, by an error that did not say which it was.
+        while self._requests.popleft() is not request:
+            pass
+        self._active = request
+        request.id = str(created["id"])
 
     def _audio(self, event: dict[str, Any], item_id: str) -> None:
         if response := self._current(event):
@@ -290,9 +304,10 @@ class RealtimeBrain:
         reply, status = response.reply, ended.get("status")
         if status == "cancelled":
             reply.open = False     # its calls may have been cut off halfway: they do not run
-        elif status == "failed" and reply.open:
-            log.warning("The speech model failed to answer: %s", ended.get("status_details"))
-            self._apologize(reply)
+        elif status == "failed" or (response.calls and status != "completed"):
+            log.warning("The speech model did not finish: %s", ended.get("status_details"))
+            if reply.open:
+                self._apologize(reply)
         elif response.calls:
             self._do(self._run_calls(reply, response.calls))
         elif reply.open:

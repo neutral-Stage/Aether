@@ -210,3 +210,18 @@ def test_adding_items_asks_for_no_response(tmp_path) -> None:  # noqa: ANN001
         ("user", [{"type": "input_text", "text": "typed"}]),
         ("system", [{"type": "input_text", "text": "a note"}]),
         ("user", [{"type": "input_image", "image_url": "data:image/png;base64,cG5n"}])]
+
+
+def test_response_request_carries_its_id_only_when_given() -> None:
+    async def scenario() -> list[dict]:
+        ws = FakeWS()
+        s = rt.RealtimeSession(rt.RealtimeConfig(api_key="k"))
+        s._ws = ws  # noqa: SLF001
+        await s.request_response()
+        await s.request_response("reply-1")
+        return ws.sent
+
+    assert asyncio.run(scenario()) == [
+        {"type": "response.create"},
+        {"type": "response.create", "event_id": "reply-1",
+         "response": {"metadata": {"request_id": "reply-1"}}}]

@@ -166,7 +166,10 @@ class RealtimeSession:
                     try:
                         handler(event)
                     except Exception as exc:  # noqa: BLE001
-                        log.debug("Realtime handler error: %s", exc)
+                        if self.tool_handler is None:
+                            log.debug("Realtime handler error: %s", exc)
+                        else:     # Live mode runs in the handler
+                            log.warning("Realtime handler error: %s", exc, exc_info=True)
         except asyncio.CancelledError:
             return
         except Exception as exc:  # noqa: BLE001
@@ -199,9 +202,13 @@ class RealtimeSession:
     async def clear_audio(self) -> None:
         await self._send({"type": "input_audio_buffer.clear"})
 
-    async def request_response(self, event_id: str | None = None) -> None:
-        """``event_id`` comes back with the error if the request is refused."""
-        await self._send({"type": "response.create", **({"event_id": event_id} if event_id else {})})
+    async def request_response(self, request_id: str | None = None) -> None:
+        """``request_id`` comes back in the metadata of the response, or as the ``event_id`` of
+        the error if the request is refused."""
+        request: dict[str, Any] = {"type": "response.create"}
+        if request_id:
+            request |= {"event_id": request_id, "response": {"metadata": {"request_id": request_id}}}
+        await self._send(request)
 
     async def send_text(self, text: str) -> None:
         await self._send({"type": "conversation.item.create", "item": {
