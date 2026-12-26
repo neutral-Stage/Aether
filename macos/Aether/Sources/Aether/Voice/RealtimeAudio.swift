@@ -75,6 +75,30 @@ final class PCMStreamPlayer {
     }
 }
 
+/// Converts one capture's microphone buffers, with a converter built for the format
+/// they arrive in and rebuilt when that changes (headphones plugged in, say). Not
+/// thread-safe: each capture has its own, used only from its mic callback.
+final class RealtimeMicConverter {
+    private let target: AVAudioFormat
+    private var converter: AVAudioConverter?
+    private var sourceFormat: AVAudioFormat?
+
+    init(target: AVAudioFormat) {
+        self.target = target
+    }
+
+    func convert(_ buffer: AVAudioPCMBuffer) -> Data? {
+        let incoming = buffer.format
+        if RealtimeMicStreamer.needsRebuild(current: sourceFormat, incoming: incoming) {
+            converter = AVAudioConverter(from: incoming, to: target)
+            // Left nil on failure, so the next buffer tries again.
+            sourceFormat = converter == nil ? nil : incoming
+        }
+        guard let converter else { return nil }
+        return RealtimeMicStreamer.convert(buffer, with: converter, to: target)
+    }
+}
+
 /// Microphone → 24 kHz mono PCM16 chunks for the Realtime API. Runs only while
 /// push-to-talk is held; nothing is streamed otherwise. Subscribes to the shared
 /// mic hub, so it doesn't open its own `AVAudioEngine`.
@@ -94,15 +118,15 @@ final class RealtimeMicStreamer {
 
     func start() throws {
         guard !isRunning else { return }
-        guard let converter = AVAudioConverter(from: hub.currentFormat, to: target) else {
+        // Fail here, before the tap goes in, when there is no usable microphone. The
+        // converter that is used is built from the buffers themselves.
+        guard AVAudioConverter(from: hub.currentFormat, to: target) != nil else {
             throw NSError(domain: "Aether", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Can't convert microphone audio"])
         }
-        let target = self.target
+        let converter = RealtimeMicConverter(target: target)
         subscription = try hub.subscribe { [weak self] buffer in
-            guard let data = RealtimeMicStreamer.convert(buffer, with: converter, to: target) else {
-                return
-            }
+            guard let data = converter.convert(buffer) else { return }
             Task { @MainActor in self?.onChunk?(data) }
         }
         isRunning = true
@@ -113,6 +137,15 @@ final class RealtimeMicStreamer {
         subscription?.cancel()
         subscription = nil
         isRunning = false
+    }
+
+    /// Whether a converter built for `current` can't take `incoming` buffers.
+    nonisolated static func needsRebuild(current: AVAudioFormat?, incoming: AVAudioFormat) -> Bool {
+        guard let current else { return true }
+        return current.sampleRate != incoming.sampleRate
+            || current.channelCount != incoming.channelCount
+            || current.commonFormat != incoming.commonFormat
+            || current.isInterleaved != incoming.isInterleaved
     }
 
     nonisolated static func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter,
