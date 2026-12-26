@@ -187,6 +187,19 @@
         "speculative_talk": { "type": "boolean" }
       }
     },
+    "live": {
+      "type": "object",
+      "description": "Live mode: a hands-free voice and screen session",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "brain": { "enum": ["auto", "realtime", "pipeline"] },
+        "idle_end_seconds": { "type": "number", "minimum": 0 },
+        "end_of_speech_ms": { "type": "number", "minimum": 100, "maximum": 10000 },
+        "wake_starts_live": { "type": "boolean" },
+        "screen": { "enum": ["on_turn", "on_request"] },
+        "voice_approval": { "enum": ["safe", "most"] }
+      }
+    },
     "beta": {
       "type": "object",
       "description": "Risky or in-progress features — disabled by default",

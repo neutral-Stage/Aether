@@ -21,11 +21,14 @@ Endpoints:
   POST /metrics/stop    STOP latency from Swift (Phase 12)
   POST /crash-report    opt-in crash reports (Phase 12)
   WS   /voice/realtime  OpenAI Realtime API bridge (Phase 10 beta)
+  WS   /live            hands-free Live session (docs/LIVE.md), with
+                        /live/status, /live/disclosure, /live/consent, /config/live
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import logging
 import tempfile
@@ -111,9 +114,12 @@ from .screen_memory_api import router as _screen_memory_router  # noqa: E402
 from .hints_api import router as _hints_router  # noqa: E402
 from .meetings_api import router as _meetings_router  # noqa: E402
 from .integrations_api import router as _integrations_router  # noqa: E402
+from .live_api import router as _live_router  # noqa: E402
+from . import live_api  # noqa: E402
 from . import screen_memory_api  # noqa: E402
 from . import questions  # noqa: E402
 from aether.core import session_grants  # noqa: E402
+from aether.live.session import LiveBusy, TaskHandle  # noqa: E402
 from aether.core import cost_history  # noqa: E402
 from . import session_store  # noqa: E402
 
@@ -132,6 +138,7 @@ app.include_router(_screen_memory_router)
 app.include_router(_hints_router)
 app.include_router(_meetings_router)
 app.include_router(_integrations_router)
+app.include_router(_live_router)
 
 
 @app.on_event("startup")
@@ -418,6 +425,26 @@ talk_api.set_broadcaster(_broadcast)
 guide_api.set_broadcaster(_broadcast)
 
 
+# Runs that have not returned yet. A stopped run is marked at once, and so is no longer
+# `active()`, but it goes on until it next checks the STOP flag.
+_unfinished_runs: set[str] = set()
+_clear_stop_when_finished = False
+
+
+def _tracks_unfinished(run):  # noqa: ANN001, ANN202
+    @functools.wraps(run)
+    async def tracked(run_id: str, *args: Any, **kwargs: Any) -> None:
+        _unfinished_runs.add(run_id)
+        try:
+            await run(run_id, *args, **kwargs)
+        finally:
+            _unfinished_runs.discard(run_id)
+            if _clear_stop_when_finished:
+                _clear_stop()
+    return tracked
+
+
+@_tracks_unfinished
 async def _run_agent_task(
     run_id: str,
     goal: str,
@@ -430,8 +457,10 @@ async def _run_agent_task(
     loop: asyncio.AbstractEventLoop,
     session_id: str | None = None,
 ) -> None:
-    state = RunState(run_id=run_id, goal=goal)
-    _run_registry.register(state)
+    state = _run_registry.get(run_id)
+    if state is None:     # a Live task is registered before it gets here
+        state = RunState(run_id=run_id, goal=goal)
+        _run_registry.register(state)
     _persist_run(state)
 
     cfg = load_config()
@@ -491,9 +520,12 @@ async def _run_agent_task(
     pump_task = asyncio.create_task(pump_events())
 
     try:
-        result = await agent.run_async(goal, run_id=run_id, reset_stop=reset_stop,
-                                       history=history)
-        state.status = "stopped" if getattr(agent.world, "status", "") == "stopped" else "idle"
+        if state.status == "running":
+            result = await agent.run_async(goal, run_id=run_id, reset_stop=reset_stop,
+                                           history=history)
+            state.status = "stopped" if getattr(agent.world, "status", "") == "stopped" else "idle"
+        else:     # stopped before it began: starting now would lift that STOP
+            result = state.result or "Stopped by user."
         state.result = result
         state.finished_at = time.time()
         _persist_run(state)
@@ -952,19 +984,26 @@ async def tool_schema(name: str) -> JSONResponse:
     return JSONResponse(content=json.loads(path.read_text()))
 
 
-@app.post("/stop")
-async def stop(
-    request: Request,
-    body: StopRequest | None = None,
-    _auth: None = Depends(require_auth),
-) -> dict[str, Any]:
-    started = time.perf_counter()
-    # STOP is a global panic button: it always halts ALL in-flight runs (the
-    # stop signal is process-global). run_id only narrows which run rows we mark.
+STOP_TRIGGER_SECONDS = 3.0     # for the fleet's processes to exit; they are stopped regardless
+STOP_FINISH_SECONDS = 2.0      # for the runs to notice, when Live asks
+
+
+async def _stop_everything(reason: str, run_id: str | None = None) -> list[str]:
+    """STOP is a global panic button: it always halts ALL in-flight runs (the stop signal is
+    process-global). ``run_id`` only narrows which run rows are marked. Returns those."""
+    global _clear_stop_when_finished
+    _clear_stop_when_finished = False
     # Off the event loop: the fleet bridge does blocking per-session proc.wait().
-    await asyncio.to_thread(stop_ctl.trigger, "sidecar")
+    trigger = asyncio.ensure_future(asyncio.to_thread(stop_ctl.trigger, reason))
+    done, _ = await asyncio.wait({trigger}, timeout=STOP_TRIGGER_SECONDS)
+    if done:
+        trigger.result()
     talk_api.cancel_all()
-    run_id = body.run_id if body else None
+    # A run that waits for the user would not notice the STOP until that times out.
+    while confirm := confirmation.pending_for(_unfinished_runs):
+        confirmation.resolve_confirmation(confirm.request_id, False)
+    while question := questions.pending_for(_unfinished_runs):
+        questions.resolve_answer(question, None)
     targets = ([_run_registry.get(run_id)] if run_id
                else _run_registry.active())
     stopped_ids = []
@@ -976,6 +1015,79 @@ async def stop(
             _persist_run(st)
             stopped_ids.append(st.run_id)
     await _broadcast({"type": "stopped", "reason": "user", "run_ids": stopped_ids})
+    return stopped_ids
+
+
+# ---- what Live needs from here ----
+
+_live_tasks: set[asyncio.Task[str]] = set()     # a task outlives its session
+
+
+async def _start_live_task(goal: str, session_id: str) -> TaskHandle:
+    try:
+        _run_gate()
+    except HTTPException as exc:
+        raise LiveBusy(str(exc.detail)) from exc
+    # Registered with no await since the gate, so that nothing else can take the place.
+    run_id = f"live-{uuid.uuid4().hex[:8]}"
+    state = RunState(run_id=run_id, goal=goal)
+    _run_registry.register(state)
+    task = asyncio.create_task(_run_live_task(state, session_id))
+    _live_tasks.add(task)
+    task.add_done_callback(_live_tasks.discard)
+    return TaskHandle(run_id, task)
+
+
+async def _run_live_task(state: RunState, session_id: str) -> str:
+    """Run it, and say how it went."""
+    try:
+        # The tasks of one Live session are one conversation, so follow-ups have context.
+        await asyncio.to_thread(session_store.ensure_session, session_id, state.goal)
+    except Exception:  # noqa: BLE001 — a broken store must not block the run
+        log.warning("could not create session %s", session_id, exc_info=True)
+    try:
+        await _run_agent_task(state.run_id, state.goal, careful=False, local_only=False,
+                              narrate=False, max_steps=None, event_queue=asyncio.Queue(),
+                              loop=asyncio.get_running_loop(), session_id=session_id)
+    except Exception as exc:  # noqa: BLE001 — it broke before the agent took over
+        log.exception("Live task %s could not run", state.run_id)
+        state.status, state.error = "error", str(exc)
+        state.finished_at = time.time()
+        _persist_run(state)
+    if state.status == "error":
+        return f"It failed: {state.error}"
+    return "Stopped." if state.status == "stopped" else state.result or "Done."
+
+
+async def _stop_for_live() -> None:
+    """The global STOP, and a moment for the runs to wind down."""
+    await _stop_everything("live")
+    deadline = time.monotonic() + STOP_FINISH_SECONDS
+    while _unfinished_runs and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+
+def _clear_stop() -> None:
+    """Lift a STOP, so that Live can talk again. While runs are still winding down they need
+    it, so then it is lifted once the last of them has returned."""
+    global _clear_stop_when_finished
+    _clear_stop_when_finished = bool(_unfinished_runs or _run_registry.active())
+    if not _clear_stop_when_finished and stop_ctl.is_set():
+        stop_ctl.reset()
+
+
+live_api.configure(start_task=_start_live_task, stop_all=_stop_for_live, clear_stop=_clear_stop)
+
+
+@app.post("/stop")
+async def stop(
+    request: Request,
+    body: StopRequest | None = None,
+    _auth: None = Depends(require_auth),
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    stopped_ids = await _stop_everything("sidecar", body.run_id if body else None)
+    live_api.end_active("stop")     # the panic button also turns the microphone off
     latency_ms = (time.perf_counter() - started) * 1000
     m = MetricsCollector.get()
     m.observe("stop_latency_ms", latency_ms)

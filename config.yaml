@@ -249,6 +249,17 @@ voice:
   vad_energy_threshold: 0.02   # mic RMS threshold for barge-in detection
   speculative_talk: true       # talk mode: start the model on a settled partial, before you let go
 
+# Live mode: a hands-free session that keeps listening, sees the screen and talks
+# back (docs/LIVE.md). Asks for consent on the first start.
+live:
+  enabled: true                # show the Live control; nothing listens until started
+  brain: auto                  # auto (realtime with an OpenAI key, else pipeline) | realtime | pipeline
+  idle_end_seconds: 120        # end after this long with nothing said (0 = never)
+  end_of_speech_ms: 700        # pipeline: this much quiet ends what you say
+  wake_starts_live: true       # "Hey Aether" starts Live (speech and porcupine engines only)
+  screen: on_turn              # on_turn | on_request (only when the assistant asks to look)
+  voice_approval: most         # safe | most: what a spoken yes may approve (never money)
+
 agent:
   max_steps: 40                # safety cap on model turns per task
   cost_cap_usd: 2.0            # stop a task once its estimated model cost reaches this (0 = no cap)

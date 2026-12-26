@@ -80,6 +80,15 @@ def create_session(first_goal: str = "") -> str:
     return sid
 
 
+def ensure_session(session_id: str, first_goal: str = "") -> None:
+    """Create a conversation under an id chosen by the caller, unless it is there already."""
+    now = time.time()
+    with _db() as conn:
+        conn.execute("INSERT OR IGNORE INTO sessions (id, title, created_at, updated_at) "
+                     "VALUES (?,?,?,?)",
+                     (session_id, _title_for(first_goal) or "New conversation", now, now))
+
+
 def exists(session_id: str) -> bool:
     with _db() as conn:
         return conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone() \
