@@ -562,6 +562,12 @@ def agent_that(monkeypatch, work) -> list:
     return calls
 
 
+async def begun(calls: list) -> None:
+    """Wait until the agent runs, which takes a while: it is a real one up to there."""
+    while not calls:
+        await asyncio.sleep(0.005)
+
+
 def test_live_tasks_share_one_conversation(monkeypatch, runs) -> None:
     async def work(goal: str) -> str:
         if goal == "break":
@@ -605,11 +611,11 @@ def test_stop_for_live_stops_and_the_flag_is_lifted_after_it(monkeypatch, runs) 
         while not stop_ctl.is_set():
             await asyncio.sleep(0.005)
         return "Stopped"
-    agent_that(monkeypatch, work)
+    calls = agent_that(monkeypatch, work)
 
     async def scenario() -> None:
         handle = await server._start_live_task("one", "live-abc")
-        await asyncio.sleep(0.1)
+        await begun(calls)
         await server._stop_for_live()
         assert not server._unfinished_runs and stop_ctl.is_set()
         assert runs.get(handle.run_id).finished_at
@@ -627,9 +633,9 @@ def test_slow_run_keeps_the_flag_until_it_is_over(monkeypatch, runs) -> None:
             await release.wait()
             assert stop_ctl.is_set()     # it still has to see the STOP
             return "Stopped"
-        agent_that(monkeypatch, work)
+        calls = agent_that(monkeypatch, work)
         handle = await server._start_live_task("one", "live-abc")
-        await asyncio.sleep(0.1)
+        await begun(calls)
         began = time.monotonic()
         await server._stop_for_live()
         assert time.monotonic() - began < 2 and not runs.active()
