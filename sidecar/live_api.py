@@ -12,11 +12,7 @@ import base64
 import json
 import logging
 import os
-import subprocess
-import tempfile
-import threading
 import time
-import wave
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,22 +28,18 @@ from aether.core.metrics import MetricsCollector
 from aether.core.paths import data_dir
 from aether.core.providers import is_loopback_url
 from aether.live.approval import voice_ok
-from aether.live.audio import SAMPLE_RATE, wav_to_pcm24k
 from aether.live.brain import Brain, Destination
 from aether.live.pipeline_brain import PipelineBrain
 from aether.live.realtime_brain import RealtimeBrain
 from aether.live.session import LiveBusy, LiveDeps, LiveSession, LiveSettings, TaskHandle
-from aether.perception import screen
 from aether.screen_memory import recorder
 from aether.voice.realtime import RealtimeConfig
-from aether.voice.stt import STT
-from aether.voice.stt_local import LocalSTT
-from aether.voice.tts import TTS
-from aether.voice.tts_local import LocalTTS
 
 from . import confirmation, questions, talk_api
 from .auth import cors_origins, require_auth, ws_auth_ok
 from .errors import redact_error_message
+from .live_frames import Frames
+from .live_speech import Speech
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -55,9 +47,6 @@ router = APIRouter()
 TICK_SECONDS = 1.0
 SEND_SECONDS = 10.0       # an app that does not read for this long is gone
 CLOSE_SECONDS = 5.0       # what a session's own tasks get to finish once it is over
-SAY_SECONDS = 60.0        # for one clause
-FRAME_MAX_EDGE = 1568     # pixels, of the screenshots the model gets
-_KEPT_FRAMES = 3          # screenshot files that may still be about to be read
 
 THIS_MAC = "this Mac"
 _GETS = ("voice", "screen", "text")
@@ -223,85 +212,6 @@ def _set_consent(dests: list[Destination], accept: bool) -> None:
 
 # ---- the brains ----------------------------------------------------------------------------------
 
-class _Speech:
-    """Speech to text and back for the pipeline brain, with the engines from ``voice:``. Both
-    directions block, and are called from several threads."""
-
-    def __init__(self, cfg: Config) -> None:
-        self._stt = STT(engine=cfg.stt, model=cfg.stt_model, openai_api_key=cfg.openai_api_key,
-                        groq_api_key=cfg.groq_api_key)
-        self._tts = TTS(engine=cfg.tts, voice=cfg.tts_voice, model=cfg.tts_model,
-                        groq_api_key=cfg.groq_api_key)
-        # Models that run in this process take one call at a time.
-        self._hearing = threading.Lock()
-        self._speaking = threading.Lock()
-
-    @staticmethod
-    def check(cfg: Config) -> None:
-        """Say what is missing now, rather than fail at every sentence."""
-        keys = {"groq": ("GROQ_API_KEY", cfg.groq_api_key),
-                "openai": ("OPENAI_API_KEY", cfg.openai_api_key)}
-        for role, engine in (("stt", cfg.stt), ("tts", cfg.tts)):
-            env, key = keys.get(engine, ("", "none needed"))
-            if not key:
-                raise ValueError(f"voice.{role} is {engine}, which needs {env} in .env.")
-        if cfg.stt == "local" and not LocalSTT().available():
-            raise ValueError("Local speech to text is not installed "
-                             "(pip install mlx-whisper or pywhispercpp).")
-        if cfg.tts == "kokoro" and not LocalTTS().available():
-            raise ValueError("Kokoro speech is not installed (pip install kokoro; needs espeak-ng).")
-
-    def transcribe(self, wav: bytes) -> str:
-        fd, path = tempfile.mkstemp(suffix=".wav", prefix="aether-live-")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(wav)
-            if self._stt.engine != "local":
-                return self._stt.transcribe_file(path)
-            with self._hearing:
-                return self._stt.transcribe_file(path)
-        finally:
-            Path(path).unlink(missing_ok=True)
-
-    def synthesize(self, text: str) -> bytes:
-        """PCM16 at 24 kHz."""
-        engine = self._tts.engine
-        if engine == "none" or not text.strip():
-            return b""
-        if engine == "macos":
-            wav = _say(text)
-        elif engine == "kokoro":
-            with self._speaking:
-                wav = self._tts.synthesize_bytes(text)
-        else:
-            wav = self._tts.synthesize_bytes(text)
-        if not wav:
-            return b""
-        try:
-            return wav_to_pcm24k(wav)
-        except (ValueError, EOFError, wave.Error) as exc:
-            raise RuntimeError(f"The audio from voice.tts {engine} is not 16-bit WAV: {exc}") from exc
-
-
-def _say(text: str) -> bytes:
-    """A WAV by the Mac's own voice."""
-    # Text that starts with a dash would be taken for an option.
-    text = f" {text}" if text.startswith("-") else text
-    fd, path = tempfile.mkstemp(suffix=".wav", prefix="aether-live-")
-    os.close(fd)
-    try:
-        subprocess.run(["say", "-o", path, f"--data-format=LEI16@{SAMPLE_RATE}", text],  # noqa: S603, S607
-                       check=True, capture_output=True, timeout=SAY_SECONDS)
-        return Path(path).read_bytes()
-    except FileNotFoundError as exc:
-        raise RuntimeError("voice.tts macos needs the `say` command, which only macOS has.") from exc
-    except subprocess.CalledProcessError as exc:
-        said = exc.stderr.decode("utf-8", "replace").strip()
-        raise RuntimeError(f"The `say` command failed: {said or exc.returncode}") from exc
-    finally:
-        Path(path).unlink(missing_ok=True)
-
-
 def _make_brain(cfg: Config, name: str, dests: list[Destination]) -> Brain:
     """Raises ValueError or RuntimeError when something it needs is missing."""
     if name == "realtime":
@@ -311,44 +221,14 @@ def _make_brain(cfg: Config, name: str, dests: list[Destination]) -> Brain:
         if config is None:
             raise ValueError("OPENAI_API_KEY is not set.")
         return RealtimeBrain(config)
-    _Speech.check(cfg)
-    speech = _Speech(cfg)
+    Speech.check(cfg)
+    speech = Speech(cfg)
     client, backends = _model_client(cfg)
     return PipelineBrain(
         client=client, model=str(getattr(backends[0], "model", "")),
         transcribe=speech.transcribe, synthesize=speech.synthesize, destinations=dests,
         end_of_speech_ms=live_settings(cfg)["end_of_speech_ms"],
         threshold=float(cfg.get("voice", "vad_energy_threshold", default=0.02)))
-
-
-class _Frames:
-    """Takes a session's screenshots, and leaves none of them behind."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._paths: list[str] = []
-        self._closed = False
-
-    def capture(self) -> str | None:
-        full = screen.try_capture_to_file()
-        if not full:
-            return None
-        png = screen.resized_copy(full, FRAME_MAX_EDGE)
-        if png != full:
-            Path(full).unlink(missing_ok=True)
-        with self._lock:
-            self._paths.append(png)
-            self._drop(0 if self._closed else _KEPT_FRAMES)
-            return None if self._closed else png
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            self._drop(0)
-
-    def _drop(self, keep: int) -> None:
-        while len(self._paths) > keep:
-            Path(self._paths.pop(0)).unlink(missing_ok=True)
 
 
 # ---- a session and its socket ----------------------------------------------------------------------
@@ -371,7 +251,7 @@ class _Connection:
         # What the session emitted before the app got `session.ready`. None once it did.
         self._held: list[dict[str, Any]] | None = []
         self._tasks: set[asyncio.Task[None]] = set()
-        self._frames = _Frames()
+        self._frames = Frames()
         self._was_hearing = False
         self._turn_at: float | None = None     # end of the speech that waits for a spoken reply
 

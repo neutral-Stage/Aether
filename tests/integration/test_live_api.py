@@ -19,7 +19,7 @@ from aether.live.audio import pcm_to_wav
 from aether.live.brain import Turn
 from aether.live.session import LiveBusy, TaskHandle
 from aether.screen_memory.privacy import WindowState
-from sidecar import confirmation, live_api, questions, server, session_store
+from sidecar import confirmation, live_api, live_frames, live_speech, questions, server, session_store
 
 from tests.unit.test_live_session import FakeBrain
 
@@ -45,7 +45,7 @@ class World:
         monkeypatch.setattr(live_api, "_make_brain", self._make_brain)
         monkeypatch.setattr(live_api, "TICK_SECONDS", 0.02)
         monkeypatch.setattr(live_api, "AuditLog", self)
-        monkeypatch.setattr(live_api.screen, "try_capture_to_file", lambda: None)
+        monkeypatch.setattr(live_frames.screen, "try_capture_to_file", lambda: None)
         monkeypatch.setattr(live_api.recorder, "probe_front",
                             lambda: WindowState("Notes", "com.apple.Notes", "Trip"))
         monkeypatch.setattr(live_api, "_server", None)
@@ -408,9 +408,9 @@ def test_spoken_question_is_answered_with_the_local_setup(world, monkeypatch) ->
             return LLMResponse("It is noon.", [], [{"type": "text", "text": "It is noon."}], "end_turn")
     monkeypatch.setattr(live_api, "_make_brain", MAKE_BRAIN)
     monkeypatch.setattr(live_api.talk_api, "_client", lambda _cfg: LocalModel())
-    monkeypatch.setattr(live_api.LocalSTT, "available", lambda _self: True)
-    monkeypatch.setattr(live_api.STT, "transcribe_file", lambda _self, _path: "what time is it")
-    monkeypatch.setattr(live_api, "_say", lambda _text: pcm_to_wav(b"\1\0" * 240, 24_000))
+    monkeypatch.setattr(live_speech.LocalSTT, "available", lambda _self: True)
+    monkeypatch.setattr(live_speech.STT, "transcribe_file", lambda _self, _path: "what time is it")
+    monkeypatch.setattr(live_speech, "_say", lambda _text: pcm_to_wav(b"\1\0" * 240, 24_000))
     world.cfg = Config(raw={"live": {"brain": "pipeline"}, "voice": {"stt": "local", "tts": "macos"}})
     world.consent()
     loud, quiet = b"\0\x40" * 12_000, b"\0\0" * 24_000

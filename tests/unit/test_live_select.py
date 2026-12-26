@@ -17,7 +17,7 @@ from aether.core.config import Config, validate_config
 from aether.live.approval import voice_ok
 from aether.live.audio import pcm_to_wav
 from aether.live.brain import Destination
-from sidecar import live_api, talk_api
+from sidecar import live_api, live_frames, live_speech, talk_api
 
 KEYS = ("OPENAI_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "ZAI_API_KEY")
 
@@ -175,7 +175,7 @@ def test_schema_refuses_bad_live_values(key, value) -> None:
     (config(stt="local"), "Local speech to text is not installed"),
     (config(stt="groq", tts="kokoro", GROQ_API_KEY="k"), "Kokoro")])
 def test_missing_speech_parts_are_said_up_front(monkeypatch, cfg, says) -> None:
-    for engine in (live_api.LocalSTT, live_api.LocalTTS):
+    for engine in (live_speech.LocalSTT, live_speech.LocalTTS):
         monkeypatch.setattr(engine, "available", lambda self: False)
     with pytest.raises(ValueError, match=says):
         live_api._make_brain(cfg, "pipeline", [])
@@ -202,7 +202,7 @@ def test_realtime_brain_is_built_from_the_config(monkeypatch) -> None:
 
 
 def test_transcribe_leaves_no_file_and_runs_a_local_model_one_at_a_time(monkeypatch) -> None:
-    speech = live_api._Speech(config())
+    speech = live_speech.Speech(config())
     paths, running, most = [], [], []
 
     def transcribe_file(path) -> str:
@@ -234,7 +234,7 @@ def float_wav() -> bytes:
 
 
 def test_synthesize_converts_what_the_backend_returns(monkeypatch) -> None:
-    speech = live_api._Speech(config(tts="groq", GROQ_API_KEY="k"))
+    speech = live_speech.Speech(config(tts="groq", GROQ_API_KEY="k"))
     tone = np.full(4800, 1000, dtype="<i2").tobytes()
     wav = pcm_to_wav(tone, 48_000)
     # Some services stream a WAV and never fill in its length.
@@ -250,13 +250,13 @@ def test_synthesize_converts_what_the_backend_returns(monkeypatch) -> None:
 
 
 def test_macos_voice_uses_say(monkeypatch) -> None:
-    speech = live_api._Speech(config(tts="macos"))
+    speech = live_speech.Speech(config(tts="macos"))
     commands = []
 
     def say(command, **_kwargs) -> None:
         commands.append(command)
         Path(command[2]).write_bytes(pcm_to_wav(b"\x01\x00" * 100, 24_000))
-    monkeypatch.setattr(live_api.subprocess, "run", say)
+    monkeypatch.setattr(live_speech.subprocess, "run", say)
     assert speech.synthesize("-5 degrees") == b"\x01\x00" * 100
     [command] = commands
     assert command[:2] == ["say", "-o"] and command[2].endswith(".wav")
@@ -270,9 +270,9 @@ def test_macos_voice_uses_say(monkeypatch) -> None:
 def test_macos_voice_says_what_went_wrong(monkeypatch, error, says) -> None:
     def broken(*_args, **_kwargs) -> None:
         raise error
-    monkeypatch.setattr(live_api.subprocess, "run", broken)
+    monkeypatch.setattr(live_speech.subprocess, "run", broken)
     with pytest.raises(RuntimeError, match=says):
-        live_api._Speech(config(tts="macos")).synthesize("hello")
+        live_speech.Speech(config(tts="macos")).synthesize("hello")
 
 
 # ---- screenshots ------------------------------------------------------------------------------------
@@ -291,13 +291,13 @@ def test_frames_are_bounded_and_do_not_pile_up(monkeypatch, tmp_path) -> None:
         small = Path(path.replace("full", "small"))
         small.write_bytes(Path(path).read_bytes())
         return str(small)
-    monkeypatch.setattr(live_api.screen, "try_capture_to_file", capture)
-    monkeypatch.setattr(live_api.screen, "resized_copy", resized)
-    frames = live_api._Frames()
+    monkeypatch.setattr(live_frames.screen, "try_capture_to_file", capture)
+    monkeypatch.setattr(live_frames.screen, "resized_copy", resized)
+    frames = live_frames.Frames()
     taken = [frames.capture() for _ in range(5)]
     assert edges == [1568] * 5
     assert sorted(str(p) for p in tmp_path.glob("*.png")) == taken[-3:]
     frames.close()
     assert frames.capture() is None and not list(tmp_path.glob("*.png"))
-    monkeypatch.setattr(live_api.screen, "try_capture_to_file", lambda: None)
-    assert live_api._Frames().capture() is None
+    monkeypatch.setattr(live_frames.screen, "try_capture_to_file", lambda: None)
+    assert live_frames.Frames().capture() is None
