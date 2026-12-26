@@ -1313,25 +1313,80 @@ def test_giving_up_does_not_end_a_session_with_a_short_idle_time_at_once() -> No
     run(scenario, idle_end_seconds=30)
 
 
-@pytest.mark.parametrize("sign", ["audio", "tool"])
+@pytest.mark.parametrize("sign", ["audio", "tool", "transcript"])
 def test_sign_of_life_restarts_the_wait_for_an_answer(sign) -> None:
     async def scenario(rig, s) -> None:
         await s.on_turn(Turn("what is this"))
         rig.now += 50
         if sign == "audio":
             await s.on_audio(b"\0\0" * 24_000, "one")
-            assert s.state == "speaking"
-            rig.now += 100     # which is not thinking, however long it takes
-        else:
+            rig.now += 1     # it plays for a second
+        elif sign == "tool":
             await s.on_tool_call("look_at_screen", {})
-            assert s.state == "thinking"
-            rig.now += 60
+        else:
+            await s.on_transcript("assistant", "It is a map.", True)
+        rig.now += 60
         await s.tick()
         assert not rig.of("error") and not rig.calls("interrupt")
-        if sign == "tool":
-            rig.now += 1
+        rig.now += 1
+        await s.tick()
+        assert [e["message"] for e in rig.of("error")] == [NO_ANSWER]
+    run(scenario)
+
+
+def test_what_the_user_says_is_no_sign_of_a_reply() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("what is this"))
+        rig.now += 50
+        await s.on_transcript("user", "what is this", True)
+        rig.now += 11
+        await s.tick()
+        assert [e["message"] for e in rig.of("error")] == [NO_ANSWER]
+    run(scenario)
+
+
+def test_reply_that_goes_quiet_after_a_tool_call_is_closed() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("what is this"))
+        await s.on_audio(b"\0\0" * 24_000 * 10, "one")     # ten seconds, "Let me look"
+        await s.on_tool_call("look_at_screen", {})
+        assert s.state == "speaking"
+        rig.now += 70     # 60 s after the end of the audio
+        await s.tick()
+        assert s.state == "speaking" and not rig.of("error")
+        rig.now += 1
+        await s.tick()
+        assert rig.calls("interrupt") == [(None, 0)] and not rig.of("live.interrupt")
+        assert [e["message"] for e in rig.of("error")] == [NO_ANSWER]
+        assert s.state == rig.states[-1] == "listening" and not s.ended
+        await s.on_audio(b"\0\0" * 100, "late")
+        await s.on_reply_done()
+        assert len(rig.of("response.output_audio.delta")) == 1 and s.state == "listening"
+        await s.on_turn(Turn("and now"))     # the next one is answered
+        await s.on_audio(b"\0\0" * 100, "two")
+        assert len(rig.of("response.output_audio.delta")) == 2
+        await s.on_reply_done()
+        rig.now += 121
+        await s.tick()
+        assert rig.of("live.ended") == [{"type": "live.ended", "reason": "idle"}]
+    run(scenario)
+
+
+def test_long_spoken_answer_is_not_cut() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("tell me a story"))
+        # All at once, long before it has been played.
+        await s.on_audio(b"\0\0" * 24_000 * 200, "one")
+        for _ in range(4):
+            rig.now += 50
             await s.tick()
-            assert [e["message"] for e in rig.of("error")] == [NO_ANSWER]
+        # Then piece by piece.
+        for _ in range(10):
+            await s.on_audio(b"\0\0" * 24_000 * 20, "one")
+            rig.now += 20
+            await s.tick()
+        assert s.state == "speaking"
+        assert not rig.of("error") and not rig.calls("interrupt") and not rig.of("live.interrupt")
     run(scenario)
 
 

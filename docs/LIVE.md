@@ -32,8 +32,9 @@ the first start asks for your consent.
   choose **Stop Live** in the menu bar. The STOP button, ⌃⇧S and Escape twice
   stop the work and end Live.
 - With nothing said and nothing running, it ends by itself after 2 minutes.
-- If no answer comes back within 60 seconds, the HUD shows "No answer came back. Try
-  again." and Live listens again.
+- If an answer does not come, or breaks off, the HUD shows "No answer came back. Try
+  again." and Live listens again. That is after 60 seconds in which nothing new came
+  and nothing was playing.
 
 Ending Live does not stop a task that is running. It finishes, and its result
 shows in the HUD and in chat. A confirmation that is waiting stays on its

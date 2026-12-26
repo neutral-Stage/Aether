@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 ANSWER_TEXT_SECONDS = 1.5   # how long a turn that may be an answer is held for its text
 HEARING_SECONDS = 90.0      # after this long without the turn of a speech, it got lost
 LATE_TEXT_SECONDS = 10.0   # how long to watch for the text of a turn already being answered
-ANSWER_SECONDS = 60.0       # after this long with no sign of a reply, none is coming
+ANSWER_SECONDS = 60.0       # after this long with nothing new or playing, a reply is given up on
 NO_ANSWER = "No answer came back. Try again."
 
 
@@ -164,7 +164,7 @@ class LiveSession:
     async def tick(self) -> None:
         """Tell the brain about a waiting confirmation, and end the session once nothing has
         happened for `idle_end_seconds`. A request waiting for the user holds that clock.
-        So does a reply that is being thought about, but not for longer than `ANSWER_SECONDS`.
+        So does an open reply, until nothing has come of it for `ANSWER_SECONDS`.
 
         Also end it when a turn got lost: without it nothing would be answered any more, and
         what the user says next could not be told from what they said then."""
@@ -173,7 +173,7 @@ class LiveSession:
         if self._hearing and self.deps.clock() - self._heard_at > HEARING_SECONDS:
             await self.end("error", "Lost track of the conversation. Start Live again.")
             return
-        if self.state == "thinking" and self._reply.silent_for() > ANSWER_SECONDS:
+        if self._reply.phase and self._reply.silent_for() > ANSWER_SECONDS:
             await self._give_up_on_reply()
             return
         # With updates still held, the notice could be out of date once its turn came.
@@ -268,6 +268,8 @@ class LiveSession:
                           "delta": base64.b64encode(pcm16).decode("ascii")})
 
     async def on_transcript(self, role: str, text: str, final: bool) -> None:
+        if role == "assistant":
+            self._reply.progress()
         await self._emit({"type": "live.transcript", "role": role, "text": text, "final": final})
 
     async def on_tool_call(self, name: str, args: dict[str, Any]) -> str:
@@ -448,12 +450,13 @@ class LiveSession:
                 await self._emit({"type": "live.interrupt"})
 
     async def _give_up_on_reply(self) -> None:
-        """The brain does not answer. Have the user ask again, or the microphone would stay
-        open for good."""
-        log.warning("Live got no reply for %.0f s", ANSWER_SECONDS)
+        """The brain does not answer, or not to the end. Have the user ask again, or the
+        microphone would stay open for good."""
+        log.warning("Live got nothing of a reply for %.0f s", ANSWER_SECONDS)
         self._touch()
+        self._reply.cut()     # what was sent has been played, so the app has nothing to stop
         try:
-            await self._cut_reply()
+            await self.brain.interrupt(None, 0)
         except Exception as exc:  # noqa: BLE001
             log.warning("The missing reply could not be cancelled: %s", exc)
         self._reply.unanswered = False     # noise must not ask for it again
