@@ -10,9 +10,10 @@ enum SidecarEvent {
     case stopped
     case ping
     /// `grant`: what "allow for this conversation" would cover, or "" when not offered.
-    case confirmRequest(requestId: String, description: String, grant: String)
+    /// `voiceOK`: Live may take a spoken yes for it. False when no Live session asks.
+    case confirmRequest(requestId: String, description: String, grant: String, voiceOK: Bool)
     /// An outgoing message to approve, with fields the user can edit first.
-    case draftRequest(requestId: String, description: String, fields: [DraftField])
+    case draftRequest(requestId: String, description: String, fields: [DraftField], voiceOK: Bool)
     case fleet([String: Any])
     case runRequest(goal: String)   // proactive trigger auto-run (Phase 11)
     case question(requestId: String, question: String, options: [String])  // ask_user
@@ -24,6 +25,21 @@ enum SidecarEvent {
     case token(step: Int, text: String)           // an agent run's reply as it streams
     case talkToken(id: String, text: String)      // a talk answer as it streams (tags removed)
     case talkDone(id: String, answer: String)
+    /// A confirmation or question is over (see `WaitingRequests`). Only on /events.
+    case requestOver(requestId: String)
+    /// A task that Live started is over. Only on /events.
+    case liveTaskDone(result: String)
+
+    /// The result in a run's last event, when Live started that run.
+    static func liveTaskResult(_ obj: [String: Any]) -> String? {
+        guard let type = obj["type"] as? String,
+              let runId = obj["run_id"] as? String, runId.hasPrefix("live-") else { return nil }
+        switch type {
+        case "done": return obj["result"] as? String ?? "Done."
+        case "error": return obj["message"] as? String ?? "Unknown error"
+        default: return nil
+        }
+    }
 
     /// Events carried by one SSE `data:` object from POST /run (unknown types → none).
     static func parse(_ obj: [String: Any], fallbackGoal: String) -> [SidecarEvent] {
@@ -59,12 +75,15 @@ enum SidecarEvent {
         case "confirm_request":
             let rid = obj["request_id"] as? String ?? ""
             let text = obj["description"] as? String ?? "Proceed?"
+            let voiceOK = obj["voice_ok"] as? Bool ?? false
             let fields = (obj["draft"] as? [[String: Any]] ?? []).compactMap(DraftField.parse)
             if fields.isEmpty {
                 out.append(.confirmRequest(requestId: rid, description: text,
-                                           grant: obj["grant"] as? String ?? ""))
+                                           grant: obj["grant"] as? String ?? "",
+                                           voiceOK: voiceOK))
             } else {
-                out.append(.draftRequest(requestId: rid, description: text, fields: fields))
+                out.append(.draftRequest(requestId: rid, description: text, fields: fields,
+                                         voiceOK: voiceOK))
             }
         case "question":
             // The agent's own copy of the event has no request id and cannot be
@@ -106,6 +125,66 @@ enum SidecarEvent {
             break
         }
         return out
+    }
+}
+
+/// Notices when a confirmation or question was answered somewhere else (a spoken yes in
+/// Live) or timed out. The sidecar sends no event for that, but a run does nothing while it
+/// waits for the user, so its next event means that it no longer does.
+struct WaitingRequests {
+    private var requestIds: [String: String] = [:]     // by run id
+
+    /// Takes the events of /events in order. Returns the request that is over, if any.
+    mutating func observe(_ obj: [String: Any]) -> String? {
+        guard let type = obj["type"] as? String,
+              let runId = obj["run_id"] as? String, !runId.isEmpty else { return nil }
+        switch type {
+        case "confirm_request", "question":
+            // The agent's own copy of a question has no request id.
+            guard let requestId = obj["request_id"] as? String, !requestId.isEmpty else {
+                return nil
+            }
+            let earlier = requestIds[runId]
+            requestIds[runId] = requestId
+            return earlier
+        case "tool_call", "tool_result", "token", "done", "error":
+            return requestIds.removeValue(forKey: runId)
+        default:
+            return nil
+        }
+    }
+}
+
+/// What a Live session started now would send, and to whom (GET /live/disclosure).
+struct LiveDisclosure {
+    let brain: String
+    /// One line, e.g. "Mic and screen → OpenAI" or "Stays on this Mac".
+    let summary: String
+    let destinations: [(name: String, gets: [String], local: Bool)]
+    let consented: Bool
+
+    /// Nil when any of it can't be read: what is missing would not be disclosed.
+    static func parse(_ data: Data) -> LiveDisclosure? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let brain = json["brain"] as? String,
+              let summary = json["summary"] as? String,
+              let rows = json["destinations"] as? [[String: Any]] else { return nil }
+        var destinations: [(name: String, gets: [String], local: Bool)] = []
+        for row in rows {
+            guard let name = row["name"] as? String,
+                  let gets = row["gets"] as? [String] else { return nil }
+            destinations.append((name: name, gets: gets, local: row["local"] as? Bool ?? false))
+        }
+        return LiveDisclosure(brain: brain, summary: summary, destinations: destinations,
+                              consented: json["consented"] as? Bool ?? false)
+    }
+
+    /// "Your voice, your screen, the text of the conversation"
+    static func describe(_ gets: [String]) -> String {
+        let words = ["voice": "your voice", "screen": "your screen",
+                     "text": "the text of the conversation"]
+        let list = gets.map { words[$0] ?? $0 }.joined(separator: ", ")
+        return list.prefix(1).uppercased() + list.dropFirst()
     }
 }
 
@@ -295,6 +374,29 @@ final class OrchestratorClient: ObservableObject {
         } catch {
             return nil
         }
+    }
+
+    // MARK: Live
+
+    func fetchLiveConfig() async -> LiveSettings? {
+        guard let (data, response) = try? await URLSession.shared.data(
+                for: sessionsRequest("config/live")),
+              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        return LiveSettings.parse(data)
+    }
+
+    /// Nil when the sidecar can't be reached, or when Live can't run (starting it says why).
+    func fetchLiveDisclosure() async -> LiveDisclosure? {
+        guard let (data, response) = try? await URLSession.shared.data(
+                for: sessionsRequest("live/disclosure")),
+              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        return LiveDisclosure.parse(data)
+    }
+
+    /// Record the user's yes to the disclosure. False when it was not recorded.
+    func acceptLiveConsent() async -> Bool {
+        let reply = try? await postJSON("live/consent", ["accept": true])
+        return reply?["consented"] as? Bool == true
     }
 
     func submitConfirmation(requestId: String, approved: Bool,
@@ -1089,6 +1191,7 @@ final class OrchestratorClient: ObservableObject {
     /// say, and fleet events that fire outside any /run.
     func subscribeEvents(onEvent: @escaping (SidecarEvent) -> Void) async {
         let url = AetherConfig.sidecarBaseURL.appendingPathComponent("events")
+        var waiting = WaitingRequests()
         while !Task.isCancelled {
             do {
                 var request = URLRequest(url: url)
@@ -1108,6 +1211,12 @@ final class OrchestratorClient: ObservableObject {
                     guard let data = jsonStr.data(using: .utf8),
                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                           let type = obj["type"] as? String else { continue }
+                    if let requestId = waiting.observe(obj) {
+                        onEvent(.requestOver(requestId: requestId))
+                    }
+                    if let result = SidecarEvent.liveTaskResult(obj) {
+                        onEvent(.liveTaskDone(result: result))
+                    }
                     switch type {
                     case "guide_step", "guide_done", "talk_token", "talk_done",
                          "confirm_request", "question":

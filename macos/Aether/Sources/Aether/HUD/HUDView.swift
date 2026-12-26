@@ -8,6 +8,9 @@ struct HUDView: View {
     var sidecarOK: Bool
     var ambientActive: Bool
     var fleetActiveCount: Int = 0
+    var liveState: LiveState = .off
+    /// Where the microphone and the screen go while Live is on.
+    var liveSummary: String = ""
     var onStop: () -> Void
 
     var body: some View {
@@ -40,6 +43,19 @@ struct HUDView: View {
                     Label("Ambient", systemImage: "ear")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                }
+            }
+
+            if liveState != .off {
+                HStack(spacing: 6) {
+                    Label("Live: \(liveState.word)", systemImage: "waveform.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.blue)
+                    Spacer()
+                    Text(liveSummary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
             }
 

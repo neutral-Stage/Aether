@@ -14,6 +14,8 @@ final class HUDPanel: NSObject {
         sidecarOK: Bool,
         ambientActive: Bool,
         fleetActiveCount: Int = 0,
+        liveState: LiveState = .off,
+        liveSummary: String = "",
         onStop: @escaping () -> Void
     ) {
         let view = HUDView(
@@ -24,6 +26,8 @@ final class HUDPanel: NSObject {
             sidecarOK: sidecarOK,
             ambientActive: ambientActive,
             fleetActiveCount: fleetActiveCount,
+            liveState: liveState,
+            liveSummary: liveSummary,
             onStop: onStop
         )
         if let hosting {

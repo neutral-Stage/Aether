@@ -15,6 +15,20 @@ struct BetaSettings: Equatable {
     var pluginsEnabled = false
 }
 
+/// The parts of `live:` the app needs (GET /config/live).
+struct LiveSettings: Equatable {
+    var enabled = true
+    var wakeStartsLive = true
+
+    static func parse(_ data: Data) -> LiveSettings? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return LiveSettings(enabled: json["enabled"] as? Bool ?? true,
+                            wakeStartsLive: json["wake_starts_live"] as? Bool ?? true)
+    }
+}
+
 enum AetherConfig {
     static let sidecarHost = "127.0.0.1"
     static let sidecarPort = 8765
@@ -36,6 +50,10 @@ enum AetherConfig {
     /// Hold this chord alone to talk about what the mouse points at (talk mode).
     static let talkModifiers: NSEvent.ModifierFlags = [.control, .option]
     static let commandBarKeyCode: UInt16 = 49 // Space
+
+    /// Start and stop Live: ⌃⌥L
+    static let liveHotkeyModifiers: NSEvent.ModifierFlags = [.control, .option]
+    static let liveHotkeyKeyCode: UInt16 = 37 // L
 
     static var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String

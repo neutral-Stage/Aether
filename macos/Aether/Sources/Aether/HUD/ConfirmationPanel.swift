@@ -5,6 +5,8 @@ struct ConfirmationView: View {
     let description: String
     /// What "allow for this conversation" covers; empty when it isn't offered.
     var grant = ""
+    /// Whether saying yes or no works too.
+    var voiceOK = true
     /// true: also allow `grant` for the rest of the conversation.
     let onApprove: (Bool) -> Void
     let onDecline: () -> Void
@@ -17,7 +19,8 @@ struct ConfirmationView: View {
             Text(description)
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Say “yes” / “no” or use the buttons below.")
+            Text(voiceOK ? "Say “yes” / “no” or use the buttons below."
+                 : "This one needs a click.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
@@ -132,6 +135,7 @@ final class ConfirmationPanel: NSObject {
     func show(
         description: String,
         grant: String = "",
+        voiceOK: Bool = true,
         onApprove: @escaping (Bool) -> Void,
         onDecline: @escaping () -> Void
     ) {
@@ -139,6 +143,7 @@ final class ConfirmationPanel: NSObject {
         let view = ConfirmationView(
             description: description,
             grant: grant,
+            voiceOK: voiceOK,
             onApprove: { [weak self] remember in
                 onApprove(remember)
                 self?.hide()
