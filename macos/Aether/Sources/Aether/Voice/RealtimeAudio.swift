@@ -14,6 +14,8 @@ final class PCMStreamPlayer {
     private var started = false
     private var scheduledFrames: AVAudioFramePosition = 0
     private var itemStartFrame: AVAudioFramePosition = 0
+    /// Frames that went by with nothing to play: the node's clock runs on between replies.
+    private var idleFrames: AVAudioFramePosition = 0
     private(set) var itemId: String?
 
     init() {
@@ -21,14 +23,19 @@ final class PCMStreamPlayer {
         engine.connect(node, to: engine.mainMixerNode, format: format)
     }
 
-    /// Frames played since playback started (never past what was scheduled).
-    private var playedFrames: AVAudioFramePosition {
+    /// The node's clock since playback started, silence included.
+    private var clockFrames: AVAudioFramePosition {
         guard started, let nodeTime = node.lastRenderTime,
               let playerTime = node.playerTime(forNodeTime: nodeTime) else { return 0 }
-        return min(max(0, playerTime.sampleTime), scheduledFrames)
+        return max(0, playerTime.sampleTime)
     }
 
-    var isPlaying: Bool { started && playedFrames < scheduledFrames }
+    /// Frames played since playback started (never past what was scheduled).
+    private var playedFrames: AVAudioFramePosition {
+        min(max(0, clockFrames - idleFrames), scheduledFrames)
+    }
+
+    var isPlaying: Bool { started && engine.isRunning && playedFrames < scheduledFrames }
 
     /// Milliseconds of the current reply that have been played.
     var heardMs: Int {
@@ -48,6 +55,9 @@ final class PCMStreamPlayer {
                 out[i] = Float(sample) / 32768.0
             }
         }
+        // The engine stops by itself when the output changes (headphones unplugged, say).
+        if started && !engine.isRunning { stop() }
+        idleFrames = max(idleFrames, clockFrames - scheduledFrames)
         if itemId != self.itemId {
             self.itemId = itemId
             itemStartFrame = scheduledFrames
@@ -71,6 +81,7 @@ final class PCMStreamPlayer {
         started = false
         scheduledFrames = 0
         itemStartFrame = 0
+        idleFrames = 0
         itemId = nil
     }
 }
@@ -99,9 +110,9 @@ final class RealtimeMicConverter {
     }
 }
 
-/// Microphone → 24 kHz mono PCM16 chunks for the Realtime API. Runs only while
-/// push-to-talk is held; nothing is streamed otherwise. Subscribes to the shared
-/// mic hub, so it doesn't open its own `AVAudioEngine`.
+/// Microphone → 24 kHz mono PCM16 chunks for the sidecar. Runs while push-to-talk is
+/// held in realtime voice, and the whole time Live is on; nothing is streamed otherwise.
+/// Subscribes to the shared mic hub, so it doesn't open its own `AVAudioEngine`.
 @MainActor
 final class RealtimeMicStreamer {
     var onChunk: ((Data) -> Void)?
