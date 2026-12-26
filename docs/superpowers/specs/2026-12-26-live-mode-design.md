@@ -1,6 +1,6 @@
 # Aether Live mode: a hands-free voice and screen session
 
-**Date:** 2026-12-26 · **Status:** Draft, waiting for approval · **Repo state:** `1.0.0-rc.1`
+**Date:** 2026-12-26 · **Status:** Approved by the user on 2026-12-26 · **Repo state:** `1.0.0-rc.1`
 
 ## Intent
 
@@ -218,12 +218,12 @@ event gains `run_id`, `tool`, `impact` (the policy's **per-call** impact from
   not: they are a normal turn, and the brain can answer (for example read the
   draft back) while the confirmation keeps waiting.
 - **`voice_ok` rule** (`live.voice_approval`):
-  - `safe` (default): voice can approve only when the per-call impact is not
+  - `safe`: voice can approve only when the per-call impact is not
     destructive. With careful mode off that means the calendar, reminder and
     note drafts; with careful mode on, every ordinary step. Anything the policy
     calls destructive (sends, deletes, risky shell commands, money) needs a
     click.
-  - `most`: voice can also approve destructive actions, **except** money
+  - `most` (default, the user's choice): voice can also approve destructive actions, **except** money
     actions (`policy.is_money_action`), confirmations raised because of
     injection-flagged arguments, and rule-of-two grant confirmations. Those
     always need a click.
@@ -285,7 +285,7 @@ live:
   end_of_speech_ms: 700    # pipeline endpointer quiet gap
   wake_starts_live: true   # "Hey Aether" starts Live (speech and porcupine engines only)
   screen: on_turn          # on_turn | on_request (only via look_at_screen)
-  voice_approval: safe     # safe | most (see Confirmations by voice)
+  voice_approval: most     # safe | most (see Confirmations by voice)
 ```
 
 Live does not depend on `beta.realtime_voice` or `voice.mode`. Those keep
@@ -330,7 +330,8 @@ governing push to talk exactly as today.
 A reviewer read this against the code. These were settled by Claude, not the
 user, and are open to change:
 
-1. Voice approval defaults to `safe`, with `most` as a setting.
+1. Voice approval has two levels, `safe` and `most`. The user chose `most` as
+   the default.
 2. The app's existing spoken prompt is the only confirmation prompt; the model
    never speaks or answers it.
 3. A spoken "stop" is the global STOP and leaves Live on.
