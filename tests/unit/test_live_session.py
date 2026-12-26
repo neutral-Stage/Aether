@@ -1,0 +1,737 @@
+"""LiveSession: turns, screen frames, tools, stop and the ways a session ends."""
+from __future__ import annotations
+
+import asyncio
+import base64
+
+import pytest
+from PIL import Image
+
+from aether.live import LiveSession
+from aether.live import session as session_mod
+from aether.live.brain import INSTRUCTIONS, TOOLS, Turn
+from aether.live.session import LiveBusy, LiveDeps, LiveSettings, TaskHandle
+from aether.screen_memory.privacy import WindowState
+
+NOTES = WindowState("Notes", "com.apple.Notes", "Trip")
+PASSWORDS = WindowState("1Password", "com.1password.1password", "Vault")
+
+
+class FakeBrain:
+    name = "fake"
+    model = "fake-1"
+    destinations: list = []
+
+    def __init__(self, log: list) -> None:
+        self.log = log
+        self.sink = None
+        self.fail: str | None = None   # name of a method that raises
+
+    def _did(self, name: str, *details) -> None:
+        self.log.append((name, *details))
+        if self.fail == name:
+            raise RuntimeError(f"{name} broke")
+
+    async def start(self, sink) -> None:
+        self.sink = sink
+        self._did("start")
+
+    async def feed_audio(self, pcm16: bytes) -> None:
+        self._did("feed_audio", pcm16)
+
+    async def user_text(self, text: str) -> None:
+        self._did("user_text", text)
+        await self.sink.on_turn(Turn(text))
+
+    async def respond(self, *, screen_png: str | None = None, note: str = "") -> None:
+        self._did("respond", screen_png, note)
+
+    async def add_context(self, text: str, *, respond: bool) -> None:
+        self._did("add_context", text, respond)
+
+    async def interrupt(self, item_id: str | None, audio_end_ms: int) -> None:
+        self._did("interrupt", item_id, audio_end_ms)
+
+    async def close(self) -> None:
+        self._did("close")
+
+
+class Rig:
+    """A started session with a fake brain and fake deps, all writing to one log."""
+
+    def __init__(self, **settings) -> None:
+        self.log: list[tuple] = []
+        self.events: list[dict] = []
+        self.now = 1000.0
+        self.window: WindowState | Exception = NOTES
+        self.png: str | Exception | None = None
+        self.busy = False
+        self.emit_fails = False
+        self.handles: list[TaskHandle] = []
+        self.goals: list[tuple[str, str]] = []
+        self.brain = FakeBrain(self.log)
+        deps = LiveDeps(
+            emit=self._emit, start_task=self._start_task, stop_all=self._stop_all,
+            clear_stop=lambda: self.log.append(("clear_stop",)),
+            capture_screen=self._capture, front_window=self._front,
+            pending_confirmation=self._not_used, resolve_confirmation=self._not_used,
+            pending_question=self._not_used, resolve_question=self._not_used,
+            clock=lambda: self.now)
+        self.session = LiveSession(self.brain, deps, LiveSettings(**settings))
+
+    async def _emit(self, event: dict) -> None:
+        if self.emit_fails:
+            raise ConnectionError("socket gone")
+        self.events.append(event)
+
+    async def _start_task(self, goal: str, session_id: str) -> TaskHandle:
+        if self.busy:
+            raise LiveBusy("cap reached")
+        self.goals.append((goal, session_id))
+        handle = TaskHandle(f"run-{len(self.handles) + 1}", asyncio.get_running_loop().create_future())
+        self.handles.append(handle)
+        return handle
+
+    async def _stop_all(self) -> None:
+        self.log.append(("stop_all",))
+
+    async def _capture(self) -> str | None:
+        self.log.append(("capture",))
+        if isinstance(self.png, Exception):
+            raise self.png
+        return self.png
+
+    async def _front(self) -> WindowState:
+        if isinstance(self.window, Exception):
+            raise self.window
+        return self.window
+
+    def _not_used(self, *_args):
+        raise AssertionError("confirmations and questions are not routed here")
+
+    def calls(self, name: str) -> list[tuple]:
+        return [entry[1:] for entry in self.log if entry[0] == name]
+
+    def of(self, kind: str) -> list[dict]:
+        return [e for e in self.events if e["type"] == kind]
+
+    @property
+    def states(self) -> list[str]:
+        return [e["state"] for e in self.of("live.state")]
+
+
+def run(scenario, **settings) -> Rig:
+    """Start a session, run ``scenario(rig, session)`` and return the rig."""
+    async def main() -> Rig:
+        rig = Rig(**settings)
+        await rig.session.start("menu")
+        await scenario(rig, rig.session)
+        return rig
+    return asyncio.run(main())
+
+
+async def settle() -> None:
+    """Let helper tasks run."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+def picture(path, gray: int) -> str:
+    Image.new("L", (64, 64), gray).save(path)
+    return str(path)
+
+
+# ---- the contract ------------------------------------------------------------------------
+
+def test_tools_are_exactly_four_and_none_answers_a_confirmation() -> None:
+    assert [t["name"] for t in TOOLS] == ["look_at_screen", "do_task", "stop_task", "end_session"]
+    schemas = {t["name"]: t["input_schema"] for t in TOOLS}
+    assert schemas["do_task"]["required"] == ["goal"]
+    assert schemas["do_task"]["properties"]["goal"]["type"] == "string"
+    assert all(t["description"] for t in TOOLS)
+    assert all(name in INSTRUCTIONS for name in schemas)
+    assert "never answer a confirmation" in INSTRUCTIONS.lower()
+
+
+def test_turn_text_is_ready_late_or_times_out() -> None:
+    async def scenario() -> None:
+        assert Turn("hi").ready and await Turn("hi").text(0) == "hi"
+        turn = Turn()
+        assert not turn.ready and await turn.text(0.01) is None
+        waiting = asyncio.create_task(turn.text(5))
+        await asyncio.sleep(0)
+        turn.set_text("late")
+        assert await waiting == "late" and turn.ready
+    asyncio.run(scenario())
+
+
+# ---- turns and the screen ------------------------------------------------------------------
+
+def test_normal_turn_attaches_changed_screen_then_responds(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = first = picture(tmp_path / "a.png", 0)
+        await s.on_turn(Turn("what is this"))
+        assert rig.calls("respond") == [(first, "")]
+        rig.png = picture(tmp_path / "b.png", 0)
+        await s.on_turn(Turn("and now"))
+        assert rig.calls("respond")[1] == (None, "")
+        rig.png = changed = picture(tmp_path / "c.png", 200)
+        await s.on_turn(Turn("and now"))
+        assert rig.calls("respond")[2] == (changed, "")
+    run(scenario)
+
+
+def test_gated_front_window_sends_note_not_frame(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        rig.window = PASSWORDS
+        await s.on_turn(Turn("what is this"))
+        [(png, note)] = rig.calls("respond")
+        assert png is None and "password manager" in note
+        # The withheld frame was never sent, so it still counts as new.
+        rig.window = NOTES
+        await s.on_turn(Turn("and now"))
+        assert rig.calls("respond")[1] == (rig.png, "")
+    run(scenario)
+
+
+def test_screen_on_request_never_attaches(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        await s.on_turn(Turn("what is this"))
+        assert rig.calls("respond") == [(None, "")] and not rig.calls("capture")
+    run(scenario, screen="on_request")
+
+
+def test_missing_or_unreadable_capture_is_no_frame_and_no_note(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("one"))
+        broken = tmp_path / "broken.png"
+        broken.write_bytes(b"not a picture")
+        rig.png = str(broken)
+        await s.on_turn(Turn("two"))
+        assert rig.calls("respond") == [(None, ""), (None, "")]
+        assert not rig.of("error")
+    run(scenario)
+
+
+def test_unreadable_front_window_is_an_unknown_window(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        rig.window = RuntimeError("no accessibility")
+        await s.on_turn(Turn("what is this"))
+        assert rig.calls("respond") == [(rig.png, "")] and not rig.of("error")
+    run(scenario)
+
+
+def test_failing_capture_is_reported_and_the_turn_still_answered() -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = RuntimeError("no display")
+        await s.on_turn(Turn("what is this"))
+        assert "no display" in rig.of("error")[0]["message"]
+        assert rig.calls("respond") == [(None, "")] and not s.ended
+    run(scenario)
+
+
+def test_failing_reply_is_reported_and_live_goes_on() -> None:
+    async def scenario(rig, s) -> None:
+        rig.brain.fail = "respond"
+        await s.on_turn(Turn("hello"))
+        assert len(rig.of("error")) == 1
+        assert s.state == "listening" and not s.ended
+        rig.brain.fail = None
+        await s.on_turn(Turn("hello again"))
+        assert len(rig.calls("respond")) == 2
+    run(scenario)
+
+
+def test_blank_turn_is_ignored() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await s.on_turn(Turn("  \n"))
+        assert not rig.calls("respond") and not rig.calls("capture")
+        assert s.state == "listening"
+    run(scenario)
+
+
+def test_turns_do_not_interleave() -> None:
+    async def scenario(rig, s) -> None:
+        gate = asyncio.Event()
+
+        async def slow_capture() -> None:
+            rig.log.append(("capture",))
+            await gate.wait()
+        s.deps.capture_screen = slow_capture
+        turns = [asyncio.create_task(s.on_turn(Turn(t))) for t in ("one", "two")]
+        await settle()
+        assert len(rig.calls("capture")) == 1
+        await s.tick()     # does not wait for the slow turn
+        gate.set()
+        await asyncio.gather(*turns)
+        assert [e[0] for e in rig.log if e[0] in ("capture", "respond")] \
+            == ["capture", "respond"] * 2
+    run(scenario)
+
+
+# ---- speech, audio and states -------------------------------------------------------------
+
+def test_speech_start_while_speaking_emits_interrupt() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        assert not rig.of("live.interrupt")
+        await s.on_audio(b"\x01\x02", "i1")
+        assert s.state == "speaking"
+        await s.on_speech_start()
+        assert rig.of("live.interrupt") == [{"type": "live.interrupt"}]
+        assert s.state == "hearing"
+        await s.interrupted("i1", 800)
+        assert rig.calls("interrupt") == [("i1", 800)]
+    run(scenario)
+
+
+def test_rest_of_an_interrupted_reply_is_not_played() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x01\x02", "i1")
+        await s.on_speech_start()
+        await s.on_audio(b"\x03\x04", "i1")
+        assert len(rig.of("response.output_audio.delta")) == 1 and s.state == "hearing"
+        await s.on_audio(b"\x05\x06", "i2")
+        assert len(rig.of("response.output_audio.delta")) == 2
+    run(scenario)
+
+
+def test_reply_still_playing_after_it_was_generated_can_be_interrupted() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(bytes(48_000 * 3), "i1")      # three seconds, delivered at once
+        await s.on_reply_done()
+        rig.now += 1
+        await s.on_speech_start()
+        assert len(rig.of("live.interrupt")) == 1
+        await s.on_audio(bytes(48_000 * 3), "i2")
+        await s.on_reply_done()
+        rig.now += 4
+        await s.on_speech_start()
+        assert len(rig.of("live.interrupt")) == 1
+    run(scenario)
+
+
+def test_audio_and_transcript_events() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x01\x02\x03\x04", "i1")
+        await s.on_transcript("assistant", "Hi", False)
+        assert rig.of("response.output_audio.delta") == [
+            {"type": "response.output_audio.delta", "item_id": "i1",
+             "delta": base64.b64encode(b"\x01\x02\x03\x04").decode()}]
+        assert rig.of("live.transcript") == [
+            {"type": "live.transcript", "role": "assistant", "text": "Hi", "final": False}]
+    run(scenario)
+
+
+def test_state_events() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await s.on_turn(Turn("hello"))
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_reply_done()
+        assert rig.states == ["listening", "hearing", "thinking", "speaking", "listening"]
+        assert rig.events[0] == {"type": "live.state", "state": "listening"}
+    run(scenario)
+
+
+def test_reply_done_does_not_hide_that_the_user_is_talking() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_speech_start()
+        await s.on_reply_done()
+        assert s.state == "hearing"
+    run(scenario)
+
+
+# ---- stop and end phrases -----------------------------------------------------------------
+
+def test_stop_phrase_calls_stop_all_and_keeps_live_on() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await s.on_turn(Turn("stop"))
+        assert rig.calls("stop_all") == [()] and not rig.calls("respond")
+        assert not s.ended and s.state == "listening"
+        assert not rig.of("live.interrupt")
+    run(scenario)
+
+
+def test_stop_while_speaking_stops_playback() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.input_text("stop")
+        assert len(rig.of("live.interrupt")) == 1 and s.state == "listening"
+    run(scenario)
+
+
+def test_stop_clears_flag_before_next_reply() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("stop"))
+        assert not rig.calls("clear_stop")
+        await s.on_turn(Turn("what time is it"))
+        order = [e[0] for e in rig.log if e[0] in ("stop_all", "clear_stop", "respond")]
+        assert order == ["stop_all", "clear_stop", "respond"]
+        await s.on_turn(Turn("and tomorrow"))
+        assert len(rig.calls("clear_stop")) == 1
+    run(scenario)
+
+
+def test_end_phrase_ends_session() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("that's all"))
+        assert rig.of("live.ended") == [{"type": "live.ended", "reason": "user"}]
+        assert rig.calls("close") == [()] and not rig.calls("respond") and s.ended
+    run(scenario)
+
+
+def test_late_text_applies_stop_and_end() -> None:
+    async def scenario(rig, s) -> None:
+        turn = Turn()
+        await s.on_turn(turn)
+        assert len(rig.calls("respond")) == 1 and s.state == "thinking"
+        turn.set_text("stop")
+        await settle()
+        assert rig.calls("stop_all") == [()] and not s.ended
+        # The reply to "stop" itself is dropped.
+        assert rig.calls("interrupt") == [(None, 0)] and s.state == "listening"
+
+        turn = Turn()
+        await s.on_turn(turn)
+        turn.set_text("that's all")
+        await settle()
+        assert rig.of("live.ended")[0]["reason"] == "user"
+    run(scenario)
+
+
+def test_late_text_that_is_not_a_command_changes_nothing() -> None:
+    async def scenario(rig, s) -> None:
+        turn = Turn()
+        await s.on_turn(turn)
+        turn.set_text("what time is it")
+        await settle()
+        assert len(rig.calls("respond")) == 1 and not rig.calls("stop_all") and not s.ended
+    run(scenario)
+
+
+def test_text_that_lands_during_the_capture_needs_no_reply() -> None:
+    async def scenario(rig, s) -> None:
+        turn = Turn()
+
+        async def capture() -> None:
+            turn.set_text("stop")
+        s.deps.capture_screen = capture
+        await s.on_turn(turn)
+        await settle()
+        assert rig.calls("stop_all") == [()] and not rig.calls("respond")
+        assert s.state == "listening"
+    run(scenario)
+
+
+def test_late_text_that_never_lands_is_given_up(monkeypatch) -> None:
+    monkeypatch.setattr(session_mod, "LATE_TEXT_SECONDS", 0.01)
+
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn())
+        await asyncio.sleep(0.05)
+        assert not s.ended and not s._helpers
+    run(scenario)
+
+
+# ---- tools ---------------------------------------------------------------------------------
+
+def test_do_task_returns_at_once_and_reports_result() -> None:
+    async def scenario(rig, s) -> None:
+        answer = await s.on_tool_call("do_task", {"goal": " open  notes "})
+        assert "started" in answer.lower() and not rig.handles[0].done.done()
+        assert rig.goals == [("open notes", s.session_id)] and s.run_ids == {"run-1"}
+        assert s.state == "working"
+        rig.handles[0].done.set_result("Opened.")
+        await settle()
+        [(text, respond)] = rig.calls("add_context")
+        assert "Opened." in text and respond is True
+        assert s.state == "thinking"
+        await s.on_reply_done()
+        assert s.state == "listening"
+    run(scenario)
+
+
+def test_failed_task_is_reported_the_same_way() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        rig.handles[0].done.set_exception(RuntimeError("no such app"))
+        await settle()
+        [(text, respond)] = rig.calls("add_context")
+        assert "no such app" in text and respond is True
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        rig.handles[1].done.cancel()
+        await settle()
+        assert "cancelled" in rig.calls("add_context")[1][0]
+    run(scenario)
+
+
+def test_reply_finishing_while_a_task_runs_shows_working() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("open notes"))
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        assert s.state == "thinking"
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_reply_done()
+        assert s.state == "working"
+    run(scenario)
+
+
+def test_stopped_task_does_not_make_aether_talk() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        await s.on_turn(Turn("stop"))
+        await s.on_turn(Turn("what time is it"))     # already clears the stop flag
+        rig.handles[0].done.set_result("Stopped by the user.")
+        await settle()
+        [(text, respond)] = rig.calls("add_context")
+        assert "Stopped by the user." in text and respond is False
+        # The next task speaks again.
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        rig.handles[1].done.set_result("Opened.")
+        await settle()
+        assert rig.calls("add_context")[1][1] is True
+    run(scenario)
+
+
+def test_task_result_reply_clears_the_stop_flag_first() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("stop"))
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        rig.handles[0].done.set_result("Opened.")
+        await settle()
+        assert [e[0] for e in rig.log][-2:] == ["clear_stop", "add_context"]
+    run(scenario)
+
+
+def test_second_task_while_one_runs_is_refused() -> None:
+    async def scenario(rig, s) -> None:
+        answers = await asyncio.gather(*(s.on_tool_call("do_task", {"goal": g}) for g in "ab"))
+        assert "started" in answers[0].lower() and "already" in answers[1]
+        assert len(rig.goals) == 1
+        rig.handles[0].done.set_result("Done.")
+        await settle()
+        assert "started" in (await s.on_tool_call("do_task", {"goal": "c"})).lower()
+    run(scenario)
+
+
+def test_busy_run_cap_is_spoken_not_raised() -> None:
+    async def scenario(rig, s) -> None:
+        rig.busy = True
+        assert "busy" in await s.on_tool_call("do_task", {"goal": "open notes"})
+        assert s.state == "listening" and not s.run_ids
+        rig.busy = False
+        assert "started" in (await s.on_tool_call("do_task", {"goal": "open notes"})).lower()
+    run(scenario)
+
+
+def test_empty_goal_and_unknown_tool_get_an_answer() -> None:
+    async def scenario(rig, s) -> None:
+        assert "what" in (await s.on_tool_call("do_task", {"goal": " "})).lower()
+        assert not rig.goals
+        assert "approve" in await s.on_tool_call("approve", {})
+    run(scenario)
+
+
+def test_tool_stop_task_and_end_session() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("could you quit doing that"))
+        assert await s.on_tool_call("stop_task", {})
+        assert rig.calls("stop_all") == [()] and not s.ended
+        assert not rig.calls("interrupt")     # the reply that made the call goes on
+        await s.on_tool_call("end_session", {})
+        assert rig.of("live.ended")[0]["reason"] == "user" and rig.calls("close") == [()]
+    run(scenario)
+
+
+def test_look_at_screen_hands_over_the_frame_once(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        await s.on_turn(Turn("hello"))
+        # The same screen again: the user asked, so it is attached anyway.
+        await s.on_tool_call("look_at_screen", {})
+        assert s.take_tool_image() == rig.png and s.take_tool_image() is None
+        assert len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_look_at_screen_is_gated(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        await s.on_tool_call("look_at_screen", {})
+        rig.window = PASSWORDS
+        answer = await s.on_tool_call("look_at_screen", {})
+        assert "not shared" in answer and "password manager" in answer
+        assert s.take_tool_image() is None
+        rig.window, rig.png = NOTES, None
+        assert "could not" in await s.on_tool_call("look_at_screen", {})
+        assert s.take_tool_image() is None
+    run(scenario)
+
+
+def test_failing_tool_is_told_to_the_brain() -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = RuntimeError("no display")
+        assert "no display" in await s.on_tool_call("look_at_screen", {})
+        assert not s.ended
+    run(scenario)
+
+
+# ---- idle ------------------------------------------------------------------------------------
+
+def test_idle_end_only_when_nothing_in_flight() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        rig.now += 121
+        await s.tick()
+        assert not s.ended
+        rig.handles[0].done.set_result("Opened.")
+        await settle()
+        await s.on_reply_done()
+        await s.tick()
+        assert not s.ended
+        rig.now += 121
+        await s.tick()
+        assert rig.of("live.ended") == [{"type": "live.ended", "reason": "idle"}]
+    run(scenario)
+
+
+def test_anything_said_or_typed_restarts_the_idle_clock() -> None:
+    async def scenario(rig, s) -> None:
+        for act in (lambda: s.on_turn(Turn("")), lambda: s.input_text(" "), s.on_reply_done):
+            rig.now += 100
+            await act()
+            await s.tick()
+            assert not s.ended
+        rig.now += 119
+        await s.tick()
+        assert not s.ended
+    run(scenario)
+
+
+def test_idle_does_not_cut_off_the_user_or_a_reply() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        rig.now += 121
+        await s.tick()
+        assert not s.ended
+        await s.on_turn(Turn("hello"))
+        rig.now += 121
+        await s.tick()
+        assert not s.ended
+    run(scenario)
+
+
+def test_idle_zero_never_ends() -> None:
+    async def scenario(rig, s) -> None:
+        rig.now += 1e6
+        await s.tick()
+        assert not s.ended
+    run(scenario, idle_end_seconds=0)
+
+
+# ---- start, errors and the end -----------------------------------------------------------------
+
+def test_start_with_text_runs_it_as_first_turn() -> None:
+    async def scenario() -> None:
+        rig = Rig()
+        await rig.session.start("wake", "open my downloads")
+        assert rig.calls("user_text") == [("open my downloads",)]
+        assert [e[0] for e in rig.log if e[0] in ("start", "respond")] == ["start", "respond"]
+        assert rig.session.session_id.startswith("live-") and len(rig.session.session_id) == 13
+    asyncio.run(scenario())
+
+
+def test_brain_that_cannot_start_ends_the_session() -> None:
+    async def scenario() -> None:
+        rig = Rig()
+        rig.brain.fail = "start"
+        await rig.session.start("menu", "hello")
+        assert rig.of("live.ended")[0]["reason"] == "error" and not rig.calls("user_text")
+    asyncio.run(scenario())
+
+
+def test_audio_goes_to_the_brain() -> None:
+    async def scenario(rig, s) -> None:
+        await s.feed_audio(b"\x01\x02")
+        assert rig.calls("feed_audio") == [(b"\x01\x02",)]
+    run(scenario)
+
+
+def test_brain_error_ends_session_with_reason_error() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_error("connection lost")
+        assert rig.events[-2:] == [
+            {"type": "error", "message": "connection lost"},
+            {"type": "live.ended", "reason": "error", "message": "connection lost"}]
+        assert rig.calls("close") == [()]
+    run(scenario)
+
+
+def test_failing_emit_ends_session_without_raising() -> None:
+    async def scenario(rig, s) -> None:
+        rig.emit_fails = True
+        await s.on_turn(Turn("hello"))
+        assert s.ended and rig.calls("close") == [()] and not rig.calls("respond")
+    run(scenario)
+
+
+def test_end_is_idempotent() -> None:
+    async def scenario(rig, s) -> None:
+        rig.brain.fail = "close"     # a brain that fails to close is not the caller's problem
+        await asyncio.gather(s.end("user"), s.end("idle"))
+        await s.end("error", "late")
+        assert rig.of("live.ended") == [{"type": "live.ended", "reason": "user"}]
+        assert rig.calls("close") == [()]
+    run(scenario)
+
+
+def test_end_leaves_the_task_running_and_cancels_helpers() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        await s.on_turn(Turn())
+        await settle()
+        helpers = list(s._helpers)
+        assert len(helpers) == 2
+        await s.end("user")
+        await settle()
+        assert all(h.cancelled() for h in helpers)
+        assert not rig.handles[0].done.done() and not rig.calls("stop_all")
+        rig.handles[0].done.set_result("Opened.")
+        await settle()
+        assert not rig.calls("add_context")
+    run(scenario)
+
+
+@pytest.mark.parametrize("act", [
+    lambda s: s.start("menu", "hi"), lambda s: s.feed_audio(b"\x00\x00"),
+    lambda s: s.input_text("hi"), lambda s: s.interrupted("i1", 5),
+    lambda s: s.confirm_prompt_done("c1"), lambda s: s.tick(), lambda s: s.on_speech_start(),
+    lambda s: s.on_turn(Turn("stop")), lambda s: s.on_audio(b"\x00\x00", "i1"),
+    lambda s: s.on_transcript("user", "hi", True), lambda s: s.on_reply_done(),
+    lambda s: s.on_error("x"), lambda s: s.on_tool_call("do_task", {"goal": "x"}),
+])
+def test_nothing_happens_after_the_end(act) -> None:
+    async def scenario(rig, s) -> None:
+        await s.end("user")
+        rig.log.clear()
+        rig.events.clear()
+        rig.now += 1000
+        await act(s)
+        assert not rig.log and not rig.events and not rig.goals
+        assert s.take_tool_image() is None and not s.prompts_done
+    run(scenario)
+
+
+def test_confirm_prompt_done_is_remembered() -> None:
+    async def scenario(rig, s) -> None:
+        await s.confirm_prompt_done("c1")
+        assert s.prompts_done == {"c1"}
+    run(scenario)
