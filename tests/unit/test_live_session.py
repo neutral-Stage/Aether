@@ -64,6 +64,7 @@ class Rig:
         self.events: list[dict] = []
         self.now = 1000.0
         self.window: WindowState | Exception = NOTES
+        self.next_windows: list[WindowState | Exception] = []     # used up before `window`
         self.png: str | Exception | None = None
         self.busy = False
         self.emit_fails = False
@@ -102,9 +103,10 @@ class Rig:
         return self.png
 
     async def _front(self) -> WindowState:
-        if isinstance(self.window, Exception):
-            raise self.window
-        return self.window
+        window = self.next_windows.pop(0) if self.next_windows else self.window
+        if isinstance(window, Exception):
+            raise window
+        return window
 
     def _not_used(self, *_args):
         raise AssertionError("confirmations and questions are not routed here")
@@ -188,6 +190,7 @@ def test_gated_front_window_sends_note_not_frame(tmp_path) -> None:
         await s.on_turn(Turn("what is this"))
         [(png, note)] = rig.calls("respond")
         assert png is None and "password manager" in note
+        assert not rig.calls("capture")     # not even looked at
         # The withheld frame was never sent, so it still counts as new.
         rig.window = NOTES
         await s.on_turn(Turn("and now"))
@@ -221,6 +224,28 @@ def test_unreadable_front_window_is_an_unknown_window(tmp_path) -> None:
         rig.window = RuntimeError("no accessibility")
         await s.on_turn(Turn("what is this"))
         assert rig.calls("respond") == [(rig.png, "")] and not rig.of("error")
+    run(scenario)
+
+
+@pytest.mark.parametrize(("second", "reason"), [
+    (PASSWORDS, "password manager"),
+    (WindowState("Mail", "com.apple.mail", "Trip"), "the window changed"),
+    (WindowState("Notes", "com.apple.Notes", "Packing"), "the window changed"),
+    (WindowState("Notes", "com.apple.Notes", "Trip", pid=7), "the window changed"),
+    (WindowState("Notes", "com.apple.Notes", "Trip", window_id=7), "the window changed"),
+    (RuntimeError("no accessibility"), "the window changed"),
+])
+def test_window_that_changes_during_the_capture_withholds_the_frame(tmp_path, second, reason) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        rig.next_windows = [NOTES, second]
+        await s.on_turn(Turn("what is this"))
+        assert rig.calls("respond") == [(None, f"The screen was not shared: {reason}.")]
+        rig.next_windows = [NOTES, second]
+        assert reason in await s.on_tool_call("look_at_screen", {})
+        assert s.take_tool_image() is None
+        await s.on_turn(Turn("and now"))
+        assert rig.calls("respond")[1] == (rig.png, "")
     run(scenario)
 
 
@@ -348,6 +373,76 @@ def test_reply_done_does_not_hide_that_the_user_is_talking() -> None:
     run(scenario)
 
 
+def test_speech_while_thinking_cancels_the_pending_reply() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("open the"))
+        await s.on_speech_start()
+        assert rig.calls("interrupt") == [(None, 0)] and not rig.of("live.interrupt")
+        assert s.state == "hearing"
+        # What is left of the cancelled reply changes nothing.
+        await s.on_audio(b"\x00\x00", "old")
+        await s.on_reply_done()
+        assert s.state == "hearing"
+        await s.on_turn(Turn("notes app"))
+        assert len(rig.calls("respond")) == 2 and s.state == "thinking"
+        await s.on_audio(b"\x00\x00", "old")
+        assert s.state == "thinking" and not rig.of("response.output_audio.delta")
+        await s.on_audio(b"\x00\x00", "new")
+        assert s.state == "speaking"
+        await s.on_reply_done()
+        assert s.state == "listening"
+    run(scenario)
+
+
+def test_speech_during_the_capture_leaves_the_answer_to_the_next_turn() -> None:
+    async def scenario(rig, s) -> None:
+        gate = asyncio.Event()
+
+        async def slow_capture() -> None:
+            await gate.wait()
+        s.deps.capture_screen = slow_capture
+        first, queued = Turn(), Turn()
+        turns = [asyncio.create_task(s.on_turn(t)) for t in (first, queued)]
+        await settle()
+        await s.on_speech_start()
+        gate.set()
+        await asyncio.gather(*turns)
+        assert not rig.calls("respond") and s.state == "hearing"
+        first.set_text("stop")     # still obeyed
+        await settle()
+        assert rig.calls("stop_all") == [()] and s.state == "hearing"
+        await s.on_turn(Turn("hello"))
+        assert len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_late_end_of_a_cancelled_reply_during_the_next_capture() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("one"))
+        await s.on_speech_start()
+
+        async def capture() -> None:
+            await s.on_audio(b"\x00\x00", "old")
+            await s.on_reply_done()
+            assert s.state == "thinking"
+        s.deps.capture_screen = capture
+        await s.on_turn(Turn("two"))
+        assert s.state == "thinking" and len(rig.calls("respond")) == 2
+        assert not rig.of("error")
+    run(scenario)
+
+
+def test_reply_goes_on_after_the_stop_tool_cut_its_first_words() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_tool_call("stop_task", {})
+        await s.on_audio(b"\x00\x00", "i2")
+        assert s.state == "speaking"
+        await s.on_reply_done()
+        assert s.state == "listening"
+    run(scenario)
+
+
 # ---- stop and end phrases -----------------------------------------------------------------
 
 def test_stop_phrase_calls_stop_all_and_keeps_live_on() -> None:
@@ -466,6 +561,7 @@ def test_failed_task_is_reported_the_same_way() -> None:
         await settle()
         [(text, respond)] = rig.calls("add_context")
         assert "no such app" in text and respond is True
+        await s.on_reply_done()
         await s.on_tool_call("do_task", {"goal": "open notes"})
         rig.handles[1].done.cancel()
         await settle()
@@ -490,6 +586,7 @@ def test_stopped_task_does_not_make_aether_talk() -> None:
         await s.on_turn(Turn("stop"))
         await s.on_turn(Turn("what time is it"))     # already clears the stop flag
         rig.handles[0].done.set_result("Stopped by the user.")
+        await s.on_reply_done()
         await settle()
         [(text, respond)] = rig.calls("add_context")
         assert "Stopped by the user." in text and respond is False
@@ -508,6 +605,106 @@ def test_task_result_reply_clears_the_stop_flag_first() -> None:
         rig.handles[0].done.set_result("Opened.")
         await settle()
         assert [e[0] for e in rig.log][-2:] == ["clear_stop", "add_context"]
+    run(scenario)
+
+
+async def finish_task(rig, s, result: str) -> None:
+    """Run a task to its end without letting the conversation move on."""
+    await s.on_tool_call("do_task", {"goal": "open notes"})
+    rig.handles[-1].done.set_result(result)
+    await settle()
+
+
+def test_result_waits_for_the_reply_to_finish() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("open notes"))
+        await finish_task(rig, s, "Opened.")
+        assert s.state == "thinking" and not rig.calls("add_context")
+        await s.on_audio(b"\x00\x00", "i1")
+        await settle()
+        assert s.state == "speaking" and not rig.calls("add_context")
+        await s.on_reply_done()
+        await settle()
+        assert rig.calls("add_context") == [("Task finished: Opened.", True)]
+    run(scenario)
+
+
+def test_result_waits_for_the_user_and_their_answer() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await finish_task(rig, s, "Opened.")
+        await s.on_turn(Turn("what time is it"))
+        await settle()
+        assert len(rig.calls("respond")) == 1 and not rig.calls("add_context")
+        await s.on_reply_done()
+        await settle()
+        assert len(rig.calls("add_context")) == 1
+    run(scenario)
+
+
+def test_result_is_told_when_the_user_said_nothing_after_all() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await finish_task(rig, s, "Opened.")
+        await s.on_turn(Turn(""))
+        await settle()
+        assert len(rig.calls("add_context")) == 1
+    run(scenario)
+
+
+def test_held_results_come_one_at_a_time_in_order() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x00\x00", "i1")
+        await finish_task(rig, s, "one")
+        await finish_task(rig, s, "two")
+        await s.on_reply_done()
+        await settle()
+        assert rig.calls("add_context") == [("Task finished: one", True)]
+        await s.on_reply_done()
+        await settle()
+        assert rig.calls("add_context")[1:] == [("Task finished: two", True)]
+    run(scenario)
+
+
+def test_stop_makes_held_results_silent() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x00\x00", "i1")
+        await finish_task(rig, s, "one")
+        await finish_task(rig, s, "two")
+        await s.on_turn(Turn("stop"))
+        await settle()
+        assert rig.calls("add_context") == [("Task finished: one", False), ("Task finished: two", False)]
+        assert s.state == "listening"
+    run(scenario)
+
+
+def test_result_is_kept_when_the_user_starts_talking_as_it_is_delivered() -> None:
+    async def scenario(rig, s) -> None:
+        emit = s.deps.emit
+
+        async def talk_over(event: dict) -> None:
+            await emit(event)
+            if event.get("state") == "thinking" and not rig.calls("respond"):
+                await s.on_speech_start()
+        s.deps.emit = talk_over
+        await finish_task(rig, s, "Opened.")
+        assert s.state == "hearing" and not rig.calls("add_context")
+        s.deps.emit = emit
+        await s.on_turn(Turn("hello"))
+        await s.on_reply_done()
+        await settle()
+        assert rig.calls("add_context") == [("Task finished: Opened.", True)]
+    run(scenario)
+
+
+def test_end_drops_held_results() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_audio(b"\x00\x00", "i1")
+        await finish_task(rig, s, "Opened.")
+        await s.end("user")
+        await s.on_reply_done()
+        await settle()
+        assert not rig.calls("add_context")
     run(scenario)
 
 
@@ -569,6 +766,7 @@ def test_look_at_screen_is_gated(tmp_path) -> None:
         rig.window = PASSWORDS
         answer = await s.on_tool_call("look_at_screen", {})
         assert "not shared" in answer and "password manager" in answer
+        assert len(rig.calls("capture")) == 1
         assert s.take_tool_image() is None
         rig.window, rig.png = NOTES, None
         assert "could not" in await s.on_tool_call("look_at_screen", {})

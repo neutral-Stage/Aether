@@ -97,17 +97,24 @@ class Brain(Protocol):
     async def respond(self, *, screen_png: str | None = None, note: str = "") -> None:
         """Answer the last turn, with a screenshot and a note for the model if given.
 
+        A turn the user talked on after gets no ``respond`` of its own: its words stay in the
+        conversation, and the next turn's reply covers both.
+
         Returns once the reply is requested, not when it is over: the session handles
         no other turn until then.
         """
 
     async def add_context(self, text: str, *, respond: bool) -> None:
         """Tell the model something the user did not say, and have it speak up if
-        ``respond``. Can come at any time, also during a reply. Returns like ``respond``."""
+        ``respond``. Only comes while the user is quiet and no reply is in progress.
+        Returns like ``respond``."""
 
     async def interrupt(self, item_id: str | None, audio_end_ms: int) -> None:
-        """Cut the reply at the last audio the user heard. ``item_id`` is None when none of
-        it was heard."""
+        """Cut the reply at the last audio the user heard.
+
+        ``item_id=None`` means "cancel the reply being produced, nothing was heard". It can
+        come just before the reply was requested, and is then a no-op.
+        """
 
     async def close(self) -> None:
         """Let go of everything. May be called from inside a ``BrainSink`` method."""
