@@ -41,7 +41,7 @@ class FakeBrain:
 
     async def user_text(self, text: str) -> None:
         self._did("user_text", text)
-        await self.sink.on_turn(Turn(text))
+        await self.sink.on_turn(Turn(text, typed=True))
 
     async def respond(self, *, screen_png: str | None = None, note: str = "") -> None:
         self._did("respond", screen_png, note)
@@ -66,6 +66,7 @@ class Rig:
         self.window = NOTES
         self.png: str | Exception | None = None
         self.on_capture = None     # an async function to run in place of the capture
+        self.stop_gate: asyncio.Event | None = None     # holds up stop_all
         self.busy = False
         self.emit_fails = False
         self.handles: list[TaskHandle] = []
@@ -95,6 +96,9 @@ class Rig:
 
     async def _stop_all(self) -> None:
         self.log.append(("stop_all",))
+        if self.stop_gate:
+            await self.stop_gate.wait()
+        self.log.append(("stopped",))
 
     async def _capture(self) -> str | None:
         if self.on_capture:
@@ -276,8 +280,71 @@ def test_rest_of_an_interrupted_reply_is_not_played() -> None:
         await s.on_speech_start()
         await s.on_audio(b"\x03\x04", "i1")
         assert len(rig.of("response.output_audio.delta")) == 1 and s.state == "hearing"
+        # Not even what the same reply says next, until a new reply is asked for.
         await s.on_audio(b"\x05\x06", "i2")
-        assert len(rig.of("response.output_audio.delta")) == 2
+        assert len(rig.of("response.output_audio.delta")) == 1 and s.state == "hearing"
+        await s.on_turn(Turn("hello"))
+        await s.on_audio(b"\x05\x06", "i2")
+        assert len(rig.of("response.output_audio.delta")) == 1 and s.state == "thinking"
+        await s.on_audio(b"\x05\x06", "i3")
+        assert len(rig.of("response.output_audio.delta")) == 2 and s.state == "speaking"
+        assert "speaking" not in rig.states[2:-1]
+    run(scenario)
+
+
+def test_typing_while_speaking_cuts_the_reply() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("one"))
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.input_text("two")
+        assert len(rig.of("live.interrupt")) == 1 and len(rig.calls("respond")) == 2
+        await s.on_audio(b"\x00\x00", "i1")
+        assert s.state == "thinking"
+        await s.on_audio(b"\x00\x00", "i2")
+        await s.on_reply_done()
+        assert s.state == "listening"
+    run(scenario)
+
+
+def test_typing_while_thinking_cancels_the_reply() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("one"))
+        await s.input_text("two")
+        assert [e[0] for e in rig.log if e[0] in ("respond", "interrupt")] \
+            == ["respond", "interrupt", "respond"]
+        assert rig.calls("interrupt") == [(None, 0)] and not rig.of("live.interrupt")
+        assert s.state == "thinking"
+    run(scenario)
+
+
+@pytest.mark.parametrize("said", ["and tomorrow", ""])
+def test_typing_while_the_user_talks_is_answered_after_they_finish(said) -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await s.input_text("what time is it")
+        assert not rig.calls("respond") and s.state == "hearing"
+        await s.on_turn(Turn(said))
+        assert len(rig.calls("respond")) == 1 and s.state == "thinking"
+    run(scenario)
+
+
+def test_typed_stop_works_while_the_user_talks() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await s.input_text("stop")
+        assert rig.calls("stop_all") == [()] and s.state == "hearing"
+    run(scenario)
+
+
+def test_late_answer_about_an_old_reply_does_not_cancel_the_new_one() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("one"))
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.input_text("two")
+        await s.interrupted(None, 0)     # the app had not played anything of the old one
+        assert not rig.calls("interrupt")
+        await s.interrupted("i1", 300)     # names the old one: the brain can tell
+        assert rig.calls("interrupt") == [("i1", 300)]
     run(scenario)
 
 
@@ -288,6 +355,7 @@ def test_reply_still_playing_after_it_was_generated_can_be_interrupted() -> None
         rig.now += 1
         await s.on_speech_start()
         assert len(rig.of("live.interrupt")) == 1
+        await s.on_turn(Turn("hello"))
         await s.on_audio(bytes(48_000 * 3), "i2")
         await s.on_reply_done()
         rig.now += 4
@@ -446,12 +514,45 @@ def test_answered_or_stopped_question_is_not_asked_again() -> None:
 
 def test_reply_goes_on_after_the_stop_tool_cut_its_first_words() -> None:
     async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("quit doing that"))
         await s.on_audio(b"\x00\x00", "i1")
         await s.on_tool_call("stop_task", {})
+        assert len(rig.of("live.interrupt")) == 1 and s.state == "thinking"
+        await s.on_audio(b"\x00\x00", "i1")
+        assert s.state == "thinking"
+        await s.interrupted("i1", 100)     # the app's answer must not end the reply
+        assert not rig.calls("interrupt")
         await s.on_audio(b"\x00\x00", "i2")
         assert s.state == "speaking"
         await s.on_reply_done()
         assert s.state == "listening"
+    run(scenario)
+
+
+def test_results_wait_for_a_reply_the_stop_tool_silenced() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        await s.on_turn(Turn("quit doing that and open mail"))
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_tool_call("stop_task", {})
+        rig.handles[0].done.set_result("Stopped")
+        await settle()
+        await finish_task(rig, s, "Opened")
+        assert not rig.calls("add_context")
+        await s.on_reply_done()
+        await settle()
+        assert rig.calls("add_context") == [("Task finished: Stopped", False), ("Task finished: Opened", True)]
+    run(scenario)
+
+
+def test_noise_after_a_silenced_reply_does_not_ask_again() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("quit doing that"))
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_tool_call("stop_task", {})
+        await s.on_speech_start()
+        await s.on_turn(Turn(""))
+        assert len(rig.calls("respond")) == 1 and s.state == "listening"
     run(scenario)
 
 
@@ -511,6 +612,75 @@ def test_late_text_applies_stop_and_end() -> None:
         turn.set_text("that's all")
         await settle()
         assert rig.of("live.ended")[0]["reason"] == "user"
+    run(scenario)
+
+
+def test_reply_waits_for_a_slow_stop_and_then_clears_the_flag() -> None:
+    async def scenario(rig, s) -> None:
+        rig.stop_gate = asyncio.Event()
+        late = Turn()
+        await s.on_turn(late)
+        late.set_text("stop")
+        await settle()
+        question = asyncio.create_task(s.on_turn(Turn("what time is it")))
+        await settle()
+        rig.stop_gate.set()
+        await question
+        await settle()
+        order = [e[0] for e in rig.log if e[0] not in ("start", "capture")]
+        assert order == ["respond", "interrupt", "stop_all", "stopped", "clear_stop", "respond"]
+        assert s.state == "thinking"
+    run(scenario)
+
+
+def test_late_stop_leaves_the_reply_to_a_newer_turn_alone() -> None:
+    async def scenario(rig, s) -> None:
+        late = Turn()
+        await s.on_turn(late)
+        await s.on_speech_start()
+        await s.on_turn(Turn("what time is it"))
+        await s.on_audio(b"\x00\x00", "i2")
+        late.set_text("stop")
+        await settle()
+        assert rig.calls("stop_all") == [()] and s.state == "speaking"
+        assert rig.calls("interrupt") == [(None, 0)] and not rig.of("live.interrupt")
+    run(scenario)
+
+
+def test_late_stop_is_not_answered_when_noise_follows() -> None:
+    async def scenario(rig, s) -> None:
+        late = Turn()
+        await s.on_turn(late)
+        await s.on_speech_start()
+        late.set_text("stop")
+        await settle()
+        await s.on_turn(Turn(""))
+        assert len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_ending_live_does_not_lose_a_stop_under_way() -> None:
+    async def scenario(rig, s) -> None:
+        rig.stop_gate = asyncio.Event()
+        late = Turn()
+        await s.on_turn(late)
+        late.set_text("stop")
+        await settle()
+        await s.end("user")
+        await settle()
+        rig.stop_gate.set()
+        await settle()
+        assert rig.calls("stopped") == [()]
+    run(scenario)
+
+
+def test_ending_during_the_capture_of_a_late_turn_leaves_no_watcher() -> None:
+    async def scenario(rig, s) -> None:
+        async def capture() -> None:
+            await s.end("user")
+        rig.on_capture = capture
+        await s.on_turn(Turn())
+        assert not s._helpers and not rig.calls("respond")
     run(scenario)
 
 
@@ -610,6 +780,26 @@ def test_stopped_task_does_not_make_aether_talk() -> None:
     run(scenario)
 
 
+def test_stop_while_a_task_is_starting_stops_it_too() -> None:
+    async def scenario(rig, s) -> None:
+        start, gate = s.deps.start_task, asyncio.Event()
+
+        async def slow_start(goal: str, session_id: str) -> TaskHandle:
+            await gate.wait()
+            return await start(goal, session_id)
+        s.deps.start_task = slow_start
+        call = asyncio.create_task(s.on_tool_call("do_task", {"goal": "open notes"}))
+        await settle()
+        await s.on_turn(Turn("stop"))
+        gate.set()
+        assert "stopped" in await call
+        assert len(rig.calls("stop_all")) == 2 and s.run_ids == {"run-1"}
+        rig.handles[0].done.set_result("Stopped.")
+        await settle()
+        assert rig.calls("add_context") == [("Task finished: Stopped.", False)]
+    run(scenario)
+
+
 def test_task_result_reply_clears_the_stop_flag_first() -> None:
     async def scenario(rig, s) -> None:
         await s.on_turn(Turn("stop"))
@@ -690,7 +880,8 @@ def test_stop_makes_held_results_silent() -> None:
     run(scenario)
 
 
-def test_result_is_kept_when_the_user_starts_talking_as_it_is_delivered() -> None:
+@pytest.mark.parametrize("said", ["hello", ""])
+def test_result_is_kept_when_the_user_starts_talking_as_it_is_delivered(said) -> None:
     async def scenario(rig, s) -> None:
         emit = s.deps.emit
 
@@ -702,8 +893,10 @@ def test_result_is_kept_when_the_user_starts_talking_as_it_is_delivered() -> Non
         await finish_task(rig, s, "Opened.")
         assert s.state == "hearing" and not rig.calls("add_context")
         s.deps.emit = emit
-        await s.on_turn(Turn("hello"))
-        await s.on_reply_done()
+        await s.on_turn(Turn(said))
+        assert len(rig.calls("respond")) == (1 if said else 0)
+        if said:
+            await s.on_reply_done()
         await settle()
         assert rig.calls("add_context") == [("Task finished: Opened.", True)]
     run(scenario)

@@ -18,8 +18,8 @@ from typing import Any
 from ..screen_memory.privacy import WindowState
 from . import phrases
 from .approval import PendingConfirm
-from .audio import SAMPLE_RATE
 from .brain import Brain, Turn
+from .reply import ReplyTracker
 from .screen_source import ScreenSource
 
 log = logging.getLogger(__name__)
@@ -74,26 +74,19 @@ class LiveSession:
 
         # What `state` is made of.
         self._hearing = False
-        self._reply: str | None = None          # None | "thinking" | "speaking"
+        self._reply = ReplyTracker(deps.clock)
         self._task: TaskHandle | None = None
         self._shown_state: str | None = None    # the last one emitted
 
         self._task_starting = False
         self._task_stopped = False              # its result must not make Aether talk
         self._stop_flag_set = False             # clear it before the next reply
+        self._stops: set[asyncio.Future[None]] = set()     # `stop_all` calls under way
 
         self._speech_starts = 0                 # tells whether the user spoke again meanwhile
         self._turns_open = 0                    # turns waiting or being handled
         self._results: deque[tuple[str, bool]] = deque()     # (text, say it?), held until quiet
         self._delivering = False
-
-        self._item_id: str | None = None        # the reply audio last sent to the app
-        self._cut_items: set[str | None] = set()     # interrupted: drop the rest of them
-        # How far the reply last cut had come, until the next one begins: None when no reply
-        # was cut, "thinking" when none of it was heard, "speaking" otherwise.
-        self._cut_at: str | None = None
-        self._unanswered = False                # speech, maybe only noise, cancelled a reply
-        self._playing_until = 0.0               # when the app runs out of reply audio
 
         self._screen = ScreenSource(deps.capture_screen, deps.front_window)
         self._tool_image: str | None = None
@@ -102,11 +95,9 @@ class LiveSession:
     @property
     def state(self) -> str:
         """listening | hearing | thinking | speaking | working"""
-        if self._reply == "speaking":
-            return "speaking"
-        if self._hearing:
+        if self._hearing and self._reply.phase != "speaking":
             return "hearing"
-        return self._reply or ("working" if self._task else "listening")
+        return self._reply.phase or ("working" if self._task else "listening")
 
     # ---- from the app --------------------------------------------------------------------
 
@@ -147,7 +138,7 @@ class LiveSession:
 
     async def interrupted(self, item_id: str | None, audio_end_ms: int) -> None:
         """The app's answer to `live.interrupt`: how much of the reply was heard."""
-        if self.ended:
+        if self.ended or not self._reply.ends_at(item_id):
             return
         try:
             await self.brain.interrupt(item_id, audio_end_ms)
@@ -164,7 +155,7 @@ class LiveSession:
         limit = self.settings.idle_end_seconds
         if self.ended or limit <= 0 or self.state != "listening":
             return
-        quiet_since = max(self._active_at, self._playing_until)
+        quiet_since = max(self._active_at, self._reply.playing_until)
         if self.deps.clock() - quiet_since >= limit:
             await self.end("idle")
 
@@ -199,20 +190,18 @@ class LiveSession:
         self._touch()
         self._hearing = True
         self._speech_starts += 1
-        if self._reply == "thinking":
-            self._unanswered = True
         try:
-            await self._drop_pending_reply()
+            await self._cut_reply()
         except Exception as exc:  # noqa: BLE001
             await self._report("The reply could not be cancelled", exc)
-        await self._cut_speech()
         await self._show_state()
 
     async def on_turn(self, turn: Turn) -> None:
         if self.ended:
             return
         self._touch()
-        self._hearing = False
+        if not turn.typed:
+            self._hearing = False
         speech = self._speech_starts
         self._turns_open += 1
         try:
@@ -222,7 +211,7 @@ class LiveSession:
                 try:
                     await self._handle_turn(turn, speech)
                 except Exception as exc:  # noqa: BLE001
-                    self._reply = None
+                    self._reply.close()
                     await self._report("That did not work", exc)
                 await self._show_state()
         finally:
@@ -230,16 +219,8 @@ class LiveSession:
         self._deliver_when_quiet()
 
     async def on_audio(self, pcm16: bytes, item_id: str) -> None:
-        if self.ended or not pcm16 or item_id in self._cut_items:
+        if self.ended or not pcm16 or not self._reply.audio(pcm16, item_id):
             return
-        if self._cut_at == "thinking":     # the first audio of a reply cancelled before it
-            self._cut_items.add(item_id)
-            return
-        self._cut_at = None
-        self._reply = "speaking"
-        self._item_id = item_id
-        seconds = len(pcm16) / (2 * SAMPLE_RATE)
-        self._playing_until = max(self._playing_until, self.deps.clock()) + seconds
         await self._show_state()
         await self._emit({"type": "response.output_audio.delta", "item_id": item_id,
                           "delta": base64.b64encode(pcm16).decode("ascii")})
@@ -256,7 +237,7 @@ class LiveSession:
             if name == "do_task":
                 return await self._do_task(" ".join(str(args.get("goal") or "").split()))
             if name == "stop_task":
-                await self._stop()
+                await self._stop(self._silence_reply)
                 return "Stopped."
             if name == "end_session":
                 await self.end("user")
@@ -272,10 +253,9 @@ class LiveSession:
         return None if self.ended else png
 
     async def on_reply_done(self) -> None:
-        if self.ended or self._cut_at:     # the end of a reply that was cut
+        if self.ended or not self._reply.done():
             return
         self._touch()
-        self._reply = None
         await self._show_state()
         self._deliver_when_quiet()
 
@@ -286,30 +266,38 @@ class LiveSession:
     # ---- turns -----------------------------------------------------------------------------
 
     async def _handle_turn(self, turn: Turn, speech: int) -> None:
-        """``speech`` is the count of speech starts when the turn was committed. Once the user
-        talks again, the reply is left to the turn that follows."""
+        """``speech`` is the count of speech starts when the turn was committed."""
         # Task 5: a waiting confirmation, then a waiting question, is checked here, before
         # stop and end phrases.
         late = not turn.ready
         if not late and await self._needs_no_reply(turn, speech):
             return
-        png, note = None, ""
-        if speech == self._speech_starts:
-            self._reply = "thinking"
+        png, note, number = None, "", None
+        if not self._talked_over(speech):
+            await self._cut_reply()     # still going when this turn was typed
+            number = self._reply.expect()
             await self._show_state()
             png, note = await self._screen_for_turn()
         # The text may have landed meanwhile, which saves a reply to "stop".
         if late and turn.ready:
-            self._reply = None
+            self._reply.close()
             if await self._needs_no_reply(turn, speech):
                 return
-        elif late:
-            self._spawn(self._watch_late_text(turn))
-        if speech != self._speech_starts or not await self._begin_reply():
+        elif late and not self.ended:
+            self._spawn(self._watch_late_text(turn, number))
+        if self._talked_over(speech):
+            self._reply.close()
+            self._reply.unanswered = True
+            return
+        if not await self._begin_reply():
             return
         await self.brain.respond(screen_png=png, note=note)
         if png:
             self._screen.mark_sent()
+
+    def _talked_over(self, speech: int) -> bool:
+        """Whether the user is talking, or did since: the reply is left to what they say."""
+        return self._hearing or speech != self._speech_starts
 
     async def _screen_for_turn(self) -> tuple[str | None, str]:
         """The frame to attach to a turn and a note for the brain, if any."""
@@ -326,84 +314,83 @@ class LiveSession:
         text = await turn.text(0) or ""
         if text.strip():
             return await self._run_command(text)
-        # Only noise. If it cancelled a reply, ask for that one again.
-        if self._unanswered and speech == self._speech_starts and await self._begin_reply():
+        # Only noise. If it cost an earlier turn its reply, ask for that one again.
+        if self._reply.unanswered and not self._talked_over(speech) and await self._begin_reply():
             await self.brain.respond()
         return True
 
-    async def _run_command(self, text: str) -> bool:
+    async def _run_command(self, text: str, *, cut_reply: bool = True) -> bool:
         """Carry out a stop or end phrase. False when it is neither."""
         if phrases.is_stop(text):
-            await self._stop(drop_reply=True)
+            await self._stop(self._cut_reply if cut_reply else None)
             return True
         if phrases.is_end(text):
             await self.end("user")
             return True
         return False
 
-    async def _watch_late_text(self, turn: Turn) -> None:
+    async def _watch_late_text(self, turn: Turn, number: int | None) -> None:
+        """Carry out a command whose text comes late. ``number`` is the reply to that turn: a
+        newer one is left alone."""
         text = await turn.text(LATE_TEXT_SECONDS)
         if text is None or self.ended:
             return
         try:
-            await self._run_command(text)
+            await self._run_command(text, cut_reply=number == self._reply.number)
         except Exception as exc:  # noqa: BLE001
             await self._report("That did not work", exc)
 
     async def _begin_reply(self) -> bool:
-        """Get ready to ask the brain for a reply. False when the session is over or the user
-        started talking."""
-        speech = self._speech_starts
-        self._reply = "thinking"
+        """Get ready to ask the brain for a reply. False when the session is over or the reply
+        was cut before it began."""
+        number = self._reply.expect()
         await self._show_state()
-        if self.ended or speech != self._speech_starts:
+        while self._stops:     # or the stop would hit this reply, with its flag left set
+            await asyncio.wait(self._stops)
+        if self.ended or self._reply.phase != "thinking" or number != self._reply.number:
             return False
-        self._cut_at = None
-        self._unanswered = False
+        self._reply.requested()
         if self._stop_flag_set:
             self._stop_flag_set = False
             self.deps.clear_stop()
         return True
 
-    async def _stop(self, *, drop_reply: bool = False) -> None:
-        """Stop all work and stop talking, but stay on.
-
-        ``drop_reply`` also drops a reply that has not been heard yet. A tool call does
-        not: it comes from inside that reply.
-        """
+    async def _stop(self, quiet_reply: Callable[[], Awaitable[None]] | None) -> None:
+        """Stop all work, but stay on. ``quiet_reply`` is what to do about the reply, if anything."""
         self._task_stopped = True
-        self._unanswered = False
         self._results = deque((text, False) for text, _ in self._results)
-        await self._cut_speech()
+        stopping = self._start_stop()
         try:
-            await self.deps.stop_all()
+            if quiet_reply:
+                await quiet_reply()
+                self._reply.unanswered = False
         finally:
-            self._stop_flag_set = True
-        if drop_reply and not self.ended:
-            await self._drop_pending_reply()
+            await asyncio.shield(stopping)
         await self._show_state()
         self._deliver_when_quiet()
 
-    async def _drop_pending_reply(self) -> None:
-        """Cancel a reply that was asked for but not heard yet, if there is one."""
-        if self._reply == "thinking":
-            self._reply = None
-            self._cut_at = "thinking"
-            await self.brain.interrupt(None, 0)
+    def _start_stop(self) -> asyncio.Future[None]:
+        """Run `stop_all`. It is not one of the helpers: a stop outlives the session."""
+        self._stop_flag_set = True
+        stopping = asyncio.ensure_future(self.deps.stop_all())
+        self._stops.add(stopping)
+        stopping.add_done_callback(self._stops.discard)
+        return stopping
 
-    async def _cut_speech(self) -> None:
-        """If Aether can be heard, have the app stop playback.
+    async def _cut_reply(self) -> None:
+        """End the reply, whether still to come or playing."""
+        pending, audible = self._reply.cut()
+        try:
+            if pending:
+                await self.brain.interrupt(None, 0)
+        finally:
+            if audible:     # the app answers with how much was heard, see `interrupted`
+                await self._emit({"type": "live.interrupt"})
 
-        Audio arrives faster than it plays, so a reply can still be playing after it is done.
-        """
-        if self._reply != "speaking" and self.deps.clock() >= self._playing_until:
-            return
-        if self._reply == "speaking":
-            self._reply = None
-            self._cut_at = "speaking"
-        self._cut_items.add(self._item_id)
-        self._playing_until = 0.0
-        await self._emit({"type": "live.interrupt"})
+    async def _silence_reply(self) -> None:
+        """Stop playback for a tool call, which comes from inside a reply that goes on."""
+        if self._reply.silence():
+            await self._emit({"type": "live.interrupt"})
 
     # ---- tools -------------------------------------------------------------------------------
 
@@ -433,6 +420,9 @@ class LiveSession:
             self._task = handle
             self._spawn(self._watch_task(handle))
             await self._show_state()
+        if self._task_stopped:     # while it was starting, so that stop missed it
+            await asyncio.shield(self._start_stop())
+            return "The task was stopped before it got going."
         return "The task has started. Its result will arrive when it is finished."
 
     async def _watch_task(self, handle: TaskHandle) -> None:
@@ -453,7 +443,7 @@ class LiveSession:
     @property
     def _quiet(self) -> bool:
         """Nobody is talking or about to."""
-        return not (self.ended or self._hearing or self._reply or self._turns_open)
+        return not (self.ended or self._hearing or self._reply.phase or self._turns_open)
 
     def _deliver_when_quiet(self) -> None:
         """Pass on held task results if this is a good moment. Called whenever one may have come."""
@@ -471,11 +461,12 @@ class LiveSession:
                     if speak and not await self._begin_reply():
                         if not self.ended:     # the user started talking: keep it for later
                             self._results.appendleft((text, speak))
+                            self._reply.unanswered = False     # it was no turn's reply
                         return
                     await self.brain.add_context(text, respond=speak)
                 except Exception as exc:  # noqa: BLE001
                     if speak:
-                        self._reply = None
+                        self._reply.close()
                     await self._report("The task's result could not be passed on", exc)
                 await self._show_state()
         finally:

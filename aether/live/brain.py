@@ -21,9 +21,10 @@ class Destination:
 
 
 class Turn:
-    """One thing the user said. Its text may land after the turn itself."""
+    """One thing the user said, or ``typed``. Its text may land after the turn itself."""
 
-    def __init__(self, text: str | None = None) -> None:
+    def __init__(self, text: str | None = None, *, typed: bool = False) -> None:
+        self.typed = typed
         self._text = text
         self._landed = asyncio.Event()
         if text is not None:
@@ -51,15 +52,16 @@ class BrainSink(Protocol):
     """What the brain tells the session. None of these raise."""
 
     async def on_speech_start(self) -> None:
-        """The user started talking. Always followed by ``on_turn``, with blank text if
-        it was only noise."""
+        """The user started talking. Always followed by the ``on_turn`` for that speech,
+        with blank text if it was only noise."""
 
     async def on_turn(self, turn: Turn) -> None:
         """The user finished a turn. The brain does not answer until ``respond``."""
 
     async def on_audio(self, pcm16: bytes, item_id: str) -> None:
-        """Reply audio, 24 kHz mono. ``item_id`` is never reused for another reply: once a
-        reply is interrupted, the rest of its item is dropped."""
+        """Reply audio, 24 kHz mono. ``item_id`` is never reused for another reply. After
+        an interrupt, everything up to the next ``respond`` is dropped, and so are the items
+        it came with."""
 
     async def on_transcript(self, role: str, text: str, final: bool) -> None:
         """What was said, by "user" or "assistant"."""
@@ -71,6 +73,9 @@ class BrainSink(Protocol):
         ``take_tool_image() -> str | None`` for the PNG path to attach with that
         output. It hands each image over once, and returns None when the screen was
         not shared (the text says why).
+
+        ``stop_task`` stops the audio playing, not the reply: it goes on, under a new
+        ``item_id``, and ends with ``on_reply_done`` as usual.
         """
 
     async def on_reply_done(self) -> None:
@@ -92,10 +97,14 @@ class Brain(Protocol):
         """Microphone audio, 24 kHz mono, sent the whole time Live is on."""
 
     async def user_text(self, text: str) -> None:
-        """A typed turn. Comes back through ``sink.on_turn``."""
+        """A typed turn. Comes back as ``sink.on_turn(Turn(text, typed=True))``, without an
+        ``on_speech_start``, and can come during a reply or while the user is talking."""
 
     async def respond(self, *, screen_png: str | None = None, note: str = "") -> None:
         """Answer the last turn, with a screenshot and a note for the model if given.
+
+        The session has already cut any earlier reply, so drop what is left of it. It may have
+        been playing when the user typed, and then its ``interrupt`` is still on its way.
 
         A turn the user talked on after gets no ``respond`` of its own: its words stay in the
         conversation, and the next turn's reply covers both. When noise cancelled a reply,
@@ -114,7 +123,8 @@ class Brain(Protocol):
         """Cut the reply at the last audio the user heard.
 
         ``item_id=None`` means "cancel the reply being produced, nothing was heard". It can
-        come just before the reply was requested, and is then a no-op.
+        come just before the reply was requested, and is then a no-op. An ``item_id`` from an
+        earlier reply only corrects what was heard of that one: leave a newer reply alone.
         """
 
     async def close(self) -> None:
