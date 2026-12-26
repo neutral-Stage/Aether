@@ -23,7 +23,7 @@ from .llm import (INVALID_ARGS_KEY, LLM, TokenGate, collapse_tool_results, prune
                   step_with_tokens)
 from .router import Router, RouteTier, RouterConfig
 from .world_model import VerificationExpectation, WorldModel
-from .focus import FocusTracker
+from .focus import FocusState, FocusTracker
 from .policy import Policy, PolicyConfig, normalize_file_roots
 from .planner import plan_goal, replan
 from . import drafts
@@ -33,7 +33,7 @@ from .audit_log import AuditLog
 from ..knowledge import loader as knowledge
 from ..memory.store import MemoryStore
 from ..memory.skills import SkillStore
-from ..tools.registry import AgentContext, Registry, DEFAULT_REGISTRY
+from ..tools.registry import AgentContext, Registry, ToolSpec, DEFAULT_REGISTRY
 from ..tools.mcp_client import MCPClient
 from ..voice.tts import TTS
 from ..core.metrics import MetricsCollector
@@ -173,6 +173,9 @@ class Agent:
         # (description, what the grant would cover) -> (approved, for the conversation).
         self.confirm_grant_async: Callable[[str, str],
                                            Awaitable[tuple[bool, bool]]] | None = None
+        # What the confirmation being asked is about: tool, impact, money, injection,
+        # rule_of_two, draft. Set fresh right before every confirm hook is awaited.
+        self.confirm_meta: dict = {}
         # The conversation's grants (sidecar runs with a session); None elsewhere.
         self.session_grants: session_grants.SessionGrants | None = None
         # ask_user hook: (question, options) -> answer, or None on timeout/skip.
@@ -308,6 +311,17 @@ class Agent:
             blob += "|label=" + (getattr(focus, "label", "") or "")
         return (name, hashlib.sha1(blob.encode()).hexdigest()[:12])
 
+    def _set_confirm_meta(self, spec: ToolSpec, args: dict,
+                          focus: FocusState | None = None, *,
+                          rule_of_two: bool, draft: bool = False) -> None:
+        self.confirm_meta = {
+            "tool": spec.name,
+            "impact": self.policy.impact_of(spec, args, focus),
+            **self.policy.confirm_flags(spec, args, focus),
+            "rule_of_two": rule_of_two,
+            "draft": draft,
+        }
+
     async def _confirm(self, text: str) -> bool:
         if self.confirm_async is not None:
             return bool(await self.confirm_async(text))
@@ -380,8 +394,8 @@ class Agent:
             return await self._ask_user(args, rid=rid)
         if name == "point_at":
             return await self._point_at(args, step=step)
-        if name == "make_tool":
-            return await self._make_tool(args, step=step, rid=rid)
+        if name == "make_tool" and spec:
+            return await self._make_tool(spec, args, step=step, rid=rid)
 
         from ..tools import integration_tools
 
@@ -442,6 +456,8 @@ class Agent:
             remember = False
             offer = (session_scope is not None and self.session_grants is not None
                      and self.confirm_grant_async is not None)
+            self._set_confirm_meta(spec, args, focus, rule_of_two=ro2,
+                                   draft=draft is not None)
             if draft is not None and self.confirm_draft_async is not None:
                 ok, edits = await self.confirm_draft_async(confirm_text, draft)
                 if ok:
@@ -631,7 +647,8 @@ class Agent:
     def _record_usage(self, resp) -> None:  # noqa: ANN001
         record_usage_for_response(self.metrics, resp)
 
-    async def _make_tool(self, args: dict, *, step: int, rid: str) -> CallOutcome:
+    async def _make_tool(self, spec: ToolSpec, args: dict, *, step: int,
+                         rid: str) -> CallOutcome:
         """Propose → the user approves the exact capabilities → write → check →
         independent review → install → register. Nothing runs before approval."""
         from ..toolsmith import executor, generate, store
@@ -658,11 +675,15 @@ class Agent:
                                + "\n- ".join(errors), error=True)
         existing = store.load(manifest.name)
         confirm_text = toolsmith_tools.approval_text(manifest, replacing=existing is not None)
-        if self._context_is_untrusted():
+        untrusted = self._context_is_untrusted()
+        if untrusted:
             via = getattr(self.world, "untrusted_source", "") or "context"
             confirm_text = (f"⚠️ This run read untrusted content (via {via}). Only approve "
                             "a tool you asked for.\n" + confirm_text)
         self._hud_update(step=f"Asking to create {manifest.name}")
+        # New code asked for by a run that read untrusted content is the same
+        # risk as a rule-of-two action.
+        self._set_confirm_meta(spec, args, rule_of_two=untrusted)
         ok = await self._confirm(confirm_text)
         self.audit.record("confirmation", run_id=rid, tool="make_tool", confirmed=ok,
                           summary=confirm_text[:200], extra={"tool_name": manifest.name})

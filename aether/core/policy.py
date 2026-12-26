@@ -607,13 +607,23 @@ class Policy:
         if impact == "destructive":
             return True
         # Injection in tool arguments (e.g. pasted screen text) → confirm
-        if self.config.flag_injection_in_context:
-            for val in args.values():
-                if isinstance(val, str):
-                    scan = scan_injection(val)
-                    if scan.severity in (InjectionSeverity.HIGH, InjectionSeverity.MEDIUM):
-                        return True
-        return False
+        return self._args_look_injected(args)
+
+    def _args_look_injected(self, args: dict) -> bool:
+        if not self.config.flag_injection_in_context:
+            return False
+        return any(
+            scan_injection(val).severity in (InjectionSeverity.HIGH, InjectionSeverity.MEDIUM)
+            for val in args.values() if isinstance(val, str))
+
+    def confirm_flags(self, spec: "ToolSpec", args: dict,
+                      focus: "FocusState | None" = None) -> dict[str, bool]:
+        """Why a confirmation is riskier than its impact says. Live never lets a
+        spoken yes approve a flagged one (aether/live/approval.py)."""
+        return {
+            "money": self.is_money_action(spec.name, args, focus),
+            "injection": self._args_look_injected(args),
+        }
 
     def allows_tool(self, spec: "ToolSpec") -> bool:
         return self.config.allows(spec.permission)

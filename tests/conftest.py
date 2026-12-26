@@ -48,6 +48,16 @@ def _isolated_sessions(tmp_path_factory: pytest.TempPathFactory,
 
 
 @pytest.fixture(autouse=True)
+def _reset_voice_ok_provider() -> Generator[None, None, None]:
+    """The Live hook on confirmations is module state; keep it out of other tests."""
+    from sidecar import confirmation
+
+    confirmation.set_voice_ok_provider(None)
+    yield
+    confirmation.set_voice_ok_provider(None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_metrics() -> Generator[None, None, None]:
     """Reset the MetricsCollector singleton so counters don't leak across tests."""
     from aether.core.metrics import MetricsCollector
