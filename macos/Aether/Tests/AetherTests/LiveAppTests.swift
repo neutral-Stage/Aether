@@ -12,6 +12,12 @@ final class LiveAppTests: XCTestCase {
                        "Confirm: x. Say yes or no.")
     }
 
+    func testClickOnlyConfirmationsTakeNoSpokenAnswer() {
+        XCTAssertFalse(AppState.voiceMayAnswer(requestId: "r1", clickOnly: ["r1", "r2"]))
+        XCTAssertTrue(AppState.voiceMayAnswer(requestId: "r3", clickOnly: ["r1", "r2"]))
+        XCTAssertTrue(AppState.voiceMayAnswer(requestId: "r1", clickOnly: []))
+    }
+
     func testWakeMayStartLive() {
         let on = LiveSettings()
         XCTAssertTrue(AppState.wakeMayStartLive(engine: "speech", settings: on))

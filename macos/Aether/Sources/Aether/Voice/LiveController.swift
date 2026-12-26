@@ -30,6 +30,8 @@ final class LiveController: ObservableObject {
     @Published private(set) var lastUserText = ""
 
     var isOn: Bool { state != .off }
+    /// Whether a reply can be heard right now.
+    var isPlaying: Bool { isOn && player.isPlaying }
 
     /// Whether the app itself is speaking. Live's own replies are counted here anyway.
     var aetherAudible: () -> Bool = { false }
@@ -115,7 +117,8 @@ final class LiveController: ObservableObject {
         await enqueue(LiveMessage.confirmPromptDone(requestId: requestId))?.value
     }
 
-    /// Drop microphone audio while something else records it.
+    /// Send silence in place of the microphone while something else records it. Not nothing:
+    /// the sidecar has to notice that what the user was saying to Live is over.
     func pause() {
         isPaused = true
     }
@@ -188,7 +191,11 @@ final class LiveController: ObservableObject {
     }
 
     private func sendAudio(_ chunk: Data) {
-        guard isReady, !isPaused else { return }
+        guard isReady else { return }
+        if isPaused {
+            enqueue(LiveMessage.audio(Data(count: chunk.count)))
+            return
+        }
         let audible = player.isPlaying || aetherAudible()
         enqueue(LiveMessage.audio(gate.filter(chunk, aetherAudible: audible)))
     }

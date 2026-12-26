@@ -40,7 +40,13 @@ final class AppState: ObservableObject {
     private var liveRequest: (source: String, text: String?) = ("menu", nil)
     /// Turns the wake listener that Live replaced back on.
     private var resumeWake: (() -> Void)?
-    private var pendingConfirmId: String?
+    private var pendingConfirmId: String? {
+        didSet {
+            if let old = oldValue, old != pendingConfirmId { clickOnlyConfirms.remove(old) }
+        }
+    }
+    /// Confirmations shown as click only while Live was on. They stay so when it ends.
+    private var clickOnlyConfirms: Set<String> = []
     private var pendingQuestionId: String?
     /// Conversation of the last run; a request within `followUpWindow` of it
     /// continues the conversation, so "now do the same for…" has context.
@@ -65,14 +71,14 @@ final class AppState: ObservableObject {
         }
         listener.wakeAloneIsEnough = { [weak self] in
             guard let self else { return false }
-            return AppState.wakeMayStartLive(engine: "speech", settings: self.liveSettings)
+            return self.wakeStartsLiveNow(engine: "speech")
         }
         listener.onCommand = { [weak self] command in
             guard let self else { return }
             self.world.transcript = command
             self.world.currentStep = "Heard: \(command)"
             self.refreshHUD()
-            if AppState.wakeMayStartLive(engine: "speech", settings: self.liveSettings) {
+            if self.wakeStartsLiveNow(engine: "speech") {
                 self.startLive(source: "wake", text: command.isEmpty ? nil : command)
             } else {
                 self.routeSpokenText(command)
@@ -449,6 +455,11 @@ final class AppState: ObservableObject {
         settings.enabled && settings.wakeStartsLive && (engine == "speech" || engine == "porcupine")
     }
 
+    /// Not during a guide, which "Hey Aether, next" steers.
+    private func wakeStartsLiveNow(engine: String) -> Bool {
+        activeGuideId == nil && Self.wakeMayStartLive(engine: engine, settings: liveSettings)
+    }
+
     private func startLive(source: String, text: String?) {
         guard liveSettings.enabled, !live.isOn, !liveStarting, !isPTTHeld else { return }
         liveStarting = true
@@ -651,6 +662,7 @@ final class AppState: ObservableObject {
     private func showDraft(requestId: String, description: String, fields: [DraftField],
                            voiceOK: Bool) {
         pendingConfirmId = requestId
+        if live.isOn && !voiceOK { clickOnlyConfirms.insert(requestId) }
         world.currentStep = "Check the draft before it goes out"
         refreshHUD()
         confirmation.showDraft(
@@ -680,6 +692,7 @@ final class AppState: ObservableObject {
     private func showConfirmation(requestId: String, description: String, grant: String,
                                   voiceOK: Bool) {
         pendingConfirmId = requestId
+        if live.isOn && !voiceOK { clickOnlyConfirms.insert(requestId) }
         world.currentStep = "Confirm: \(description)"
         refreshHUD()
         confirmation.show(
@@ -831,8 +844,15 @@ final class AppState: ObservableObject {
 
     private func speakConfirmationPrompt(requestId: String, description: String,
                                          voiceOK: Bool) async {
+        // Not over a reply of Live's, but no longer than 5 s.
+        for _ in 0 ..< 50 where live.isPlaying {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard pendingConfirmId == requestId else { return }     // answered or replaced meanwhile
+        // Live may have ended during the wait, and what was click only still is.
+        let liveOn = live.isOn || clickOnlyConfirms.contains(requestId)
         await tts.speak(Self.confirmPrompt(description: description, voiceOK: voiceOK,
-                                           liveOn: live.isOn))
+                                           liveOn: liveOn))
         // Live takes a spoken answer from here on. Not when it was answered meanwhile.
         if live.isOn && pendingConfirmId == requestId {
             await live.confirmPromptDone(requestId: requestId)
@@ -884,9 +904,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    nonisolated static func voiceMayAnswer(requestId: String, clickOnly: Set<String>) -> Bool {
+        !clickOnly.contains(requestId)
+    }
+
     private func handleVoiceConfirmation(_ text: String) {
         // While Live is on, only the sidecar decides what a spoken yes approves.
-        guard pendingConfirmId != nil, !live.isOn else { return }
+        guard let requestId = pendingConfirmId, !live.isOn,
+              Self.voiceMayAnswer(requestId: requestId, clickOnly: clickOnlyConfirms)
+        else { return }
         let lower = text.lowercased()
         if lower.contains("yes") || lower.contains("confirm") || lower.contains("proceed") {
             Task {
@@ -1335,7 +1361,7 @@ final class AppState: ObservableObject {
         guard !client.isRunning, !isPTTHeld, !live.isOn else { return }
         // Porcupine without its library or key falls back to the energy engine.
         let engine = wakeWord.porcupineActive ? "porcupine" : "energy"
-        if Self.wakeMayStartLive(engine: engine, settings: liveSettings) {
+        if wakeStartsLiveNow(engine: engine) {
             startLive(source: "wake", text: nil)
             return
         }

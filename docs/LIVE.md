@@ -10,7 +10,9 @@ the first start asks for your consent.
 - **Start:** choose **Start Live** in the menu bar, press ⌃⌥L, or say "Hey Aether"
   while wake listening is on. Only the `speech` and `porcupine` wake engines start
   Live. With `speech`, "Hey Aether, open my Downloads" starts Live and runs that
-  request. With `porcupine`, say the request once Live is on.
+  request. With `porcupine`, say the request once Live is on. While Aether is showing
+  you how to do something step by step, "Hey Aether, next" and the like steer that
+  instead of starting Live.
 - **You can see that it is on:** the menu bar icon is a filled waveform, and the HUD
   shows what Live is doing (Connecting, Listening, Hearing you, Thinking, Speaking or
   Working) and where your voice and screen go, for example "Mic and screen → OpenAI"
@@ -34,9 +36,9 @@ Tasks go through the same policy checks, confirmations, audit log and limit
 on concurrent runs as any other run.
 
 Push-to-talk (⌃Space) and the wake word are off while Live is on. While you use talk
-mode, dictation or a spoken quick skill, or record a meeting, Live does not hear
-anything, and it listens again afterwards. A recording longer than the idle time ends
-Live.
+mode, dictation or a spoken quick skill, or record a meeting, Live gets silence
+instead of the microphone, and it listens again afterwards. A recording longer than
+the idle time ends Live.
 
 ## The two brains
 
@@ -118,8 +120,8 @@ anything whose content looks like a prompt injection, tools that Aether wants to
 write for itself, and confirmations about sending private data out after reading
 untrusted content.
 
-For those, Aether says "This one needs a click." A draft that needs a click is only
-shown, not read out.
+For those, Aether says "This one needs a click." That stays so when Live ends. A
+draft that needs a click is only shown, not read out.
 
 The microphone hears everybody in the room. If that worries you, use `safe`.
 
