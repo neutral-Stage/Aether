@@ -33,8 +33,8 @@ isn't fed audio at the wrong rate.
   HUD shows the ear indicator while it listens. It needs the Speech Recognition permission.
 - **STOP:** ⌃⇧S, the HUD or chat Stop button, saying "stop", or pressing Escape twice
   quickly. Double-Escape only acts while Aether is doing something (a run, a spoken
-  answer, a guide, marks on screen, a confirmation), so it doesn't get in the way of apps
-  that use Escape.
+  answer, a guide, marks on screen, a confirmation, or Live being on), so it
+  doesn't get in the way of apps that use Escape.
 
 ## Live mode
 

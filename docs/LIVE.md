@@ -10,9 +10,10 @@ the first start asks for your consent.
 - **Start:** choose **Start Live** in the menu bar, press ⌃⌥L, or say "Hey Aether"
   while wake listening is on. Only the `speech` and `porcupine` wake engines start
   Live. With `speech`, "Hey Aether, open my Downloads" starts Live and runs that
-  request. With `porcupine`, say the request once Live is on. While Aether is showing
-  you how to do something step by step, "Hey Aether, next" and the like steer that
-  instead of starting Live.
+  request. With `porcupine`, say the request once Live is on. The wake word does not
+  start Live while Aether shows you how to do something step by step, or while a
+  confirmation or question is waiting: "Hey Aether, next" or "Hey Aether, yes" goes to
+  that instead.
 - **You can see that it is on:** the menu bar icon is a filled waveform, and the HUD
   shows what Live is doing (Connecting, Listening, Hearing you, Thinking, Speaking or
   Working) and where your voice and screen go, for example "Mic and screen → OpenAI"

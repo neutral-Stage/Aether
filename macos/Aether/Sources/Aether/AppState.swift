@@ -34,7 +34,8 @@ final class AppState: ObservableObject {
     private var voiceSettings = VoiceSettings()
     private var betaSettings = BetaSettings()
     @Published private(set) var liveSettings = LiveSettings()
-    /// Between asking for Live and connecting to it, while the disclosure is fetched.
+    /// Between asking for Live and connecting to it, while the sidecar is asked for the
+    /// disclosure or told of the consent. STOP clears it, and then Live does not start.
     private var liveStarting = false
     /// What Live was last asked to start with, for after the consent sheet.
     private var liveRequest: (source: String, text: String?) = ("menu", nil)
@@ -269,7 +270,7 @@ final class AppState: ObservableObject {
             guard let self else { return false }
             return self.client.isRunning || self.activeGuideId != nil || self.streamingTalkId != nil
                 || self.tts.isSpeaking || self.overlay.isShowing || self.pendingConfirmId != nil
-                || self.live.isOn
+                || self.live.isOn || self.liveStarting
         }
         stopController.onTripleControl = { [weak self] in self?.toggleAlwaysListening() }
         stopController.start()
@@ -404,7 +405,7 @@ final class AppState: ObservableObject {
             voice: voice,
             isRunning: client.isRunning,
             sidecarOK: client.healthOK,
-            ambientActive: ambientActive,
+            ambientActive: ambientActive && !live.isOn,     // Live turns the wake listener off
             fleetActiveCount: fleetActiveCount,
             liveState: live.state,
             liveSummary: live.summary,
@@ -455,13 +456,22 @@ final class AppState: ObservableObject {
         settings.enabled && settings.wakeStartsLive && (engine == "speech" || engine == "porcupine")
     }
 
-    /// Not during a guide, which "Hey Aether, next" steers.
+    /// Not while "Hey Aether, …" has something to answer: a guide, a confirmation, a question.
     private func wakeStartsLiveNow(engine: String) -> Bool {
-        activeGuideId == nil && Self.wakeMayStartLive(engine: engine, settings: liveSettings)
+        activeGuideId == nil && pendingConfirmId == nil && pendingQuestionId == nil
+            && Self.wakeMayStartLive(engine: engine, settings: liveSettings)
+    }
+
+    /// Live would hear what is being said to push-to-talk too.
+    private func pushToTalkBlocksLive() -> Bool {
+        guard isPTTHeld else { return false }
+        showStatus("Finish push-to-talk first, then start Live")
+        return true
     }
 
     private func startLive(source: String, text: String?) {
-        guard liveSettings.enabled, !live.isOn, !liveStarting, !isPTTHeld else { return }
+        guard liveSettings.enabled, !live.isOn, !liveStarting, !pushToTalkBlocksLive()
+        else { return }
         liveStarting = true
         liveRequest = (source, text)
         showStatus("Starting Live…")
@@ -482,8 +492,12 @@ final class AppState: ObservableObject {
     private func askLiveConsent(_ disclosure: LiveDisclosure) {
         liveConsent.show(disclosure) { [weak self] accepted in
             guard let self, accepted else { return }
+            self.liveStarting = true
             Task {
-                guard await self.client.acceptLiveConsent() else {
+                let saved = await self.client.acceptLiveConsent()
+                guard self.liveStarting else { return }     // STOP came in between
+                self.liveStarting = false
+                guard saved else {
                     self.showStatus("Couldn't save your answer. Is the sidecar running?")
                     return
                 }
@@ -493,7 +507,7 @@ final class AppState: ObservableObject {
     }
 
     private func connectLive(summary: String) async {
-        guard !live.isOn else { return }
+        guard !live.isOn, !pushToTalkBlocksLive() else { return }
         // Live hears everything itself.
         if speechWake.isRunning {
             speechWake.stop()

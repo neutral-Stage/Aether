@@ -87,6 +87,12 @@ final class LiveAppTests: XCTestCase {
         XCTAssertNil(LiveDisclosure.parse(Data(broken.utf8)))
     }
 
+    func testSummaryFromTheServicesOfASession() {
+        XCTAssertEqual(LiveController.describe(sendsTo: ["Groq", "OpenAI"]),
+                       "Mic and screen → Groq, OpenAI")
+        XCTAssertEqual(LiveController.describe(sendsTo: []), "Stays on this Mac")
+    }
+
     func testLiveStateWords() {
         let words: [(LiveState, String)] = [
             (.off, ""), (.connecting, "Connecting"), (.listening, "Listening"),

@@ -61,6 +61,12 @@ final class LiveController: ObservableObject {
     private var isPaused = false
     private var lastProblem: String?
 
+    /// The one line for the HUD, from the services `session.ready` names.
+    nonisolated static func describe(sendsTo: [String]) -> String {
+        sendsTo.isEmpty ? "Stays on this Mac"
+            : "Mic and screen → " + sendsTo.joined(separator: ", ")
+    }
+
     /// What the next session shows, and `voice.vad_energy_threshold` for its echo gate.
     func prepare(summary: String, energyThreshold: Float) {
         self.summary = summary
@@ -149,10 +155,16 @@ final class LiveController: ObservableObject {
 
     private func handle(_ event: LiveEvent) {
         switch event {
-        case .ready:
+        case .ready(_, _, let sendsTo):
             isReady = true
+            if summary.isEmpty {     // the disclosure could not be fetched
+                summary = Self.describe(sendsTo: sendsTo)
+                onChange?()
+            }
             startMic()
         case .state(let new, _):
+            // Live got past the last problem: it is not why a later end comes.
+            if new != state { lastProblem = nil }
             setState(new)
         case let .transcript(role, text, _):
             if role == "user" {
