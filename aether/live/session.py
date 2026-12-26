@@ -220,9 +220,9 @@ class LiveSession:
         if turn.typed:
             open_ = self.confirms.open_now()
         else:
-            self._hearing = False
             # Speech that was never reported to start may answer nothing.
             open_ = self._speeches.popleft() if self._speeches else Open()
+            self._hearing = bool(self._speeches)     # newer speech may be under way already
         speech = self._speech_starts
         self._turns_open += 1
         try:

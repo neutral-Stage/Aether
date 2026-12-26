@@ -56,7 +56,12 @@ class BrainSink(Protocol):
         with blank text if it was only noise."""
 
     async def on_turn(self, turn: Turn) -> None:
-        """The user finished a turn. The brain does not answer until ``respond``."""
+        """The user finished a turn. The brain does not answer until ``respond``.
+
+        Speech gets its turns in the order it started, and a turn may come after newer speech
+        has started. Not every turn gets a ``respond``: the brain keeps the text of one that
+        does not, so that a later reply can cover it.
+        """
 
     async def on_audio(self, pcm16: bytes, item_id: str) -> None:
         """Reply audio, 24 kHz mono. ``item_id`` is never reused for another reply. After
@@ -106,9 +111,10 @@ class Brain(Protocol):
         The session has already cut any earlier reply, so drop what is left of it. It may have
         been playing when the user typed, and then its ``interrupt`` is still on its way.
 
-        A turn the user talked on after gets no ``respond`` of its own: its words stay in the
-        conversation, and the next turn's reply covers both. When noise cancelled a reply,
-        ``respond()`` comes again without a new turn, to answer what is still open.
+        A turn the user talked on after gets no ``respond`` of its own, whether the newer speech
+        started before the turn came or while it was being handled: its words stay in the
+        conversation, and the next turn's reply covers both. When that newer speech was only
+        noise, ``respond()`` comes after its blank turn, to answer what is still open.
 
         Returns once the reply is requested, not when it is over: the session handles
         no other turn until then.

@@ -279,6 +279,53 @@ def test_turns_do_not_interleave() -> None:
     run(scenario)
 
 
+@pytest.mark.parametrize("closing, late", [("and tomorrow", False), ("", False), ("", True)])
+def test_turn_that_comes_while_newer_speech_is_under_way_waits_for_it(tmp_path, closing, late) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        await s.on_speech_start()
+        await s.on_speech_start()     # talking again before the first turn is there
+        first = Turn() if late else Turn("what is the weather")
+        await s.on_turn(first)
+        if late:
+            first.set_text("what is the weather")
+            await settle()
+        assert not rig.calls("respond") and not rig.calls("capture")
+        assert s.state == "hearing" and rig.states[-1] == "hearing"
+        await s.on_turn(Turn(closing))     # one reply for both, or for the first after noise
+        assert len(rig.calls("respond")) == 1 and s.state == "thinking"
+        await s.on_reply_done()
+        await s.on_speech_start()
+        await s.on_turn(Turn(""))
+        assert len(rig.calls("respond")) == 1     # nothing is left to answer
+    run(scenario)
+
+
+def test_noise_between_two_speeches_does_not_ask_while_the_user_talks() -> None:
+    async def scenario(rig, s) -> None:
+        for _ in range(3):
+            await s.on_speech_start()
+        await s.on_turn(Turn("what is the weather"))
+        await s.on_turn(Turn(""))
+        assert not rig.calls("respond") and s.state == "hearing"
+        await s.on_turn(Turn(""))
+        assert len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+@pytest.mark.parametrize("said, stops, ended", [("stop", 1, False), ("goodbye", 0, True)])
+def test_commands_count_while_newer_speech_is_under_way(said, stops, ended) -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await s.on_speech_start()
+        await s.on_turn(Turn(said))
+        assert len(rig.calls("stop_all")) == stops and s.ended is ended
+        assert not rig.calls("respond") and s.state == "hearing"
+        await s.on_turn(Turn(""))
+        assert not rig.calls("respond")     # a command leaves nothing to answer
+    run(scenario)
+
+
 # ---- speech, audio and states -------------------------------------------------------------
 
 def test_speech_start_while_speaking_emits_interrupt() -> None:
