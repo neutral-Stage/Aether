@@ -85,7 +85,7 @@ class LiveSession:
         self._stop_flag_set = False             # clear it before the next reply
         self._stops: set[asyncio.Future[None]] = set()     # `stop_all` calls under way
 
-        self._open_to_speech: Open | None = None     # what the speech under way may answer
+        self._speeches: deque[Open] = deque()   # what each speech without its turn yet may answer
         self._was_waiting = False               # for the user's answer, at the last tick
         self._speech_starts = 0                 # tells whether the user spoke again meanwhile
         self._turns_open = 0                    # turns waiting or being handled
@@ -206,7 +206,7 @@ class LiveSession:
         self._touch()
         self._hearing = True
         self._speech_starts += 1
-        self._open_to_speech = self.confirms.open_now()
+        self._speeches.append(self.confirms.open_now(speech=self._speech_starts))
         try:
             await self._cut_reply()
         except Exception as exc:  # noqa: BLE001
@@ -217,11 +217,12 @@ class LiveSession:
         if self.ended:
             return
         self._touch()
-        open_ = self.confirms.open_now()
-        if not turn.typed:
+        if turn.typed:
+            open_ = self.confirms.open_now()
+        else:
             self._hearing = False
-            if self._open_to_speech is not None:
-                open_, self._open_to_speech = self._open_to_speech, None
+            # Speech that was never reported to start may answer nothing.
+            open_ = self._speeches.popleft() if self._speeches else Open()
         speech = self._speech_starts
         self._turns_open += 1
         try:
@@ -288,8 +289,11 @@ class LiveSession:
     async def _handle_turn(self, turn: Turn, speech: int, open_: Open) -> None:
         """``speech`` is the count of speech starts when the turn was committed,
         ``open_`` what the turn may answer."""
-        if open_ and await self._answers(turn, open_):
-            return
+        if open_:
+            if not turn.ready:
+                await self._show_state()     # the user is done talking, whatever this turn is
+            if await self._answered(turn, open_) or self.ended:
+                return
         late = not turn.ready
         if not late and await self._needs_no_reply(turn, speech):
             return
@@ -316,11 +320,12 @@ class LiveSession:
         if png:
             self._screen.mark_sent()
 
-    async def _answers(self, turn: Turn, open_: Open) -> bool:
-        """Whether the turn was the answer to a waiting confirmation or question."""
+    async def _answered(self, turn: Turn, open_: Open) -> bool:
+        """Whether the turn was the answer to a waiting confirmation or question. Not once the
+        session is over, nor when the user went on talking: "yes... wait, no"."""
         text = await turn.text(ANSWER_TEXT_SECONDS)
-        if self.ended:     # what waits now is left to a click
-            return True
+        if self.ended or open_.speech not in (None, self._speech_starts):
+            return False
         answered, news = self.confirms.answer(open_, text or "")
         if news:
             self._updates.append((news, False))

@@ -7,6 +7,7 @@ whole a yes or a no, and only when, as the user began to speak:
 - `voice_ok` allowed a spoken answer to it, and
 - the app had finished speaking its prompt.
 
+It does not count either when the user went on talking before it was acted on.
 Anything unclear leaves it waiting, for a click.
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ class Open:
 
     confirm: PendingConfirm | None = None
     question: str | None = None     # request id
+    speech: int | None = None       # the number of the speech it is for, None when typed
 
     def __bool__(self) -> bool:
         return self.confirm is not None or self.question is not None
@@ -46,18 +48,19 @@ class ConfirmGate:
         self._run_ids = run_ids                 # the session's own set, which grows
         self.prompts_done: set[str] = set()     # confirmations whose spoken prompt has finished
         self._told: set[str] = set()            # confirmations the brain knows about
+        self._failing: set[str] = set()         # lookups that failed the last time
 
     @property
     def waiting(self) -> bool:
         """Whether this session's runs wait for the user, by voice or by click."""
         return self._confirm() is not None or self._question() is not None
 
-    def open_now(self) -> Open:
+    def open_now(self, speech: int | None = None) -> Open:
         """What a turn that begins now may answer."""
         confirm = self._confirm()
         if confirm and not (confirm.request_id in self.prompts_done and self._voice_ok(confirm)):
             confirm = None
-        return Open(confirm, self._question())
+        return Open(confirm, self._question(), speech)
 
     def answer(self, open_: Open, text: str) -> tuple[bool, str]:
         """Let a turn answer what was open to it. Returns whether it did, and what to tell the
@@ -91,15 +94,19 @@ class ConfirmGate:
         return voice_ok(confirm.meta, self._settings.voice_approval)
 
     def _confirm(self) -> PendingConfirm | None:
-        confirm = self._look_up(self._deps.pending_confirmation)
+        confirm = self._look_up("confirmation", self._deps.pending_confirmation)
         return confirm if confirm and confirm.run_id in self._run_ids else None
 
     def _question(self) -> str | None:
-        return self._look_up(self._deps.pending_question)
+        return self._look_up("question", self._deps.pending_question)
 
-    def _look_up(self, pending: Callable[[set[str]], T | None]) -> T | None:
+    def _look_up(self, what: str, pending: Callable[[set[str]], T | None]) -> T | None:
         try:
-            return pending(self._run_ids)
+            found = pending(self._run_ids)
         except Exception as exc:  # noqa: BLE001 - what cannot be seen cannot be answered
-            log.warning("Live could not look up what is waiting for the user: %s", exc)
+            if what not in self._failing:     # looked up on every tick: say it once
+                self._failing.add(what)
+                log.warning("Live could not look up a waiting %s: %s", what, exc)
             return None
+        self._failing.discard(what)
+        return found
