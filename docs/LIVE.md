@@ -13,6 +13,8 @@ the first start asks for your consent.
 - **Interrupt:** talk over it and it stops speaking.
 - **Stop the work:** say "stop". This is the same STOP as everywhere in
   Aether: it halts every run, fleet agent and talk. Live stays on.
+  After a STOP, new requests wait up to 15 seconds for the stopped work to wind
+  down.
 - **End:** say "that's all", "goodbye" or "stop listening", or click Live
   again. The STOP button, ⌃⇧S and Escape twice stop the work and end Live.
 - With nothing said and nothing running, it ends by itself after 2 minutes.
@@ -141,11 +143,13 @@ The realtime brain also uses `voice.realtime_model` and
 - If a spoken turn gets lost on the way, Live ends after 90 seconds with "Lost
   track of the conversation. Start Live again." With the realtime brain, talking
   for more than 90 seconds without a pause does the same.
-- Right after a STOP, a new task is refused while the old one is still winding
-  down.
+- While stopped work winds down, a new task is refused, not queued, so ask again.
+  After 15 seconds Aether gives up on work that hangs. If that work comes back
+  later, it may go on.
 - The first reply after "stop" waits until the stop has finished, which can
   take a few seconds. If a task takes longer than that to wind down, replies
-  from the pipeline brain stay silent until it has.
+  from the pipeline brain stay silent until it has, or until Aether gives up on
+  it.
 - Groq's speech has to arrive as 16-bit WAV. A sentence in another format is
   shown but not spoken, and the sidecar log says so.
 

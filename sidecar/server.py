@@ -432,12 +432,23 @@ guide_api.set_broadcaster(_broadcast)
 # `active()`, but it goes on until it next checks the STOP flag.
 _unfinished_runs: set[str] = set()
 _clear_stop_when_finished = False
+STOP_BLOCKS_SECONDS = 15.0     # a stopped run that takes longer to return is given up on
 
 
 def _still_stopping() -> bool:
     """Whether a stopped run is still winding down. A new one would lift its STOP."""
-    return any(state is not None and state.status == "stopped"
-               for state in map(_run_registry.get, _unfinished_runs))
+    stopping = False
+    for state in map(_run_registry.get, list(_unfinished_runs)):
+        if state is None or state.status != "stopped":
+            continue
+        if time.time() - (state.finished_at or 0) < STOP_BLOCKS_SECONDS:
+            stopping = True
+        else:
+            # It hangs. Better that it may wake up one day than that nothing can run until then.
+            _unfinished_runs.discard(state.run_id)
+            log.warning("run %s has not returned since it was stopped; no longer waiting for it",
+                        state.run_id)
+    return stopping
 
 
 def _tracks_unfinished(run):  # noqa: ANN001, ANN202
@@ -448,8 +459,7 @@ def _tracks_unfinished(run):  # noqa: ANN001, ANN202
             await run(run_id, *args, **kwargs)
         finally:
             _unfinished_runs.discard(run_id)
-            if _clear_stop_when_finished:
-                _clear_stop()
+            _clear_stop_if_waiting()
     return tracked
 
 
@@ -1084,11 +1094,18 @@ async def _stop_for_live() -> None:
 
 def _clear_stop() -> None:
     """Lift a STOP, so that Live can talk again. While runs are still winding down they need
-    it, so then it is lifted once the last of them has returned."""
+    it, so then it is lifted once the last of them has returned or is given up on."""
     global _clear_stop_when_finished
+    if _still_stopping():     # may give up on some
+        asyncio.get_running_loop().call_later(STOP_BLOCKS_SECONDS, _clear_stop_if_waiting)
     _clear_stop_when_finished = bool(_unfinished_runs or _run_registry.active())
     if not _clear_stop_when_finished and stop_ctl.is_set():
         stop_ctl.reset()
+
+
+def _clear_stop_if_waiting() -> None:
+    if _clear_stop_when_finished:     # not lifted yet, and no newer STOP
+        _clear_stop()
 
 
 live_api.configure(start_task=_start_live_task, stop_all=_stop_for_live, clear_stop=_clear_stop)

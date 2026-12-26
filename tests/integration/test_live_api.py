@@ -790,6 +790,73 @@ def test_new_task_does_not_revive_one_that_is_still_stopping(monkeypatch, runs) 
     asyncio.run(scenario())
 
 
+async def hung(monkeypatch) -> tuple[TaskHandle, asyncio.Event]:
+    """A run that was stopped and does not notice, and what lets it go on."""
+    release = asyncio.Event()
+
+    async def work(goal: str) -> str:
+        if goal == "one":
+            await release.wait()
+        return f"did {goal}"
+    calls = agent_that(monkeypatch, work)
+    handle = await server._start_live_task("one", "live-abc")
+    await begun(calls)
+    await server._stop_for_live()
+    return handle, release
+
+
+def test_hung_run_blocks_new_ones_for_a_limited_time(monkeypatch, runs, caplog) -> None:
+    async def scenario() -> None:
+        first, release = await hung(monkeypatch)
+        runs.get(first.run_id).finished_at = time.time() - 14
+        with pytest.raises(LiveBusy):
+            await server._start_live_task("two", "live-def")
+        with pytest.raises(HTTPException):
+            server._run_gate()
+        server._clear_stop()
+        assert stop_ctl.is_set() and not caplog.records
+        runs.get(first.run_id).finished_at = time.time() - 15.1
+        server._clear_stop()
+        assert not stop_ctl.is_set()
+        stop_ctl.trigger("again")     # which the new run has to lift
+        for _ in range(2):
+            server._run_gate()
+            assert await (await server._start_live_task("two", "live-def")).done == "did two"
+        assert not stop_ctl.is_set()
+        [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert first.run_id in warning.getMessage()
+        release.set()
+        await first.done
+    assert server.STOP_BLOCKS_SECONDS == 15.0
+    asyncio.run(scenario())
+
+
+def test_flag_is_lifted_by_itself_when_a_run_stays_hung(monkeypatch, runs) -> None:
+    """Live asks only once, before the reply that follows a stop."""
+    async def scenario() -> None:
+        first, release = await hung(monkeypatch)
+        monkeypatch.setattr(server, "STOP_BLOCKS_SECONDS", 0.3)
+        runs.get(first.run_id).finished_at = time.time()
+        server._clear_stop()
+        assert stop_ctl.is_set()
+        await asyncio.wait_for(lifted(), 2)
+        # A newer STOP is not lifted by what was asked before it.
+        server._unfinished_runs.add(first.run_id)
+        runs.get(first.run_id).finished_at = time.time()
+        stop_ctl.trigger("again")
+        server._clear_stop()
+        await server._stop_everything("again")
+        await asyncio.sleep(0.4)
+        assert stop_ctl.is_set()
+        release.set()
+        await first.done
+
+    async def lifted() -> None:
+        while stop_ctl.is_set():
+            await asyncio.sleep(0.01)
+    asyncio.run(scenario())
+
+
 def test_run_that_ended_by_itself_does_not_hold_up_the_next(monkeypatch, runs) -> None:
     done = server.RunState("a", "one", status="idle")
     runs.register(done)
