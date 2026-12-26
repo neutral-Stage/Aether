@@ -29,6 +29,24 @@ final class LiveAppTests: XCTestCase {
             engine: "speech", settings: LiveSettings(enabled: true, wakeStartsLive: false)))
     }
 
+    func testWakeCommandRunsWithoutLiveWhenLiveDoesNotComeOn() {
+        func command(_ text: String?, source: String = "wake", wasReady: Bool = false,
+                     endReason: String? = nil) -> String? {
+            AppState.commandWithoutLive(source: source, text: text, wasReady: wasReady,
+                                        endReason: endReason)
+        }
+        XCTAssertEqual(command("open my Downloads"), "open my Downloads")     // "Not now"
+        XCTAssertEqual(command("open my Downloads", endReason: "error"), "open my Downloads")
+        // Live has it, or the user stopped it.
+        XCTAssertNil(command("open my Downloads", wasReady: true, endReason: "error"))
+        XCTAssertNil(command("open my Downloads", endReason: "user"))
+        XCTAssertNil(command("open my Downloads", endReason: "stop"))
+        // Nothing was asked for.
+        XCTAssertNil(command(nil))
+        XCTAssertNil(command("  "))
+        XCTAssertNil(command(nil, source: "hotkey"))
+    }
+
     func testConfirmRequestParsesVoiceOK() {
         XCTAssertEqual(voiceOK(["voice_ok": true]), true)
         XCTAssertEqual(voiceOK(["voice_ok": false]), false)
@@ -67,12 +85,13 @@ final class LiveAppTests: XCTestCase {
         {"brain": "pipeline", "model": "m1",
          "destinations": [{"name": "this Mac", "gets": ["voice"], "local": true},
                           {"name": "OpenAI", "gets": ["screen", "text"], "local": false}],
-         "consented": false, "summary": "Mic and screen → OpenAI"}
+         "consented": false, "summary": "Mic and screen → OpenAI", "key": "OpenAI:screen,text"}
         """.utf8)
         let disclosure = try XCTUnwrap(LiveDisclosure.parse(json))
         XCTAssertEqual(disclosure.brain, "pipeline")
         XCTAssertEqual(disclosure.summary, "Mic and screen → OpenAI")
         XCTAssertFalse(disclosure.consented)
+        XCTAssertEqual(disclosure.key, "OpenAI:screen,text")
         XCTAssertEqual(disclosure.destinations.count, 2)
         XCTAssertEqual(disclosure.destinations[0].name, "this Mac")
         XCTAssertTrue(disclosure.destinations[0].local)
@@ -83,8 +102,11 @@ final class LiveAppTests: XCTestCase {
                        "Your voice, your screen, the text of the conversation")
 
         // A destination that can't be read must not go missing from the sheet unseen.
-        let broken = #"{"brain":"b","summary":"s","consented":true,"destinations":[{"gets":["voice"]}]}"#
+        let broken = #"{"brain":"b","summary":"s","key":"k","consented":true,"destinations":[{"gets":["voice"]}]}"#
         XCTAssertNil(LiveDisclosure.parse(Data(broken.utf8)))
+        // Without its key, a yes could count for other destinations.
+        let noKey = #"{"brain":"b","summary":"s","consented":true,"destinations":[]}"#
+        XCTAssertNil(LiveDisclosure.parse(Data(noKey.utf8)))
     }
 
     func testSummaryFromTheServicesOfASession() {

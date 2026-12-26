@@ -162,12 +162,15 @@ struct LiveDisclosure {
     let summary: String
     let destinations: [(name: String, gets: [String], local: Bool)]
     let consented: Bool
+    /// Names these destinations. Sent back with the answer, so that it counts for no others.
+    let key: String
 
     /// Nil when any of it can't be read: what is missing would not be disclosed.
     static func parse(_ data: Data) -> LiveDisclosure? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let brain = json["brain"] as? String,
               let summary = json["summary"] as? String,
+              let key = json["key"] as? String,
               let rows = json["destinations"] as? [[String: Any]] else { return nil }
         var destinations: [(name: String, gets: [String], local: Bool)] = []
         for row in rows {
@@ -176,7 +179,7 @@ struct LiveDisclosure {
             destinations.append((name: name, gets: gets, local: row["local"] as? Bool ?? false))
         }
         return LiveDisclosure(brain: brain, summary: summary, destinations: destinations,
-                              consented: json["consented"] as? Bool ?? false)
+                              consented: json["consented"] as? Bool ?? false, key: key)
     }
 
     /// "Your voice, your screen, the text of the conversation"
@@ -393,9 +396,10 @@ final class OrchestratorClient: ObservableObject {
         return LiveDisclosure.parse(data)
     }
 
-    /// Record the user's yes to the disclosure. False when it was not recorded.
-    func acceptLiveConsent() async -> Bool {
-        let reply = try? await postJSON("live/consent", ["accept": true])
+    /// Record the user's yes to the disclosure with this key. False when it was not recorded,
+    /// as when Live would send to others by now.
+    func acceptLiveConsent(key: String) async -> Bool {
+        let reply = try? await postJSON("live/consent", ["accept": true, "key": key])
         return reply?["consented"] as? Bool == true
     }
 

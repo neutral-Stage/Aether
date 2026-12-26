@@ -181,7 +181,7 @@ final class AudioEngine: ObservableObject {
     ) -> [Int16]? {
         guard let converter, let target else { return nil }
         let ratio = target.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 4096     // what it held back, too
         guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity)
         else { return nil }
         var fed = false

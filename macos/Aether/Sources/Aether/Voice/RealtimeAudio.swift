@@ -162,7 +162,9 @@ final class RealtimeMicStreamer {
     nonisolated static func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter,
                                     to target: AVAudioFormat) -> Data? {
         let ratio = target.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
+        // With room for what the converter kept of earlier buffers, in blocks of up to 4096
+        // frames: if that alone filled `out`, this buffer would not be taken, and be lost.
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 4096)
         guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
         var fed = false
         var error: NSError?

@@ -113,6 +113,19 @@ final class LiveProtocolTests: XCTestCase {
         XCTAssertEqual(gate.filter(odd, aetherAudible: false), odd)
     }
 
+    func testEchoHoldOutlastsTheAudio() {
+        var hold = LiveEchoHold()
+        XCTAssertFalse(hold.isAudible(playing: false, at: 10))
+        XCTAssertTrue(hold.isAudible(playing: true, at: 11))
+        XCTAssertTrue(hold.isAudible(playing: false, at: 11.25))
+        XCTAssertFalse(hold.isAudible(playing: false, at: 11.35))
+        // Counted from the last time it was audible, not from the first.
+        XCTAssertTrue(hold.isAudible(playing: true, at: 12))
+        XCTAssertTrue(hold.isAudible(playing: true, at: 13))
+        XCTAssertTrue(hold.isAudible(playing: false, at: 13.25))
+        XCTAssertFalse(hold.isAudible(playing: false, at: 14))
+    }
+
     // MARK: - Messages
 
     private func decode(_ json: String) throws -> [String: Any] {
@@ -158,7 +171,7 @@ final class LiveProtocolTests: XCTestCase {
 
     // MARK: - Microphone
 
-    func testStreamerRebuildsConverterOnFormatChange() throws {
+    func testStreamerRebuildsConverterOnFormatChange() {
         let f48k = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
         let f16k = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
         let stereo = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
@@ -167,18 +180,22 @@ final class LiveProtocolTests: XCTestCase {
         XCTAssertTrue(RealtimeMicStreamer.needsRebuild(current: f48k, incoming: f16k))
         XCTAssertTrue(RealtimeMicStreamer.needsRebuild(current: f48k, incoming: stereo))
 
-        // One second at each rate must come out as about one second at 24 kHz. The
-        // resampler holds a little back; a stale 48 kHz converter would give a third.
+        // One second at each rate, in buffers of 100 ms, must come out as about one second at
+        // 24 kHz. The resampler hands over blocks of up to 4096 frames and keeps the rest for
+        // the next buffer; a stale 48 kHz converter would give a third.
         let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
                                    channels: 1, interleaved: true)!
         let converter = RealtimeMicConverter(target: target)
         for format in [f48k, f16k] {
-            let frames = AVAudioFrameCount(format.sampleRate)
-            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
-            buffer.frameLength = frames
-            let data = try XCTUnwrap(converter.convert(buffer))
-            let samples = data.count / 2
-            XCTAssertTrue(abs(samples - 24_000) <= 2_400,
+            let frames = AVAudioFrameCount(format.sampleRate / 10)
+            var samples = 0
+            for _ in 0 ..< 10 {
+                let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+                buffer.frameLength = frames
+                // Nil while the resampler has less than a block.
+                samples += (converter.convert(buffer)?.count ?? 0) / 2
+            }
+            XCTAssertTrue(samples >= 19_800 && samples <= 26_400,
                           "expected ~24000 samples from \(format.sampleRate) Hz, got \(samples)")
         }
     }

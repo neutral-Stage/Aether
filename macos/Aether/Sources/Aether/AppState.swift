@@ -39,6 +39,8 @@ final class AppState: ObservableObject {
     private var liveStarting = false
     /// What Live was last asked to start with, for after the consent sheet.
     private var liveRequest: (source: String, text: String?) = ("menu", nil)
+    /// The user said "Not now". Until they accept, "Hey Aether" works as it does without Live.
+    private var liveDeclined = false
     /// Turns the wake listener that Live replaced back on.
     private var resumeWake: (() -> Void)?
     private var pendingConfirmId: String? {
@@ -457,9 +459,36 @@ final class AppState: ObservableObject {
     }
 
     /// Not while "Hey Aether, …" has something to answer: a guide, a confirmation, a question.
+    /// Nor when the user declined Live, or is about to answer whether to start it.
     private func wakeStartsLiveNow(engine: String) -> Bool {
-        activeGuideId == nil && pendingConfirmId == nil && pendingQuestionId == nil
+        !liveDeclined && !liveStarting && !liveConsent.isShowing
+            && activeGuideId == nil && pendingConfirmId == nil && pendingQuestionId == nil
             && Self.wakeMayStartLive(engine: engine, settings: liveSettings)
+    }
+
+    /// The request that was said to "Hey Aether" and has to run without Live, because Live
+    /// did not come on. `endReason` is that of `LiveController.onEnded`, nil when it did not
+    /// get to start. Nil when there is none, or when the user stopped it.
+    nonisolated static func commandWithoutLive(source: String, text: String?, wasReady: Bool,
+                                               endReason: String?) -> String? {
+        guard source == "wake", !wasReady, endReason != "user", endReason != "stop",
+              let command = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !command.isEmpty else { return nil }
+        return command
+    }
+
+    /// Live did not come on: run what "Hey Aether" was asked for as if there was no Live.
+    private func runWithoutLive(wasReady: Bool = false, endReason: String? = nil) {
+        let command = Self.commandWithoutLive(source: liveRequest.source, text: liveRequest.text,
+                                              wasReady: wasReady, endReason: endReason)
+        liveRequest = ("menu", nil)
+        guard let command else { return }
+        // It was not said to what has come up since, and must not answer it.
+        guard pendingConfirmId == nil, pendingQuestionId == nil, activeGuideId == nil else {
+            showStatus("Not done, please ask again: \(command)")
+            return
+        }
+        routeSpokenText(command)
     }
 
     /// Live would hear what is being said to push-to-talk too.
@@ -473,7 +502,8 @@ final class AppState: ObservableObject {
         guard liveSettings.enabled, !live.isOn, !liveStarting, !pushToTalkBlocksLive()
         else { return }
         liveStarting = true
-        liveRequest = (source, text)
+        // With the sheet open, "Hey Aether" may have asked for something already: keep that.
+        if !liveConsent.isShowing { liveRequest = (source, text) }
         showStatus("Starting Live…")
         Task {
             let disclosure = await client.fetchLiveDisclosure()
@@ -491,14 +521,20 @@ final class AppState: ObservableObject {
 
     private func askLiveConsent(_ disclosure: LiveDisclosure) {
         liveConsent.show(disclosure) { [weak self] accepted in
-            guard let self, accepted else { return }
+            guard let self else { return }
+            self.liveDeclined = !accepted
+            guard accepted else {
+                self.runWithoutLive()
+                return
+            }
             self.liveStarting = true
             Task {
-                let saved = await self.client.acceptLiveConsent()
+                let saved = await self.client.acceptLiveConsent(key: disclosure.key)
                 guard self.liveStarting else { return }     // STOP came in between
                 self.liveStarting = false
                 guard saved else {
-                    self.showStatus("Couldn't save your answer. Is the sidecar running?")
+                    self.showStatus("Couldn't save your answer. Try starting Live again.")
+                    self.runWithoutLive()
                     return
                 }
                 await self.connectLive(summary: disclosure.summary)
@@ -507,7 +543,11 @@ final class AppState: ObservableObject {
     }
 
     private func connectLive(summary: String) async {
-        guard !live.isOn, !pushToTalkBlocksLive() else { return }
+        guard !live.isOn else { return }
+        guard !pushToTalkBlocksLive() else {
+            runWithoutLive()
+            return
+        }
         // Live hears everything itself.
         if speechWake.isRunning {
             speechWake.stop()
@@ -534,10 +574,12 @@ final class AppState: ObservableObject {
                     askLiveConsent(disclosure)
                 } else {
                     showStatus("Live did not start. Try again.")
+                    runWithoutLive()
                 }
             }
         case "error":
             showStatus(message ?? "Live ended because of a problem.")
+            runWithoutLive(wasReady: live.wasReady, endReason: reason)
         case "idle":
             showStatus("Live ended: nothing was said for a while.")
         default:
@@ -865,11 +907,16 @@ final class AppState: ObservableObject {
         guard pendingConfirmId == requestId else { return }     // answered or replaced meanwhile
         // Live may have ended during the wait, and what was click only still is.
         let liveOn = live.isOn || clickOnlyConfirms.contains(requestId)
-        await tts.speak(Self.confirmPrompt(description: description, voiceOK: voiceOK,
-                                           liveOn: liveOn))
-        // Live takes a spoken answer from here on. Not when it was answered meanwhile.
-        if live.isOn && pendingConfirmId == requestId {
+        let played = await tts.speak(Self.confirmPrompt(description: description, voiceOK: voiceOK,
+                                                        liveOn: liveOn))
+        guard live.isOn && pendingConfirmId == requestId else { return }     // answered meanwhile
+        if played {
+            // Live takes a spoken answer from here on.
             await live.confirmPromptDone(requestId: requestId)
+        } else {
+            // The user may not have heard what a yes would approve.
+            clickOnlyConfirms.insert(requestId)
+            showStatus("Use the panel to confirm.")
         }
     }
 
@@ -952,6 +999,7 @@ final class AppState: ObservableObject {
         }
         client.cancelRun()
         liveStarting = false
+        liveRequest = ("menu", nil)
         liveConsent.hide()
         Task { await live.stop() }
         voice.stopAll()
@@ -1372,7 +1420,8 @@ final class AppState: ObservableObject {
     }
 
     private func handleWakeWord() async {
-        guard !client.isRunning, !isPTTHeld, !live.isOn else { return }
+        guard !client.isRunning, !isPTTHeld, !live.isOn, !liveStarting, !liveConsent.isShowing
+        else { return }
         // Porcupine without its library or key falls back to the energy engine.
         let engine = wakeWord.porcupineActive ? "porcupine" : "energy"
         if wakeStartsLiveNow(engine: engine) {

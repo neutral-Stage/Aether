@@ -27,7 +27,9 @@ final class TTSBridge: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var isSpeaking = false
 
     private let synthesizer = AVSpeechSynthesizer()
-    private var finishContinuation: CheckedContinuation<Void, Never>?
+    private var finishContinuation: CheckedContinuation<Bool, Never>?
+    /// Changes with every `speak` and `stop`, so that a speech can tell it has been cut.
+    private var speechNumber = 0
     private var baseVolume: Float = 1.0
     private var currentUtterance: AVSpeechUtterance?
 
@@ -36,24 +38,27 @@ final class TTSBridge: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         synthesizer.delegate = self
     }
 
-    func speak(_ text: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate, volume: Float = 1.0) async {
+    /// Returns true only when all of it was played: not when it failed, or was cut by `stop()`
+    /// or by another `speak`.
+    @discardableResult
+    func speak(_ text: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate, volume: Float = 1.0) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         stop()
+        let number = speechNumber
         baseVolume = volume
         isSpeaking = true
 
         if let cached = phraseCache[trimmed] {
-            await play(cached)
-            return
+            return await play(cached)
         }
         if voiceSettings.prefersGroqTTS, let synthesize = groqSynthesize {
             if voiceSettings.prefersStreamingTTS, let stream = groqSynthesizeStream {
-                let streamed = await speakGroqStream(trimmed, stream: stream)
-                if streamed { return }
+                if let played = await speakGroqStream(trimmed, number: number, stream: stream) {
+                    return played
+                }
             }
-            await speakGroq(trimmed, synthesize: synthesize)
-            return
+            return await speakGroq(trimmed, number: number, synthesize: synthesize)
         }
 
         let utterance = AVSpeechUtterance(string: trimmed)
@@ -61,7 +66,7 @@ final class TTSBridge: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         utterance.rate = rate
         utterance.volume = volume
         currentUtterance = utterance
-        await withCheckedContinuation { cont in
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             finishContinuation = cont
             firePlaybackStart()
             synthesizer.speak(utterance)
@@ -90,28 +95,31 @@ final class TTSBridge: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func play(_ data: Data) async {
+    /// Returns whether it was played to the end.
+    private func play(_ data: Data) async -> Bool {
+        let number = speechNumber
         do {
             let player = try AVAudioPlayer(data: data)
             player.prepareToPlay()
             audioPlayer = player
-            await withCheckedContinuation { cont in
+            return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                 finishContinuation = cont
                 firePlaybackStart()
-                player.play()
+                let started = player.play()
                 let duration = player.duration
                 DispatchQueue.main.asyncAfter(deadline: .now() + max(duration, 0.1)) {
                     Task { @MainActor in
-                        self.isSpeaking = false
+                        // When it was cut, another speech may be playing by now.
+                        guard self.speechNumber == number else { return }
                         self.audioPlayer = nil
-                        self.finishContinuation?.resume()
-                        self.finishContinuation = nil
+                        self.finish(played: started)
                     }
                 }
             }
         } catch {
             isSpeaking = false
             print("[TTS play error: \(error)]")
+            return false
         }
     }
 
@@ -125,36 +133,39 @@ final class TTSBridge: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var streamEngine: AVAudioEngine?
     private var streamPlayer: AVAudioPlayerNode?
 
+    /// Whether it was played to the end, or nil when there is nothing to play: fall back.
     private func speakGroqStream(
         _ text: String,
+        number: Int,
         stream: (String) async throws -> Data
-    ) async -> Bool {
+    ) async -> Bool? {
         do {
             let data = try await stream(text)
+            guard speechNumber == number else { return false }     // cut meanwhile
+            guard !data.isEmpty else { return nil }
+            _ = try AVAudioPlayer(data: data)     // not playable → fall back to /tts
+            return await play(data)
+        } catch {
+            guard speechNumber == number else { return false }
+            print("[TTS stream error: \(error)] falling back to /tts")
+            return nil
+        }
+    }
+
+    private func speakGroq(_ text: String, number: Int,
+                           synthesize: (String) async throws -> Data) async -> Bool {
+        do {
+            let data = try await synthesize(text)
+            guard speechNumber == number else { return false }     // cut meanwhile
             guard !data.isEmpty else {
                 isSpeaking = false
                 return false
             }
-            _ = try AVAudioPlayer(data: data)     // not playable → fall back to /tts
-            await play(data)
-            return true
+            return await play(data)
         } catch {
-            print("[TTS stream error: \(error)] falling back to /tts")
-            return false
-        }
-    }
-
-    private func speakGroq(_ text: String, synthesize: (String) async throws -> Data) async {
-        do {
-            let data = try await synthesize(text)
-            guard !data.isEmpty else {
-                isSpeaking = false
-                return
-            }
-            await play(data)
-        } catch {
-            isSpeaking = false
             print("[TTS groq error: \(error)] \(text)")
+            if speechNumber == number { isSpeaking = false }
+            return false
         }
     }
 
@@ -167,6 +178,7 @@ final class TTSBridge: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
+        speechNumber += 1
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -176,25 +188,31 @@ final class TTSBridge: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         streamEngine?.stop()
         streamEngine = nil
         streamPlayer = nil
-        isSpeaking = false
         currentUtterance = nil
-        finishContinuation?.resume()
-        finishContinuation = nil
+        finish(played: false)
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.isSpeaking = false
-            self.finishContinuation?.resume()
-            self.finishContinuation = nil
-        }
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in self.utteranceEnded(id, played: true) }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.isSpeaking = false
-            self.finishContinuation?.resume()
-            self.finishContinuation = nil
-        }
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in self.utteranceEnded(id, played: false) }
+    }
+
+    /// Not when the utterance was cut: `stop()` has ended that one, and this comes later.
+    private func utteranceEnded(_ id: ObjectIdentifier, played: Bool) {
+        guard let current = currentUtterance, ObjectIdentifier(current) == id else { return }
+        finish(played: played)
+    }
+
+    /// The speech under way is over: let `speak` return.
+    private func finish(played: Bool) {
+        isSpeaking = false
+        let continuation = finishContinuation
+        finishContinuation = nil
+        continuation?.resume(returning: played)
     }
 }

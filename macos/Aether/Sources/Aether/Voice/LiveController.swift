@@ -56,8 +56,11 @@ final class LiveController: ObservableObject {
     private lazy var mic = RealtimeMicStreamer()
     private lazy var player = PCMStreamPlayer()
     private var gate = LiveEchoGate(threshold: 0.02)
+    private var echoHold = LiveEchoHold()
     /// `session.ready` came: the sidecar takes audio from here on.
     private var isReady = false
+    /// Whether the latest session got that far. Unlike `isReady`, it stays so after the end.
+    private(set) var wasReady = false
     private var isPaused = false
     private var lastProblem: String?
 
@@ -76,6 +79,7 @@ final class LiveController: ObservableObject {
     /// `source` is "menu", "hotkey" or "wake"; `text` is a first request to run.
     func start(source: String, text: String?) async {
         guard !isOn else { return }
+        wasReady = false
         let base = AetherConfig.sidecarBaseURL.appendingPathComponent("live")
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         components?.scheme = "ws"
@@ -157,6 +161,7 @@ final class LiveController: ObservableObject {
         switch event {
         case .ready(_, _, let sendsTo):
             isReady = true
+            wasReady = true
             if summary.isEmpty {     // the disclosure could not be fetched
                 summary = Self.describe(sendsTo: sendsTo)
                 onChange?()
@@ -204,11 +209,12 @@ final class LiveController: ObservableObject {
 
     private func sendAudio(_ chunk: Data) {
         guard isReady else { return }
+        let audible = echoHold.isAudible(playing: player.isPlaying || aetherAudible(),
+                                         at: ProcessInfo.processInfo.systemUptime)
         if isPaused {
             enqueue(LiveMessage.audio(Data(count: chunk.count)))
             return
         }
-        let audible = player.isPlaying || aetherAudible()
         enqueue(LiveMessage.audio(gate.filter(chunk, aetherAudible: audible)))
     }
 

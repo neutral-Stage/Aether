@@ -54,6 +54,7 @@ struct LiveConsentView: View {
 @MainActor
 final class LiveConsentPanel: NSObject {
     private var panel: NSPanel?
+    var isShowing: Bool { panel != nil }
 
     func show(_ disclosure: LiveDisclosure, onAnswer: @escaping (Bool) -> Void) {
         hide()

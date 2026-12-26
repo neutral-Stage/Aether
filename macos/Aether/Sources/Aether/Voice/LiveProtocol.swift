@@ -91,6 +91,23 @@ struct LiveEchoGate {
     }
 }
 
+/// Aether is still heard for a moment after its audio stopped here: outputs such as Bluetooth
+/// play late.
+struct LiveEchoHold {
+    static let seconds: TimeInterval = 0.3
+    private var lastAudible: TimeInterval?
+
+    /// Whether to treat Aether as audible at `time`, given whether it plays right now.
+    mutating func isAudible(playing: Bool, at time: TimeInterval) -> Bool {
+        if playing {
+            lastAudible = time
+            return true
+        }
+        guard let lastAudible else { return false }
+        return time - lastAudible < Self.seconds
+    }
+}
+
 /// The app's messages to `WS /live`, each as a JSON string.
 enum LiveMessage {
     /// `source` is "menu", "hotkey" or "wake"; `text` is a first request to run.
