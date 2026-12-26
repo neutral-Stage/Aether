@@ -26,6 +26,7 @@ from .screen_source import ScreenSource
 log = logging.getLogger(__name__)
 
 ANSWER_TEXT_SECONDS = 1.5   # how long a turn that may be an answer is held for its text
+HEARING_SECONDS = 90.0      # how long to wait for the turn of a speech that started
 LATE_TEXT_SECONDS = 10.0   # how long to watch for the text of a turn already being answered
 
 
@@ -86,6 +87,8 @@ class LiveSession:
         self._stops: set[asyncio.Future[None]] = set()     # `stop_all` calls under way
 
         self._speeches: deque[Open] = deque()   # what each speech without its turn yet may answer
+        self._heard_at = 0.0                    # since when `_hearing` waits for a turn
+        self._orphans = 0                       # speeches given up on, whose turns may yet come
         self._was_waiting = False               # for the user's answer, at the last tick
         self._speech_starts = 0                 # tells whether the user spoke again meanwhile
         self._turns_open = 0                    # turns waiting or being handled
@@ -160,6 +163,7 @@ class LiveSession:
         happened for `idle_end_seconds`. A request waiting for the user holds that clock."""
         if self.ended:
             return
+        await self._give_up_hearing()
         # With updates still held, the notice could be out of date once its turn came.
         if self._quiet and not self._updates and (notice := self.confirms.notice()):
             self._updates.append((notice, False))
@@ -174,6 +178,19 @@ class LiveSession:
         quiet_since = max(self._active_at, self._reply.playing_until)
         if self.deps.clock() - quiet_since >= limit:
             await self.end("idle")
+
+    async def _give_up_hearing(self) -> None:
+        """Go back to listening when no turn comes for what the user began to say. It may still
+        come, so it is remembered as an orphan: it must not pass for that of a newer speech."""
+        if not self._hearing or self.deps.clock() - self._heard_at <= HEARING_SECONDS:
+            return
+        log.warning("Live heard speech start, but no turn came of it")
+        self._orphans += len(self._speeches)
+        self._speeches.clear()
+        self._hearing = False
+        self._touch()
+        await self._show_state()
+        self._deliver_when_quiet()
 
     async def end(self, reason: str, message: str = "") -> None:
         """End the conversation. A running task is left to finish by itself."""
@@ -204,7 +221,9 @@ class LiveSession:
         if self.ended:
             return
         self._touch()
-        self._hearing = True
+        if not self._hearing:
+            self._hearing = True
+            self._heard_at = self.deps.clock()
         self._speech_starts += 1
         self._speeches.append(self.confirms.open_now(speech=self._speech_starts))
         try:
@@ -220,9 +239,14 @@ class LiveSession:
         if turn.typed:
             open_ = self.confirms.open_now()
         else:
-            # Speech that was never reported to start may answer nothing.
-            open_ = self._speeches.popleft() if self._speeches else Open()
+            if self._orphans:
+                self._orphans -= 1
+                open_ = Open()
+            else:
+                # Speech that was never reported to start may answer nothing.
+                open_ = self._speeches.popleft() if self._speeches else Open()
             self._hearing = bool(self._speeches)     # newer speech may be under way already
+            self._heard_at = self.deps.clock()
         speech = self._speech_starts
         self._turns_open += 1
         try:

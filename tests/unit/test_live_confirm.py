@@ -298,6 +298,101 @@ def test_stop_while_a_confirmation_waits_stops_and_answers_nothing() -> None:
     run(scenario)
 
 
+# ---- a speech whose turn does not come --------------------------------------------------------
+
+def test_hearing_without_a_turn_ends_after_a_while() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        rig.now += session_mod.HEARING_SECONDS
+        await s.tick()
+        assert s.state == "hearing"
+        rig.now += 1
+        await s.tick()
+        assert s.state == "listening" and rig.states[-1] == "listening" and not s.ended
+        # The idle clock starts here, so that Live does not end on somebody who is talking.
+        rig.now += 119
+        await s.tick()
+        assert not s.ended
+        rig.now += 1
+        await s.tick()
+        assert s.ended
+    assert session_mod.HEARING_SECONDS == 90.0
+    run(scenario)
+
+
+def test_a_turn_restarts_the_hearing_clock() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        rig.now += 60
+        await s.on_speech_start()
+        await s.on_turn(Turn("first"))
+        rig.now += 60
+        await s.tick()
+        assert s.state == "hearing"
+        rig.now += 31
+        await s.tick()
+        assert s.state == "listening"
+    run(scenario)
+
+
+async def give_up_hearing(rig: Rig) -> None:
+    """A speech starts, with nothing open to it, and no turn comes for it in time."""
+    await rig.session.on_speech_start()
+    rig.now += session_mod.HEARING_SECONDS + 1
+    await rig.session.tick()
+
+
+@pytest.mark.parametrize("prompt_done", [False, True])
+def test_late_turn_answers_nothing_and_the_next_yes_still_counts(prompt_done) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, prompt_done=prompt_done)     # done: the lost speech could have answered
+        await give_up_hearing(rig)
+        await s.confirm_prompt_done("c1")
+        await s.on_turn(Turn("yes"))
+        assert not answers(rig) and len(rig.calls("respond")) == 1
+        await say(rig, "yes")
+        assert answers(rig) == [("c1", True)] and len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+@pytest.mark.parametrize("what", ["confirm", "question"])
+def test_late_turn_does_not_take_what_newer_speech_may_answer(what) -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        await give_up_hearing(rig)
+        if what == "confirm":
+            await ask_waiting(rig)
+        else:
+            rig.question = ("q1", "run-1")
+        await s.on_speech_start()       # the answer begins, and only now the old turn comes
+        await s.on_turn(Turn("yes"))
+        assert not answers(rig) and not rig.calls("resolve_question")
+        assert s.state == "hearing" and not rig.calls("respond")
+        await s.on_turn(Turn("yes"))
+        assert answers(rig) == ([("c1", True)] if what == "confirm" else [])
+        assert rig.calls("resolve_question") == ([("q1", "yes")] if what == "question" else [])
+    run(scenario)
+
+
+async def ask_waiting(rig: Rig) -> None:
+    """A confirmation is waiting, its prompt spoken, for the task that already runs."""
+    rig.confirm = confirm()
+    await rig.session.confirm_prompt_done("c1")
+
+
+def test_typed_turn_is_no_late_turn() -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        await give_up_hearing(rig)
+        await ask_waiting(rig)
+        await s.input_text("no")
+        assert answers(rig) == [("c1", False)]
+        await ask_waiting(rig)
+        await s.on_turn(Turn("yes"))     # the late one still counts for nothing
+        assert len(answers(rig)) == 1
+    run(scenario)
+
+
 # ---- turns whose text comes later --------------------------------------------------------------
 
 def test_realtime_turn_waits_for_text_only_while_confirm_pending() -> None:
