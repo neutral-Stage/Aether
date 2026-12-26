@@ -158,6 +158,9 @@ BASE_SYSTEM_PROMPT = load_system_prompt()
 
 
 class Agent:
+    # The latest STOP when the run began (stop_ctl.generation()); None before the first run.
+    _stop_generation: int | None = None
+
     def __init__(
         self,
         config: Config,
@@ -351,6 +354,21 @@ class Agent:
         except Exception:  # noqa: BLE001 — the step log must never break a run
             log.debug("emit failed", exc_info=True)
 
+    def _stopped(self) -> bool:
+        """Whether a STOP hit this run. That lasts: once a hung run has been given up on, the
+        flag is lifted for others, and this run must not go on when its tool returns."""
+        return stop_ctl.is_set() or (self._stop_generation is not None
+                                     and self._stop_generation != stop_ctl.generation())
+
+    def _check_stop(self) -> None:
+        if self._stopped():
+            raise stop_ctl.StopRequested()
+
+    def _dispatch(self, name: str, args: dict) -> str:
+        """Run a registered tool. For a worker thread, which may only be free after a STOP."""
+        self._check_stop()
+        return self.registry.dispatch(name, args, self.ctx)
+
     async def _execute_call(self, name: str, args: dict, *, step: int, rid: str,
                             in_batch: bool = False) -> CallOutcome:
         """Validate, gate, dispatch and verify ONE tool call.
@@ -359,8 +377,7 @@ class Agent:
         of batch_actions, and nothing else, so the policy gate cannot be
         skipped. Raises stop_ctl.StopRequested when STOP is pressed.
         """
-        if stop_ctl.is_set():
-            raise stop_ctl.StopRequested()
+        self._check_stop()
         args = args if isinstance(args, dict) else {}
         self.world.record_tool_call(name, args)
         desc = self.registry.describe_call(name, args)
@@ -483,6 +500,8 @@ class Agent:
             if edited:
                 desc = f"{desc} (edited by the user: {', '.join(edited)})"
 
+        self._check_stop()     # it may have come while the user was asked
+
         # Update focus AFTER the gate (this call was judged against the PREVIOUS
         # state) and BEFORE dispatch, so the next call is gated against where
         # this one leaves the input target.
@@ -506,7 +525,7 @@ class Agent:
         if name.startswith("my_") and self.toolsmith.enabled:
             observation = await self._run_my_tool(name, args, step=step, rid=rid)
         else:
-            observation = await asyncio.to_thread(self.registry.dispatch, name, args, self.ctx)
+            observation = await asyncio.to_thread(self._dispatch, name, args)
         tool_err = observation.startswith("ERROR")
         observation = self._hide_secrets(name, spec, observation, step=step)
         if edited and not tool_err:
@@ -627,7 +646,7 @@ class Agent:
                 if done:
                     answer = task.result()
                     break
-                if stop_ctl.is_set():
+                if self._stopped():
                     task.cancel()
                     raise stop_ctl.StopRequested()
         except asyncio.CancelledError:
@@ -691,14 +710,14 @@ class Agent:
         if not ok:
             return CallOutcome("The user declined this tool. Do the task another way.",
                                error=True)
+        self._check_stop()
         self._hud_update(step=f"Writing {manifest.name}…")
         self._emit({"type": "tool_call", "step": step, "tool": "make_tool",
                     "description": f"write {manifest.name}"})
         built = await asyncio.to_thread(
             generate.build, self._toolsmith_client(), manifest, manifest.how,
             abort_event=stop_ctl.abort_event(), on_response=self._record_usage)
-        if stop_ctl.is_set():
-            raise stop_ctl.StopRequested()
+        self._check_stop()
         if not built.ok:
             why_not = "; ".join(built.problems)[:600] or "no usable code"
             self.audit.record("tool_rejected", run_id=rid, tool=manifest.name,
@@ -732,7 +751,7 @@ class Agent:
             return f"ERROR: {name} is not installed any more."
         while True:
             result = await asyncio.to_thread(executor.run_tool, tool.manifest, tool.code(),
-                                             args, ts, should_stop=stop_ctl.is_set)
+                                             args, ts, should_stop=self._stopped)
             self.audit.record("tool_run", run_id=rid, tool=name,
                               summary=f"v{tool.manifest.version} {result.kind} "
                                       f"{result.duration_ms} ms",
@@ -758,8 +777,7 @@ class Agent:
                 generate.build, self._toolsmith_client(), tool.manifest, tool.manifest.how,
                 previous_code=tool.code(), failure=generate.failure_report(result, args),
                 abort_event=stop_ctl.abort_event(), on_response=self._record_usage)
-            if stop_ctl.is_set():
-                raise stop_ctl.StopRequested()
+            self._check_stop()
             if not built.ok:
                 self.audit.record("tool_repair_rejected", run_id=rid, tool=name,
                                   summary="; ".join(built.problems)[:300])
@@ -818,8 +836,10 @@ class Agent:
             print(f"⚡ fast route: {desc}")
             self._hud_update(step=desc, last_action=desc)
             self.world.record_tool_call(intent.tool, intent.args)
-            observation = await asyncio.to_thread(
-                self.registry.dispatch, intent.tool, intent.args, self.ctx)
+            try:
+                observation = await asyncio.to_thread(self._dispatch, intent.tool, intent.args)
+            except stop_ctl.StopRequested:
+                return None     # the loop ends the run
             failed = observation.startswith(("ERROR", "Failed"))
             self.metrics.record_tool(intent.tool, 0.0, error=failed)
             self.audit.record("action", run_id=rid, tool=intent.tool, tool_args=intent.args,
@@ -1099,6 +1119,7 @@ class Agent:
             self.world.note_untrusted(vision_ctx, "vision")
             system += f"\n\nVision/OCR context:\n{self.policy.redact_text(vision_ctx)}"
 
+        self._check_stop()
         client = self.router.pick_client(decision)
         abort = stop_ctl.abort_event()
         gate = self._token_gate(step)
@@ -1141,6 +1162,7 @@ class Agent:
                 )
             else:
                 raise
+        self._check_stop()     # its flag may be gone again
         if gate is not None:
             gate.flush()
             if not resp.tool_calls:
@@ -1203,6 +1225,8 @@ class Agent:
         self, goal: str, *, run_id: str | None = None, reset_stop: bool = True,
         history: list[dict] | None = None,
     ) -> str:
+        # Before the reset, so that a STOP in between still counts.
+        self._stop_generation = stop_ctl.generation()
         # Under concurrent runs the sidecar passes reset_stop=False so a new run
         # can't clear a sibling's pending STOP (the stop signal is process-global).
         if reset_stop:
@@ -1282,7 +1306,7 @@ class Agent:
 
         for step in range(1, self.cfg.max_steps + 1):
             step_start = time.time()
-            if stop_ctl.is_set():
+            if self._stopped():
                 final = "Stopped by user."
                 self.world.mark_stopped()
                 self._hud_update(status="stopped", step=final)
