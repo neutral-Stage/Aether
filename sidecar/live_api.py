@@ -36,7 +36,7 @@ from aether.live.audio import SAMPLE_RATE, wav_to_pcm24k
 from aether.live.brain import Brain, Destination
 from aether.live.pipeline_brain import PipelineBrain
 from aether.live.realtime_brain import RealtimeBrain
-from aether.live.session import LiveDeps, LiveSession, LiveSettings, TaskHandle
+from aether.live.session import LiveBusy, LiveDeps, LiveSession, LiveSettings, TaskHandle
 from aether.perception import screen
 from aether.screen_memory import recorder
 from aether.voice.realtime import RealtimeConfig
@@ -364,6 +364,7 @@ class _Connection:
         self.session: LiveSession | None = None
         self.since: float | None = None      # when the session was ready
         self.over = asyncio.Event()          # `live.ended` went out, or the socket closed
+        self._ending = False                 # told to end, which may take a moment
         self._reason = ""
         self._begun = False
         self._sending = asyncio.Lock()
@@ -376,7 +377,7 @@ class _Connection:
 
     @property
     def active(self) -> bool:
-        return not self.over.is_set() and not (self.session and self.session.ended)
+        return not (self._ending or self.over.is_set() or self.session and self.session.ended)
 
     async def run(self) -> None:
         """Handle the app's messages until the session is over or the socket closes."""
@@ -428,8 +429,8 @@ class _Connection:
                 await self.end("user")
             return
         session = self.session
-        if session is None or self.since is None:
-            return     # not listening yet
+        if session is None or self.since is None or not self.active:
+            return     # not listening yet, or not any more
         if kind == "input_audio":
             await session.feed_audio(base64.b64decode(message.get("audio") or ""))
         elif kind == "input_text":
@@ -456,13 +457,13 @@ class _Connection:
     async def _start(self, source: str, text: str) -> None:
         # In threads: loading a model client or a local voice takes a while.
         name, dests = await asyncio.to_thread(_plan, self._cfg)
-        if self.over.is_set():
+        if not self.active:
             return
         if not consented(dests):
             await self._finish("consent")
             return
         brain = await asyncio.to_thread(_make_brain, self._cfg, name, dests)
-        if self.over.is_set():
+        if not self.active:
             return
         if _server is None:
             raise RuntimeError("Live is not connected to the sidecar.")
@@ -482,9 +483,14 @@ class _Connection:
             await session.input_text(text)
 
     def _deps(self, server: _Server) -> LiveDeps:
+        async def start_task(goal: str, session_id: str) -> TaskHandle:
+            if not self.active:
+                raise LiveBusy("Live is over.")
+            return await server.start_task(goal, session_id)
+
         return LiveDeps(
             emit=self._emit,
-            start_task=server.start_task, stop_all=server.stop_all, clear_stop=server.clear_stop,
+            start_task=start_task, stop_all=server.stop_all, clear_stop=server.clear_stop,
             capture_screen=lambda: asyncio.to_thread(self._frames.capture),
             front_window=lambda: asyncio.to_thread(recorder.probe_front),
             pending_confirmation=confirmation.pending_for,
@@ -533,11 +539,13 @@ class _Connection:
             log.debug("live.ended was not delivered: %s", exc)
 
     def end_soon(self, reason: str) -> None:
+        """Nothing gets through from here on, though the end itself is still to come."""
+        self._ending = True
         self._spawn(self.end(reason))
 
     def _voice_ok(self, run_id: str, meta: dict[str, Any]) -> bool | None:
         session = self.session
-        if session is None or session.ended or run_id not in session.run_ids:
+        if session is None or not self.active or run_id not in session.run_ids:
             return None
         return voice_ok(meta, self._settings["voice_approval"])
 

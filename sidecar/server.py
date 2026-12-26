@@ -36,6 +36,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -384,7 +385,9 @@ def _max_concurrent_runs() -> int:
 
 
 def _run_gate() -> None:
-    """Raise 409 when the concurrency cap is reached."""
+    """Raise 409 when the concurrency cap is reached, or while a STOP still takes effect."""
+    if _still_stopping():
+        raise HTTPException(409, "The last task is still stopping; try again shortly.")
     if len(_run_registry.active()) >= _max_concurrent_runs():
         raise HTTPException(409, "Max concurrent runs reached; try again shortly.")
 
@@ -429,6 +432,12 @@ guide_api.set_broadcaster(_broadcast)
 # `active()`, but it goes on until it next checks the STOP flag.
 _unfinished_runs: set[str] = set()
 _clear_stop_when_finished = False
+
+
+def _still_stopping() -> bool:
+    """Whether a stopped run is still winding down. A new one would lift its STOP."""
+    return any(state is not None and state.status == "stopped"
+               for state in map(_run_registry.get, _unfinished_runs))
 
 
 def _tracks_unfinished(run):  # noqa: ANN001, ANN202
@@ -495,7 +504,8 @@ async def _run_agent_task(
     # Global STOP is a panic button: only reset it when starting a run with no
     # other run in flight, so a new run can't clear a sibling's pending STOP.
     # The reset itself happens inside agent.run_async (single source of truth).
-    reset_stop = len(_run_registry.active()) <= 1  # this run is already registered
+    reset_stop = (len(_run_registry.active()) <= 1  # this run is already registered
+                  and not _still_stopping())
     await _broadcast({"type": "run_start", "run_id": run_id, "goal": goal,
                       "session_id": session_id})
 
@@ -985,19 +995,22 @@ async def tool_schema(name: str) -> JSONResponse:
 
 
 STOP_TRIGGER_SECONDS = 3.0     # for the fleet's processes to exit; they are stopped regardless
+_stop_threads = ThreadPoolExecutor(2, "stop")     # the usual ones may be busy with what is to stop
 STOP_FINISH_SECONDS = 2.0      # for the runs to notice, when Live asks
 
 
 async def _stop_everything(reason: str, run_id: str | None = None) -> list[str]:
     """STOP is a global panic button: it always halts ALL in-flight runs (the stop signal is
-    process-global). ``run_id`` only narrows which run rows are marked. Returns those."""
+    process-global). ``run_id`` only narrows which run rows are marked. Returns those.
+
+    All that keeps work from going on is done before the first await."""
     global _clear_stop_when_finished
     _clear_stop_when_finished = False
-    # Off the event loop: the fleet bridge does blocking per-session proc.wait().
-    trigger = asyncio.ensure_future(asyncio.to_thread(stop_ctl.trigger, reason))
-    done, _ = await asyncio.wait({trigger}, timeout=STOP_TRIGGER_SECONDS)
-    if done:
-        trigger.result()
+    telling = None
+    if stop_ctl.set_flag():
+        # Off the event loop: the fleet bridge does blocking per-session proc.wait().
+        telling = asyncio.get_running_loop().run_in_executor(
+            _stop_threads, stop_ctl.tell_listeners, reason)
     talk_api.cancel_all()
     # A run that waits for the user would not notice the STOP until that times out.
     while confirm := confirmation.pending_for(_unfinished_runs):
@@ -1014,6 +1027,8 @@ async def _stop_everything(reason: str, run_id: str | None = None) -> list[str]:
             st.result = "Stopped by user."
             _persist_run(st)
             stopped_ids.append(st.run_id)
+    if telling:
+        await asyncio.wait({telling}, timeout=STOP_TRIGGER_SECONDS)
     await _broadcast({"type": "stopped", "reason": "user", "run_ids": stopped_ids})
     return stopped_ids
 
@@ -1086,8 +1101,9 @@ async def stop(
     _auth: None = Depends(require_auth),
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    # The panic button also turns the microphone off. First, or Live could start something new.
+    live_api.end_active("stop")
     stopped_ids = await _stop_everything("sidecar", body.run_id if body else None)
-    live_api.end_active("stop")     # the panic button also turns the microphone off
     latency_ms = (time.perf_counter() - started) * 1000
     m = MetricsCollector.get()
     m.observe("stop_latency_ms", latency_ms)

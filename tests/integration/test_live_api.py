@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi import HTTPException
 from starlette.websockets import WebSocketDisconnect
 
 from aether.core import stop as stop_ctl
@@ -481,6 +484,61 @@ def test_stop_button_ends_live(world) -> None:
         assert not world.status()["active"]
 
 
+def slow_listener(monkeypatch, seconds: float) -> list[float]:
+    """Something that takes a while to stop, as the fleet's processes do. When it was told."""
+    told: list[float] = []
+
+    def listener() -> None:
+        told.append(time.monotonic())
+        time.sleep(seconds)
+    monkeypatch.setattr(stop_ctl, "_listeners", [listener])
+    return told
+
+
+def test_stop_button_ends_live_before_it_waits_for_anything(world, monkeypatch) -> None:
+    told = slow_listener(monkeypatch, 1.0)
+    world.consent()
+    with world.connect() as ws, ThreadPoolExecutor(1) as pool:
+        world.start(ws)
+        sink = world.brains[0].sink
+        stopping = pool.submit(world.client.post, "/stop")
+        until(lambda: told)
+        until(lambda: not world.status()["active"], 0.5)
+        assert ws.receive_json() == {"type": "live.ended", "reason": "stop"}
+        world.run(sink.on_tool_call, "do_task", {"goal": "mail Sam"})
+        assert not world.calls("start_task") and stop_ctl.is_set()
+        assert not stopping.done()     # all that while the listener was still at it
+        assert stopping.result().status_code == 200
+
+
+def test_nothing_gets_through_once_live_is_told_to_end(world) -> None:
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        connection, sink = live_api._active, world.brains[0].sink
+
+        async def stop_and_go_on() -> None:
+            live_api.end_active("stop")
+            # Before anything else on the loop had its turn.
+            await connection._handle({"type": "input_audio", "audio": "AAAA"})
+            await sink.on_tool_call("do_task", {"goal": "mail Sam"})
+        world.run(stop_and_go_on)
+        assert not world.calls("feed_audio") and not world.calls("start_task")
+
+
+def test_live_ends_even_when_the_stop_fails(world, monkeypatch) -> None:
+    async def broken(*_args) -> list[str]:
+        raise RuntimeError("fleet broke")
+    monkeypatch.setattr(server, "_stop_everything", broken)
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        with pytest.raises(RuntimeError, match="fleet broke"):
+            world.client.post("/stop")
+        until(lambda: not world.status()["active"])
+        assert ws.receive_json() == {"type": "live.ended", "reason": "stop"}
+
+
 def test_audit_records_live_start_and_end(world) -> None:
     world.consent()
     with world.connect() as ws:
@@ -649,13 +707,72 @@ def test_slow_run_keeps_the_flag_until_it_is_over(monkeypatch, runs) -> None:
 
 def test_stop_does_not_wait_for_a_slow_fleet(monkeypatch, runs) -> None:
     monkeypatch.setattr(server, "STOP_TRIGGER_SECONDS", 0.05)
-    monkeypatch.setattr(stop_ctl, "trigger", lambda _reason: time.sleep(0.5))
+    slow_listener(monkeypatch, 0.5)
 
     async def scenario() -> float:
         began = time.monotonic()
         await server._stop_for_live()
         return time.monotonic() - began
     assert asyncio.run(scenario()) < 0.4
+
+
+def test_stop_needs_no_free_thread(monkeypatch, runs) -> None:
+    """The threads may all be busy with the very work that is to be stopped."""
+    told = slow_listener(monkeypatch, 0)
+    runs.register(server.RunState("a", "one"))
+
+    async def scenario() -> None:
+        release = threading.Event()
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        busy = asyncio.ensure_future(asyncio.to_thread(release.wait))
+        try:
+            stopping = asyncio.create_task(server._stop_everything("live"))
+            await asyncio.sleep(0)     # no more than its first step
+            assert stop_ctl.is_set() and not runs.active()
+            assert await stopping == ["a"] and told
+        finally:
+            release.set()
+            await busy
+    asyncio.run(scenario())
+
+
+def test_new_task_does_not_revive_one_that_is_still_stopping(monkeypatch, runs) -> None:
+    async def scenario() -> None:
+        release = asyncio.Event()
+
+        async def work(goal: str) -> str:
+            if goal != "one":
+                return "did it"
+            await release.wait()
+            return "stopped in time" if stop_ctl.is_set() else "went on"
+        calls = agent_that(monkeypatch, work)
+        first = await server._start_live_task("one", "live-abc")
+        await begun(calls)
+        await server._stop_for_live()
+        server._clear_stop()
+        # From another session, after the user started Live again.
+        with pytest.raises(LiveBusy):
+            await server._start_live_task("two", "live-def")
+        with pytest.raises(HTTPException) as refused:     # nor through POST /run
+            server._run_gate()
+        assert refused.value.status_code == 409 and "stopping" in refused.value.detail
+        # Nor by a way in that has no gate.
+        await server._run_agent_task(
+            "rt-1", "two", careful=False, local_only=False, narrate=False, max_steps=None,
+            event_queue=asyncio.Queue(), loop=asyncio.get_running_loop())
+        assert calls[-1][1]["reset_stop"] is False and stop_ctl.is_set()
+        release.set()
+        await first.done
+        assert runs.get(first.run_id).result == "stopped in time"
+        assert await (await server._start_live_task("three", "live-def")).done == "did it"
+    asyncio.run(scenario())
+
+
+def test_run_that_ended_by_itself_does_not_hold_up_the_next(monkeypatch, runs) -> None:
+    done = server.RunState("a", "one", status="idle")
+    runs.register(done)
+    server._unfinished_runs.add("a")     # its turn is still being saved
+    server._run_gate()
 
 
 def test_stop_before_a_live_task_began_keeps_it_from_running(monkeypatch, runs) -> None:

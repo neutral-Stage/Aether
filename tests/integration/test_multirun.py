@@ -84,12 +84,10 @@ def test_run_gate_allows_under_cap(monkeypatch, sidecar_client):
 
 def test_stop_marks_active_and_is_global(monkeypatch, sidecar_client):
     from aether.core import stop as stop_ctl
-    triggered = {}
-    monkeypatch.setattr(stop_ctl, "trigger", lambda reason="": triggered.update(hit=True))
     _run_registry.register(_mk("x", "running"))
     _run_registry.register(_mk("y", "running"))
     data = sidecar_client.post("/stop", json={}).json()
-    assert triggered.get("hit")  # global panic button fired
+    assert stop_ctl.is_set()  # global panic button fired
     assert set(data["run_ids"]) == {"x", "y"}
     assert _run_registry.get("x").status == "stopped"
 
@@ -138,8 +136,6 @@ def test_run_async_resets_stop_by_default():
 
 
 def test_stop_specific_run_id(monkeypatch, sidecar_client):
-    from aether.core import stop as stop_ctl
-    monkeypatch.setattr(stop_ctl, "trigger", lambda reason="": None)
     _run_registry.register(_mk("keep", "running"))
     _run_registry.register(_mk("kill", "running"))
     data = sidecar_client.post("/stop", json={"run_id": "kill"}).json()
