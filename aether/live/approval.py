@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 # Always a click, whatever the approval level.
-_CLICK_ONLY = ("money", "injection", "rule_of_two")
+_CLICK_ONLY = ("money", "injection", "rule_of_two", "click_only")
 
 
 @dataclass(frozen=True)

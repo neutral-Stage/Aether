@@ -43,6 +43,8 @@ def test_voice_ok_levels() -> None:
         assert not voice_ok({**BASE, key: True}, "safe"), key
     assert not voice_ok({}, "most")              # unknown confirmation: click
     assert not voice_ok(BASE, "nonsense")
+    for level in ("most", "safe"):
+        assert not voice_ok({**BASE, "click_only": True}, level), level
 
 
 # ---- the policy flags ----------------------------------------------------------------------
@@ -174,6 +176,71 @@ def test_failing_voice_ok_provider_does_not_break_the_confirmation(
     assert "voice_ok" in caplog.text and "live session gone" in caplog.text
 
 
+def _requests(**kw):  # noqa: ANN003, ANN202
+    """One request of each kind, with the answer each gives when declined."""
+    return [
+        (confirmation.request_confirmation("d", **kw), False),
+        (confirmation.request_draft_confirmation(
+            "d", [{"key": "to", "value": "a"}], **kw), (False, {})),
+        (confirmation.request_grant_confirmation("d", "open pages", **kw), (False, False)),
+    ]
+
+
+def test_explicit_broadcaster_wins_over_the_global(events: list[dict]) -> None:
+    own: list[dict] = []
+
+    async def broadcast(event: dict) -> None:
+        own.append(event)
+
+    async def scenario() -> None:
+        for kw, target, other in (({"broadcaster": broadcast}, own, events), ({}, events, own)):
+            for request, declined in _requests(**kw):
+                before = len(target), len(other)
+                task = asyncio.create_task(request)
+                await asyncio.sleep(0)
+                assert (len(target), len(other)) == (before[0] + 1, before[1])
+                confirmation.resolve_confirmation(target[-1]["request_id"], False)
+                assert await task == declined
+
+    asyncio.run(scenario())
+
+
+def test_no_broadcaster_at_all_declines_at_once() -> None:
+    async def scenario() -> None:
+        for request, declined in _requests():
+            assert await asyncio.wait_for(request, 1) == declined
+        assert confirmation.pending_count() == 0
+
+    confirmation.set_broadcaster(None)
+    asyncio.run(scenario())
+
+
+def test_each_run_gets_its_own_confirmations() -> None:
+    """A newer run must not take over the prompts of one that is still going."""
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        runs = []
+        for run_id in ("older", "newer"):
+            agent = SimpleNamespace(cfg=SimpleNamespace(raw={}), confirm_meta=dict(BASE))
+            queue: asyncio.Queue = asyncio.Queue()
+            patch_agent_for_sidecar(agent, StreamingHUD(), queue, loop, run_id=run_id)
+            runs.append((agent, queue))
+        (older, older_queue), (_newer, newer_queue) = runs
+        for ask in (lambda: older.confirm_async("d"),
+                    lambda: older.confirm_draft_async("d", [{"key": "to", "value": "a"}]),
+                    lambda: older.confirm_grant_async("d", "open pages")):
+            task = asyncio.create_task(ask())
+            ev = await asyncio.wait_for(older_queue.get(), 1)
+            assert ev["run_id"] == "older" and newer_queue.empty()
+            confirmation.resolve_confirmation(ev["request_id"], False)
+            await task
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        confirmation.set_broadcaster(None)
+
+
 def test_sidecar_hooks_pass_run_tool_and_meta() -> None:
     async def scenario() -> None:
         queue: asyncio.Queue = asyncio.Queue()
@@ -279,5 +346,7 @@ def test_make_tool_confirmation_sets_its_own_meta(agent, tmp_path, monkeypatch) 
     _call(agent, "make_tool", args)
     agent.world.untrusted_seen = True
     _call(agent, "make_tool", args)
-    assert agent.seen == [{**BASE, "tool": "make_tool"},
-                          {**BASE, "tool": "make_tool", "rule_of_two": True}]
+    expected = {**BASE, "tool": "make_tool", "click_only": True}
+    assert agent.seen == [expected, {**expected, "rule_of_two": True}]
+    _call(agent, "run_shell", {"command": "rm -rf ~/x"})        # only make_tool is click only
+    assert not agent.seen[-1].get("click_only")

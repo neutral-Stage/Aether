@@ -56,12 +56,13 @@ async def request_confirmation(
     run_id: str = "",
     tool: str = "",
     meta: dict[str, Any] | None = None,
+    broadcaster: BroadcastFn | None = None,
     timeout_sec: float = 120.0,
 ) -> bool:
     """Request user confirmation; returns False on decline or timeout."""
     approved, _edits = await request_draft_confirmation(
         description, None, run_id=run_id, tool=tool, meta=meta,
-        timeout_sec=timeout_sec)
+        broadcaster=broadcaster, timeout_sec=timeout_sec)
     return approved
 
 
@@ -72,11 +73,13 @@ async def request_draft_confirmation(
     run_id: str = "",
     tool: str = "",
     meta: dict[str, Any] | None = None,
+    broadcaster: BroadcastFn | None = None,
     timeout_sec: float = 300.0,
 ) -> tuple[bool, dict[str, str]]:
     """Confirmation that may carry an editable draft; returns (approved, edits)."""
     approved, edits, _remember = await _request(description, run_id=run_id, tool=tool,
-                                                meta=meta, timeout_sec=timeout_sec, draft=draft)
+                                                meta=meta, broadcaster=broadcaster,
+                                                timeout_sec=timeout_sec, draft=draft)
     return approved, edits
 
 
@@ -87,20 +90,25 @@ async def request_grant_confirmation(
     run_id: str = "",
     tool: str = "",
     meta: dict[str, Any] | None = None,
+    broadcaster: BroadcastFn | None = None,
     timeout_sec: float = 120.0,
 ) -> tuple[bool, bool]:
     """A rule-of-two confirmation that also offers approving `grant` (what it
     would cover, e.g. "open pages on example.com") for the rest of the
     conversation. Returns (approved, for the conversation)."""
     approved, _edits, remember = await _request(description, run_id=run_id, tool=tool,
-                                                meta=meta, timeout_sec=timeout_sec, grant=grant)
+                                                meta=meta, broadcaster=broadcaster,
+                                                timeout_sec=timeout_sec, grant=grant)
     return approved, bool(approved and remember)
 
 
 async def _request(description: str, *, run_id: str, tool: str,
-                   meta: dict[str, Any] | None, timeout_sec: float,
+                   meta: dict[str, Any] | None, broadcaster: BroadcastFn | None,
+                   timeout_sec: float,
                    draft: list[dict] | None = None, grant: str = "") -> _Answer:
-    if _broadcaster is None:
+    # A run passes its own; the global is the fallback for callers without one.
+    send = broadcaster or _broadcaster
+    if send is None:
         return False, {}, False
 
     request_id = uuid.uuid4().hex[:12]
@@ -130,7 +138,7 @@ async def _request(description: str, *, run_id: str, tool: str,
     try:
         # Inside the try, so a send that fails (or a cancelled run) still
         # clears the pending entry.
-        await _broadcaster(event)
+        await send(event)
         return await asyncio.wait_for(future, timeout=timeout_sec)
     except asyncio.TimeoutError:
         return False, {}, False

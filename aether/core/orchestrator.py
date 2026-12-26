@@ -174,7 +174,8 @@ class Agent:
         self.confirm_grant_async: Callable[[str, str],
                                            Awaitable[tuple[bool, bool]]] | None = None
         # What the confirmation being asked is about: tool, impact, money, injection,
-        # rule_of_two, draft. Set fresh right before every confirm hook is awaited.
+        # rule_of_two, draft, and click_only for make_tool. Set fresh right before
+        # every confirm hook is awaited.
         self.confirm_meta: dict = {}
         # The conversation's grants (sidecar runs with a session); None elsewhere.
         self.session_grants: session_grants.SessionGrants | None = None
@@ -681,9 +682,9 @@ class Agent:
             confirm_text = (f"⚠️ This run read untrusted content (via {via}). Only approve "
                             "a tool you asked for.\n" + confirm_text)
         self._hud_update(step=f"Asking to create {manifest.name}")
-        # New code asked for by a run that read untrusted content is the same
-        # risk as a rule-of-two action.
+        # Writing new code always takes a click, never a spoken yes.
         self._set_confirm_meta(spec, args, rule_of_two=untrusted)
+        self.confirm_meta["click_only"] = True
         ok = await self._confirm(confirm_text)
         self.audit.record("confirmation", run_id=rid, tool="make_tool", confirmed=ok,
                           summary=confirm_text[:200], extra={"tool_name": manifest.name})

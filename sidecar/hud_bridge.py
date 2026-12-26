@@ -69,9 +69,10 @@ def patch_agent_for_sidecar(agent, hud: StreamingHUD, emit_queue: asyncio.Queue,
     confirmation.set_broadcaster(_broadcast)
 
     def about() -> dict[str, Any]:
-        """Whose confirmation this is and how risky, read when it is asked."""
+        """Whose confirmation this is, how risky, and where it goes; read when it is asked."""
         meta = dict(agent.confirm_meta)
-        return {"run_id": run_id, "tool": meta.get("tool", ""), "meta": meta}
+        return {"run_id": run_id, "tool": meta.get("tool", ""), "meta": meta,
+                "broadcaster": _broadcast}
 
     async def confirm_hook(description: str) -> bool:
         return await confirmation.request_confirmation(description, **about())
