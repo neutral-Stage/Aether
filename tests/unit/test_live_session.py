@@ -63,9 +63,9 @@ class Rig:
         self.log: list[tuple] = []
         self.events: list[dict] = []
         self.now = 1000.0
-        self.window: WindowState | Exception = NOTES
-        self.next_windows: list[WindowState | Exception] = []     # used up before `window`
+        self.window = NOTES
         self.png: str | Exception | None = None
+        self.on_capture = None     # an async function to run in place of the capture
         self.busy = False
         self.emit_fails = False
         self.handles: list[TaskHandle] = []
@@ -97,16 +97,15 @@ class Rig:
         self.log.append(("stop_all",))
 
     async def _capture(self) -> str | None:
+        if self.on_capture:
+            return await self.on_capture()
         self.log.append(("capture",))
         if isinstance(self.png, Exception):
             raise self.png
         return self.png
 
     async def _front(self) -> WindowState:
-        window = self.next_windows.pop(0) if self.next_windows else self.window
-        if isinstance(window, Exception):
-            raise window
-        return window
+        return self.window
 
     def _not_used(self, *_args):
         raise AssertionError("confirmations and questions are not routed here")
@@ -206,49 +205,6 @@ def test_screen_on_request_never_attaches(tmp_path) -> None:
     run(scenario, screen="on_request")
 
 
-def test_missing_or_unreadable_capture_is_no_frame_and_no_note(tmp_path) -> None:
-    async def scenario(rig, s) -> None:
-        await s.on_turn(Turn("one"))
-        broken = tmp_path / "broken.png"
-        broken.write_bytes(b"not a picture")
-        rig.png = str(broken)
-        await s.on_turn(Turn("two"))
-        assert rig.calls("respond") == [(None, ""), (None, "")]
-        assert not rig.of("error")
-    run(scenario)
-
-
-def test_unreadable_front_window_is_an_unknown_window(tmp_path) -> None:
-    async def scenario(rig, s) -> None:
-        rig.png = picture(tmp_path / "a.png", 0)
-        rig.window = RuntimeError("no accessibility")
-        await s.on_turn(Turn("what is this"))
-        assert rig.calls("respond") == [(rig.png, "")] and not rig.of("error")
-    run(scenario)
-
-
-@pytest.mark.parametrize(("second", "reason"), [
-    (PASSWORDS, "password manager"),
-    (WindowState("Mail", "com.apple.mail", "Trip"), "the window changed"),
-    (WindowState("Notes", "com.apple.Notes", "Packing"), "the window changed"),
-    (WindowState("Notes", "com.apple.Notes", "Trip", pid=7), "the window changed"),
-    (WindowState("Notes", "com.apple.Notes", "Trip", window_id=7), "the window changed"),
-    (RuntimeError("no accessibility"), "the window changed"),
-])
-def test_window_that_changes_during_the_capture_withholds_the_frame(tmp_path, second, reason) -> None:
-    async def scenario(rig, s) -> None:
-        rig.png = picture(tmp_path / "a.png", 0)
-        rig.next_windows = [NOTES, second]
-        await s.on_turn(Turn("what is this"))
-        assert rig.calls("respond") == [(None, f"The screen was not shared: {reason}.")]
-        rig.next_windows = [NOTES, second]
-        assert reason in await s.on_tool_call("look_at_screen", {})
-        assert s.take_tool_image() is None
-        await s.on_turn(Turn("and now"))
-        assert rig.calls("respond")[1] == (rig.png, "")
-    run(scenario)
-
-
 def test_failing_capture_is_reported_and_the_turn_still_answered() -> None:
     async def scenario(rig, s) -> None:
         rig.png = RuntimeError("no display")
@@ -286,7 +242,7 @@ def test_turns_do_not_interleave() -> None:
         async def slow_capture() -> None:
             rig.log.append(("capture",))
             await gate.wait()
-        s.deps.capture_screen = slow_capture
+        rig.on_capture = slow_capture
         turns = [asyncio.create_task(s.on_turn(Turn(t))) for t in ("one", "two")]
         await settle()
         assert len(rig.calls("capture")) == 1
@@ -400,7 +356,7 @@ def test_speech_during_the_capture_leaves_the_answer_to_the_next_turn() -> None:
 
         async def slow_capture() -> None:
             await gate.wait()
-        s.deps.capture_screen = slow_capture
+        rig.on_capture = slow_capture
         first, queued = Turn(), Turn()
         turns = [asyncio.create_task(s.on_turn(t)) for t in (first, queued)]
         await settle()
@@ -425,10 +381,66 @@ def test_late_end_of_a_cancelled_reply_during_the_next_capture() -> None:
             await s.on_audio(b"\x00\x00", "old")
             await s.on_reply_done()
             assert s.state == "thinking"
-        s.deps.capture_screen = capture
+        rig.on_capture = capture
         await s.on_turn(Turn("two"))
         assert s.state == "thinking" and len(rig.calls("respond")) == 2
         assert not rig.of("error")
+    run(scenario)
+
+
+def test_noise_that_cancelled_a_reply_does_not_lose_the_answer(tmp_path) -> None:
+    async def scenario(rig, s) -> None:
+        rig.png = picture(tmp_path / "a.png", 0)
+        await s.on_turn(Turn("what is this"))
+        rig.png = picture(tmp_path / "b.png", 200)
+        for coughs in (1, 2):
+            await s.on_speech_start()
+            await s.on_turn(Turn(" "))
+            assert rig.calls("respond")[1:] == [(None, "")] * coughs and s.state == "thinking"
+        await s.on_turn(Turn(""))     # nothing was cancelled this time
+        assert len(rig.calls("respond")) == 3
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_reply_done()
+        await s.on_speech_start()
+        await s.on_turn(Turn(""))
+        assert len(rig.calls("respond")) == 3 and s.state == "listening"
+    run(scenario)
+
+
+def test_noise_whose_text_comes_late_also_gets_the_answer_back() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("what time is it"))
+        await s.on_speech_start()
+        noise = Turn()
+
+        async def capture() -> None:
+            noise.set_text("")
+        rig.on_capture = capture
+        await s.on_turn(noise)
+        assert len(rig.calls("respond")) == 2 and s.state == "thinking"
+    run(scenario)
+
+
+def test_reply_interrupted_while_speaking_is_not_asked_for_again() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("what is this"))
+        await s.on_audio(b"\x00\x00", "i1")
+        await s.on_speech_start()
+        await s.on_turn(Turn(""))
+        assert len(rig.calls("respond")) == 1 and s.state == "listening"
+    run(scenario)
+
+
+def test_answered_or_stopped_question_is_not_asked_again() -> None:
+    async def scenario(rig, s) -> None:
+        for words, replies in (("and tomorrow", 2), ("stop", 3)):
+            await s.on_turn(Turn("what time is it"))
+            await s.on_speech_start()
+            await s.on_turn(Turn(words))
+            await s.on_reply_done()
+            await s.on_speech_start()
+            await s.on_turn(Turn(""))
+            assert len(rig.calls("respond")) == replies
     run(scenario)
 
 
@@ -518,7 +530,7 @@ def test_text_that_lands_during_the_capture_needs_no_reply() -> None:
 
         async def capture() -> None:
             turn.set_text("stop")
-        s.deps.capture_screen = capture
+        rig.on_capture = capture
         await s.on_turn(turn)
         await settle()
         assert rig.calls("stop_all") == [()] and not rig.calls("respond")

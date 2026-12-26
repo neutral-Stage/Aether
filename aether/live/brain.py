@@ -98,7 +98,8 @@ class Brain(Protocol):
         """Answer the last turn, with a screenshot and a note for the model if given.
 
         A turn the user talked on after gets no ``respond`` of its own: its words stay in the
-        conversation, and the next turn's reply covers both.
+        conversation, and the next turn's reply covers both. When noise cancelled a reply,
+        ``respond()`` comes again without a new turn, to answer what is still open.
 
         Returns once the reply is requested, not when it is over: the session handles
         no other turn until then.

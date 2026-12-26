@@ -20,7 +20,7 @@ from . import phrases
 from .approval import PendingConfirm
 from .audio import SAMPLE_RATE
 from .brain import Brain, Turn
-from .screen_gate import changed, frame_allowed, signature
+from .screen_source import ScreenSource
 
 log = logging.getLogger(__name__)
 
@@ -59,19 +59,6 @@ class LiveSettings:
     voice_approval: str = "most"
 
 
-@dataclass(frozen=True)
-class _Shot:
-    """What a look at the screen gave: a frame, or the reason it was withheld, or neither."""
-
-    png: str | None = None
-    signature: bytes = b""
-    blocked: str = ""
-
-
-def _identity(window: WindowState) -> tuple[Any, ...]:
-    return window.bundle_id, window.window_title, window.pid, window.window_id
-
-
 class LiveSession:
     def __init__(self, brain: Brain, deps: LiveDeps, settings: LiveSettings) -> None:
         self.brain = brain
@@ -105,9 +92,10 @@ class LiveSession:
         # How far the reply last cut had come, until the next one begins: None when no reply
         # was cut, "thinking" when none of it was heard, "speaking" otherwise.
         self._cut_at: str | None = None
+        self._unanswered = False                # speech, maybe only noise, cancelled a reply
         self._playing_until = 0.0               # when the app runs out of reply audio
 
-        self._sent_signature: bytes | None = None
+        self._screen = ScreenSource(deps.capture_screen, deps.front_window)
         self._tool_image: str | None = None
         self._active_at = deps.clock()
 
@@ -211,6 +199,8 @@ class LiveSession:
         self._touch()
         self._hearing = True
         self._speech_starts += 1
+        if self._reply == "thinking":
+            self._unanswered = True
         try:
             await self._drop_pending_reply()
         except Exception as exc:  # noqa: BLE001
@@ -301,31 +291,45 @@ class LiveSession:
         # Task 5: a waiting confirmation, then a waiting question, is checked here, before
         # stop and end phrases.
         late = not turn.ready
-        if not late and await self._needs_no_reply(turn):
+        if not late and await self._needs_no_reply(turn, speech):
             return
-        shot = _Shot()
+        png, note = None, ""
         if speech == self._speech_starts:
             self._reply = "thinking"
             await self._show_state()
-            shot = await self._shot_for_turn()
+            png, note = await self._screen_for_turn()
         # The text may have landed meanwhile, which saves a reply to "stop".
         if late and turn.ready:
             self._reply = None
-            if await self._needs_no_reply(turn):
+            if await self._needs_no_reply(turn, speech):
                 return
         elif late:
             self._spawn(self._watch_late_text(turn))
         if speech != self._speech_starts or not await self._begin_reply():
             return
-        note = f"The screen was not shared: {shot.blocked}." if shot.blocked else ""
-        await self.brain.respond(screen_png=shot.png, note=note)
-        if shot.png:
-            self._sent_signature = shot.signature
+        await self.brain.respond(screen_png=png, note=note)
+        if png:
+            self._screen.mark_sent()
 
-    async def _needs_no_reply(self, turn: Turn) -> bool:
+    async def _screen_for_turn(self) -> tuple[str | None, str]:
+        """The frame to attach to a turn and a note for the brain, if any."""
+        if self.settings.screen != "on_turn":
+            return None, ""
+        try:
+            return await self._screen.for_turn()
+        except Exception as exc:  # noqa: BLE001 - answer without it
+            await self._report("The screen could not be captured", exc)
+            return None, ""
+
+    async def _needs_no_reply(self, turn: Turn, speech: int) -> bool:
         """Whether this turn, whose text is ready, was blank or a command (now carried out)."""
         text = await turn.text(0) or ""
-        return not text.strip() or await self._run_command(text)
+        if text.strip():
+            return await self._run_command(text)
+        # Only noise. If it cancelled a reply, ask for that one again.
+        if self._unanswered and speech == self._speech_starts and await self._begin_reply():
+            await self.brain.respond()
+        return True
 
     async def _run_command(self, text: str) -> bool:
         """Carry out a stop or end phrase. False when it is neither."""
@@ -355,6 +359,7 @@ class LiveSession:
         if self.ended or speech != self._speech_starts:
             return False
         self._cut_at = None
+        self._unanswered = False
         if self._stop_flag_set:
             self._stop_flag_set = False
             self.deps.clear_stop()
@@ -367,6 +372,7 @@ class LiveSession:
         not: it comes from inside that reply.
         """
         self._task_stopped = True
+        self._unanswered = False
         self._results = deque((text, False) for text, _ in self._results)
         await self._cut_speech()
         try:
@@ -399,62 +405,14 @@ class LiveSession:
         self._playing_until = 0.0
         await self._emit({"type": "live.interrupt"})
 
-    # ---- the screen --------------------------------------------------------------------------
-
-    async def _shot_for_turn(self) -> _Shot:
-        """The frame to attach to a turn. No frame when it is the one the brain already has."""
-        if self.settings.screen != "on_turn":
-            return _Shot()
-        try:
-            shot = await self._shoot()
-        except Exception as exc:  # noqa: BLE001 - answer without it
-            await self._report("The screen could not be captured", exc)
-            return _Shot()
-        if shot.png and not changed(self._sent_signature, shot.signature):
-            return _Shot()
-        return shot
-
-    async def _shoot(self) -> _Shot:
-        """Capture the screen. The front window has to be fine to share, and the same one,
-        before and after, or the frame could show something else than what was checked."""
-        before, blocked = await self._check_window()
-        if blocked:
-            return _Shot(blocked=blocked)
-        png = await self.deps.capture_screen()
-        if not png:
-            return _Shot()
-        after, blocked = await self._check_window()
-        if not blocked and _identity(before) != _identity(after):
-            blocked = "the window changed"
-        if blocked:
-            return _Shot(blocked=blocked)
-        try:
-            return _Shot(png, await asyncio.to_thread(signature, png))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Unreadable screen capture: %s", exc)
-            return _Shot()
-
-    async def _check_window(self) -> tuple[WindowState, str]:
-        """The window in front and why it must not be shared ("" when it may be)."""
-        try:
-            window = await self.deps.front_window()
-        except Exception as exc:  # noqa: BLE001
-            log.debug("Front window unknown: %s", exc)
-            window = WindowState(None, None, None)
-        allowed, reason = await asyncio.to_thread(frame_allowed, window)
-        return window, "" if allowed else reason
-
     # ---- tools -------------------------------------------------------------------------------
 
     async def _look_at_screen(self) -> str:
         self._tool_image = None
-        shot = await self._shoot()
-        if shot.blocked:
-            return f"The screen was not shared: {shot.blocked}."
-        if not shot.png:
-            return "The screen could not be captured (is Screen Recording allowed?)."
-        self._tool_image = shot.png
-        self._sent_signature = shot.signature
+        png, note = await self._screen.for_tool()
+        if not png:
+            return note or "The screen could not be captured (is Screen Recording allowed?)."
+        self._tool_image = png
         return "The current screen is attached."
 
     async def _do_task(self, goal: str) -> str:
