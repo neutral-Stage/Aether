@@ -96,6 +96,7 @@ def live_settings(cfg: Config) -> dict[str, Any]:
         "wake_starts_live": bool(live.get("wake_starts_live", True)),
         "screen": str(live.get("screen", "on_turn")),
         "voice_approval": str(live.get("voice_approval", "most")),
+        "voice_answer_seconds": float(live.get("voice_answer_seconds", 30)),
     }
 
 
@@ -352,7 +353,7 @@ class _Connection:
         self.brain_name = name
         self.session = session = LiveSession(brain, self._deps(_server), LiveSettings(
             self._settings["idle_end_seconds"], self._settings["screen"],
-            self._settings["voice_approval"]))
+            self._settings["voice_approval"], self._settings["voice_answer_seconds"]))
         confirmation.set_voice_ok_provider(self._voice_ok)
         await session.start(source)
         if session.ended:
@@ -563,17 +564,21 @@ async def live_disclosure(_auth: None = Depends(require_auth)) -> dict[str, Any]
     return {"brain": name, "model": model,
             "destinations": [{"name": d.name, "gets": list(d.gets), "local": d.local}
                              for d in dests],
-            "consented": consented(dests), "summary": summary(dests)}
+            "consented": consented(dests), "summary": summary(dests), "key": consent_key(dests)}
 
 
 class ConsentRequest(BaseModel):
     accept: bool
+    key: str | None = None     # from the disclosure the user saw
 
 
 @router.post("/live/consent")
 async def live_consent(body: ConsentRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
-    """The user's answer to the disclosure, for the destinations it lists now."""
+    """The user's answer to the disclosure, for the destinations it lists now. With a ``key``,
+    only if those are still the ones it had for the user."""
     _name, dests = await _current_plan(load_config())
+    if body.key is not None and body.key != consent_key(dests):
+        raise HTTPException(409, "What Live would send has changed since you were asked.")
     _set_consent(dests, body.accept)
     return {"consented": body.accept}
 

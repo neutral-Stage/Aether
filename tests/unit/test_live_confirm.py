@@ -527,3 +527,100 @@ def test_end_leaves_task_running() -> None:
         await say(rig, "yes")
         assert not answers(rig) and rig.confirm is not None     # left to a click
     run(scenario)
+
+
+# ---- how long an answer counts --------------------------------------------------------------------
+
+NEEDS_CLICK = ("That confirmation now needs a click on the panel.", False)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("seconds, counts", [(29, True), (30, True), (31, False)])
+def test_yes_counts_for_a_while_after_the_prompt(seconds, counts, typed) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        rig.now += seconds
+        await (s.input_text("yes") if typed else say(rig, "yes"))
+        assert answers(rig) == ([("c1", True)] if counts else [])
+        assert len(rig.calls("respond")) == (0 if counts else 1)     # a turn like any other
+        assert (rig.confirm is None) is counts
+    run(scenario)
+
+
+def test_the_window_can_be_set_and_a_repeated_report_does_not_reopen_it() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        rig.now += 6
+        await s.confirm_prompt_done("c1")
+        await say(rig, "yes")
+        assert not answers(rig)
+    run(scenario, voice_answer_seconds=5)
+
+
+def test_yes_begun_inside_the_window_counts_when_its_turn_comes_after_it() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        rig.now += 29
+        await s.on_speech_start()
+        rig.now += 5
+        await s.tick()
+        await s.on_turn(Turn("yes"))
+        await settle()
+        assert answers(rig) == [("c1", True)]
+        assert NEEDS_CLICK not in rig.calls("add_context")
+    run(scenario)
+
+
+def test_yes_begun_after_the_window_does_not_count() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        rig.now += 31
+        await s.on_speech_start()
+        await s.on_turn(Turn("yes"))
+        assert not answers(rig)
+    run(scenario)
+
+
+def test_brain_is_told_once_that_the_window_closed() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.tick()
+        await settle()
+        assert len(rig.calls("add_context")) == 1     # that one is waiting
+        rig.now += 30
+        await s.tick()
+        await settle()
+        assert NEEDS_CLICK not in rig.calls("add_context")
+        for _ in range(3):
+            rig.now += 1
+            await s.tick()
+            await settle()
+        assert rig.calls("add_context")[1:] == [NEEDS_CLICK]
+        assert not s.ended and not rig.calls("respond")
+    run(scenario)
+
+
+def test_brain_that_hears_of_it_only_after_the_window_is_told_to_click() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.on_speech_start()     # not a moment to tell it anything
+        rig.now += 31
+        await s.tick()
+        await s.on_turn(Turn(""))
+        for _ in range(2):
+            await s.tick()
+            await settle()
+        [(notice, speak)] = rig.calls("add_context")
+        assert "needs a click" in notice and "yes or no" not in notice and speak is False
+    run(scenario)
+
+
+def test_nothing_closes_for_a_confirmation_that_only_a_click_answers() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, confirm(meta={"impact": "destructive", "money": True}))
+        for _ in range(3):
+            rig.now += 31
+            await s.tick()
+            await settle()
+        assert len(rig.calls("add_context")) == 1
+    run(scenario)

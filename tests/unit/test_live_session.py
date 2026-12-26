@@ -1204,7 +1204,7 @@ def test_nothing_happens_after_the_end(act) -> None:
 def test_confirm_prompt_done_is_remembered() -> None:
     async def scenario(rig, s) -> None:
         await s.confirm_prompt_done("c1")
-        assert s.confirms.prompts_done == {"c1"}
+        assert s.confirms.prompts_done.keys() == {"c1"}
     run(scenario)
 
 
@@ -1266,4 +1266,98 @@ def test_turns_are_counted_unless_blank() -> None:
         await s.end("user")
         await s.on_turn(Turn("too late"))
         assert s.turns == 3
+    run(scenario)
+
+
+# ---- a reply that does not come ----------------------------------------------------------------
+
+NO_ANSWER = "No answer came back. Try again."
+
+
+def test_reply_that_never_comes_is_given_up_on() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        await s.on_turn(Turn("what is the weather"))
+        rig.now += 60
+        await s.tick()
+        assert s.state == "thinking" and not rig.of("error") and not rig.calls("interrupt")
+        rig.now += 1
+        await s.tick()
+        assert rig.calls("interrupt") == [(None, 0)]
+        assert [e["message"] for e in rig.of("error")] == [NO_ANSWER]
+        assert s.state == rig.states[-1] == "listening" and not s.ended
+        await s.tick()
+        assert len(rig.of("error")) == 1
+        # What still comes of it is not played, and noise does not ask for it again.
+        await s.on_audio(b"\0\0" * 100, "late")
+        assert not rig.of("response.output_audio.delta") and not rig.of("live.interrupt")
+        await s.on_speech_start()
+        await s.on_turn(Turn(""))
+        assert len(rig.calls("respond")) == 1
+        rig.now += 121     # the idle clock runs again
+        await s.tick()
+        assert rig.of("live.ended") == [{"type": "live.ended", "reason": "idle"}]
+    run(scenario)
+
+
+def test_giving_up_does_not_end_a_session_with_a_short_idle_time_at_once() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("hello"))
+        rig.now += 61
+        await s.tick()
+        await s.tick()
+        assert s.state == "listening" and not s.ended
+        rig.now += 30
+        await s.tick()
+        assert s.ended
+    run(scenario, idle_end_seconds=30)
+
+
+@pytest.mark.parametrize("sign", ["audio", "tool"])
+def test_sign_of_life_restarts_the_wait_for_an_answer(sign) -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("what is this"))
+        rig.now += 50
+        if sign == "audio":
+            await s.on_audio(b"\0\0" * 24_000, "one")
+            assert s.state == "speaking"
+            rig.now += 100     # which is not thinking, however long it takes
+        else:
+            await s.on_tool_call("look_at_screen", {})
+            assert s.state == "thinking"
+            rig.now += 60
+        await s.tick()
+        assert not rig.of("error") and not rig.calls("interrupt")
+        if sign == "tool":
+            rig.now += 1
+            await s.tick()
+            assert [e["message"] for e in rig.of("error")] == [NO_ANSWER]
+    run(scenario)
+
+
+def test_long_task_is_not_a_missing_answer() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("mail Sam"))
+        await s.on_tool_call("do_task", {"goal": "mail Sam"})
+        await s.on_audio(b"\0\0" * 100, "one")
+        await s.on_reply_done()
+        rig.now += 1000
+        await s.tick()
+        assert s.state == "working" and not rig.of("error") and not rig.calls("interrupt")
+        # One that is asked meanwhile and not answered is, and the task goes on.
+        await s.on_turn(Turn("how is it going"))
+        rig.now += 61
+        await s.tick()
+        assert [e["message"] for e in rig.of("error")] == [NO_ANSWER]
+        assert s.state == rig.states[-1] == "working" and not rig.calls("stop_all")
+    run(scenario)
+
+
+def test_giving_up_on_a_reply_survives_a_brain_that_cannot_cancel() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_turn(Turn("hello"))
+        rig.brain.fail = "interrupt"
+        rig.now += 61
+        await s.tick()
+        assert rig.of("error")[-1]["message"] == NO_ANSWER and s.state == "listening"
     run(scenario)

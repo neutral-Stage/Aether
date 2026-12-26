@@ -136,6 +136,7 @@ class Reply:
             try:
                 response = await self._call_model(round_, request_messages([*history, self]))
             except stop.StopRequested:
+                log.info("reply ended: stop is set")
                 return
             except Exception as exc:  # noqa: BLE001
                 log.warning("Live model call failed: %s", exc)

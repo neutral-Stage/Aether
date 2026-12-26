@@ -20,6 +20,7 @@ class ReplyTracker:
         self.number = 0                   # tells replies apart
         self.unanswered = False           # a turn lost its reply before any of it was heard
         self.playing_until = 0.0          # when the app runs out of reply audio
+        self._progress_at = 0.0           # the last sign that the reply is being worked on
         self._heard = False               # some of the open reply was played
         self._muted = False               # after a cut, until the next request
         self._item_id: str | None = None        # the audio last let through
@@ -32,12 +33,22 @@ class ReplyTracker:
             self.phase = "thinking"
             self.number += 1
             self._heard = False
+            self.progress()
         return self.number
 
     def requested(self) -> None:
         """The brain is being asked: what it sends from here on belongs to this reply."""
         self._muted = False
         self.unanswered = False
+        self.progress()
+
+    def progress(self) -> None:
+        """The brain was asked for the reply, or did something for it."""
+        self._progress_at = self._clock()
+
+    def silent_for(self) -> float:
+        """Seconds without progress, and with nothing playing."""
+        return self._clock() - max(self._progress_at, self.playing_until)
 
     def audio(self, pcm16: bytes, item_id: str) -> bool:
         """Reply audio arrived. Whether to play it."""
@@ -46,6 +57,7 @@ class ReplyTracker:
         if item_id in self._dropped:
             return False
         self.phase = "speaking"
+        self.progress()
         self._heard = True
         self._item_id = item_id
         seconds = len(pcm16) / (2 * SAMPLE_RATE)

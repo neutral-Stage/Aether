@@ -5,7 +5,7 @@ whole a yes or a no, and only when, as the user began to speak:
 
 - it was waiting, for a task this session started,
 - `voice_ok` allowed a spoken answer to it, and
-- the app had finished speaking its prompt.
+- the app had finished speaking its prompt, no more than `voice_answer_seconds` before.
 
 It does not count either when the user went on talking before it was acted on.
 Anything unclear leaves it waiting, for a click.
@@ -46,8 +46,9 @@ class ConfirmGate:
         self._deps = deps
         self._settings = settings
         self._run_ids = run_ids                 # the session's own set, which grows
-        self.prompts_done: set[str] = set()     # confirmations whose spoken prompt has finished
+        self.prompts_done: dict[str, float] = {}     # when a confirmation's prompt had been spoken
         self._told: set[str] = set()            # confirmations the brain knows about
+        self._closed: set[str] = set()          # those it knows to need a click by now
         self._failing: set[str] = set()         # lookups that failed the last time
 
     @property
@@ -55,10 +56,15 @@ class ConfirmGate:
         """Whether this session's runs wait for the user, by voice or by click."""
         return self._confirm() is not None or self._question() is not None
 
+    def prompt_done(self, request_id: str) -> None:
+        """The prompt has been spoken. From here on an answer counts, for a while."""
+        self.prompts_done.setdefault(request_id, self._deps.clock())
+
     def open_now(self, speech: int | None = None) -> Open:
         """What a turn that begins now may answer."""
         confirm = self._confirm()
-        if confirm and not (confirm.request_id in self.prompts_done and self._voice_ok(confirm)):
+        if confirm and not (confirm.request_id in self.prompts_done and self._voice_ok(confirm)
+                            and not self._too_late(confirm)):
             confirm = None
         return Open(confirm, self._question(), speech)
 
@@ -76,22 +82,37 @@ class ConfirmGate:
     def notice(self) -> str:
         """What to tell the brain about a waiting confirmation. Empty when it knows."""
         confirm = self._confirm()
-        if confirm is None or confirm.request_id in self._told:
+        if confirm is None:
             return ""
-        self._told.add(confirm.request_id)
-        how = ("They can say yes or no, or use the panel." if self._voice_ok(confirm)
+        request_id = confirm.request_id
+        by_voice = self._voice_ok(confirm)
+        too_late = by_voice and self._too_late(confirm)
+        if request_id in self._told:
+            if not too_late or request_id in self._closed:
+                return ""
+            self._closed.add(request_id)
+            return "That confirmation now needs a click on the panel."
+        self._told.add(request_id)
+        if too_late:
+            self._closed.add(request_id)
+        how = ("They can say yes or no, or use the panel." if by_voice and not too_late
                else "It needs a click on the panel.")
         return (f"A confirmation is waiting for the user: {confirm.description}. "
                 f"Do not answer it for them. {how}")
 
     def _resolve(self, confirm: PendingConfirm, *, approved: bool) -> str:
-        self.prompts_done.discard(confirm.request_id)
+        self.prompts_done.pop(confirm.request_id, None)
         if not self._deps.resolve_confirmation(confirm.request_id, approved):
             return ""     # clicked meanwhile, or timed out
         return f"The user {'approved' if approved else 'declined'}: {confirm.description}"
 
     def _voice_ok(self, confirm: PendingConfirm) -> bool:
         return voice_ok(confirm.meta, self._settings.voice_approval)
+
+    def _too_late(self, confirm: PendingConfirm) -> bool:
+        """Whether its time for a spoken or typed answer has passed. Not before the prompt."""
+        done = self.prompts_done.get(confirm.request_id)
+        return done is not None and self._deps.clock() - done > self._settings.voice_answer_seconds
 
     def _confirm(self) -> PendingConfirm | None:
         confirm = self._look_up("confirmation", self._deps.pending_confirmation)

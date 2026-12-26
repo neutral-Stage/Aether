@@ -306,6 +306,55 @@ def test_transcription_that_hangs_is_a_blank_turn(monkeypatch) -> None:
     assert rig.sink.of("turn") == [("", False)]
 
 
+@pytest.mark.parametrize("why", ["error", "hangs"])
+def test_two_failed_transcriptions_in_a_row_end_live(monkeypatch, why) -> None:
+    gate = threading.Event()
+
+    def transcribe(wav: bytes) -> str:
+        if why == "error":
+            raise RuntimeError("401 invalid key\nmore about it")
+        gate.wait(5)
+        return "too late"
+
+    async def scenario(rig: Rig) -> None:
+        for n in (1, 2):
+            await rig.brain.feed_audio(utterance())
+            await until(lambda n=n: len(rig.sink.turns) == n)
+            assert len(rig.sink.of("error")) == 0 or n == 2
+        await until(lambda: rig.sink.of("error"))
+        gate.set()
+        await settle()
+
+    if why == "hangs":
+        monkeypatch.setattr(pipeline_brain, "TRANSCRIBE_SECONDS", 0.05)
+    rig = play(scenario, transcribe=transcribe)
+    reason = "401 invalid key" if why == "error" else "it takes too long"
+    assert rig.sink.log[-2:] == [
+        ("turn", "", False), ("error", f"Speech recognition is not working: {reason}")]
+    assert rig.sink.of("turn") == [("", False)] * 2 and len(rig.sink.of("error")) == 1
+
+
+@pytest.mark.parametrize("between", ["hello", ""])     # nothing understood is no failure
+def test_transcription_that_works_in_between_starts_the_count_again(between) -> None:
+    script = [RuntimeError("no network"), between, RuntimeError("no network"), between]
+
+    def transcribe(wav: bytes) -> str:
+        item = script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def scenario(rig: Rig) -> None:
+        for n in range(1, 5):
+            await rig.brain.feed_audio(utterance())
+            await until(lambda n=n: len(rig.sink.turns) == n)
+        await settle()
+
+    rig = play(scenario, transcribe=transcribe)
+    assert [text for text, _ in rig.sink.of("turn")] == ["", between] * 2
+    assert not rig.sink.of("error")
+
+
 def test_turns_come_in_speech_order_whichever_text_is_first() -> None:
     first = threading.Event()
     finished: list[str] = []
@@ -499,12 +548,14 @@ def test_model_failure_is_spoken_and_the_next_reply_works() -> None:
     assert_valid(rig.client.requests[1])
 
 
-def test_a_stopped_model_call_ends_the_reply_without_a_word() -> None:
+def test_a_stopped_model_call_ends_the_reply_without_a_word(caplog) -> None:
     async def scenario(rig: Rig) -> None:
         await rig.ask_and_wait("hi")
 
+    caplog.set_level("INFO", logger="aether.live.pipeline_reply")
     rig = play(scenario, FakeClient(stop.StopRequested()))
     assert not rig.spoken and not rig.sink.of("transcript")
+    assert [r.getMessage() for r in caplog.records] == ["reply ended: stop is set"]
 
 
 # ---- screenshots, notes and history -------------------------------------------------------

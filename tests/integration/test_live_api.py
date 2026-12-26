@@ -134,7 +134,8 @@ def test_consent_then_start_gets_session_ready_and_listening(world) -> None:
     assert shown == {
         "brain": "realtime", "model": "gpt-realtime",
         "destinations": [{"name": "OpenAI", "gets": ["voice", "screen", "text"], "local": False}],
-        "consented": False, "summary": "Mic and screen → OpenAI"}
+        "consented": False, "summary": "Mic and screen → OpenAI",
+        "key": "OpenAI:screen,text,voice"}
     world.consent()
     assert world.client.get("/live/disclosure").json()["consented"] is True
     with world.connect() as ws:
@@ -150,6 +151,31 @@ def test_consent_can_be_taken_back(world) -> None:
     world.consent()
     assert world.client.post("/live/consent", json={"accept": False}).json() == {"consented": False}
     assert world.client.get("/live/disclosure").json()["consented"] is False
+
+
+def test_consent_names_the_destinations_that_were_shown(world) -> None:
+    key = world.client.get("/live/disclosure").json()["key"]
+    # Another brain since then sends to other services.
+    stale = world.client.post("/live/consent", json={"accept": True, "key": "Groq:voice"})
+    assert stale.status_code == 409 and "changed" in stale.text
+    assert world.client.get("/live/disclosure").json()["consented"] is False
+    assert not live_api._consent_path().exists()
+    good = world.client.post("/live/consent", json={"accept": True, "key": key})
+    assert good.status_code == 200 and good.json() == {"consented": True}
+    assert world.client.get("/live/disclosure").json()["consented"] is True
+    # Nor can a stale one take back what is there now. (Without a key: see `world.consent`.)
+    assert world.client.post("/live/consent",
+                             json={"accept": False, "key": "Groq:voice"}).status_code == 409
+    assert world.client.get("/live/disclosure").json()["consented"] is True
+
+
+def test_voice_answer_seconds_comes_from_the_config(world) -> None:
+    world.cfg.raw["live"]["voice_answer_seconds"] = 12
+    assert world.client.get("/config/live").json()["voice_answer_seconds"] == 12
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        assert live_api._active.session.settings.voice_answer_seconds == 12
 
 
 def test_start_text_is_the_first_turn(world) -> None:
@@ -244,7 +270,8 @@ def test_config_live_returns_the_settings(world) -> None:
     world.cfg = Config(raw={"live": {"brain": "pipeline", "idle_end_seconds": 5}})
     assert world.client.get("/config/live").json() == {
         "enabled": True, "brain": "pipeline", "idle_end_seconds": 5, "end_of_speech_ms": 700,
-        "wake_starts_live": True, "screen": "on_turn", "voice_approval": "most"}
+        "wake_starts_live": True, "screen": "on_turn", "voice_approval": "most",
+        "voice_answer_seconds": 30}
 
 
 def test_secrets_in_errors_do_not_reach_the_app(world) -> None:
@@ -319,7 +346,7 @@ def test_text_interrupts_and_prompts_reach_the_session(world) -> None:
         until(lambda: world.calls("interrupt"))
         assert world.calls("interrupt") == [("item-1", 40)]
         ws.send_json({"type": "confirm_prompt_done", "request_id": "c1"})
-        until(lambda: live_api._active.session.confirms.prompts_done == {"c1"})
+        until(lambda: live_api._active.session.confirms.prompts_done.keys() == {"c1"})
 
 
 def test_do_task_runs_through_run_gate(world) -> None:

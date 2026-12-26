@@ -259,6 +259,7 @@ live:
   wake_starts_live: true       # "Hey Aether" starts Live (speech and porcupine engines only)
   screen: on_turn              # on_turn | on_request (only when the assistant asks to look)
   voice_approval: most         # safe | most: what a spoken yes may approve (never money)
+  voice_answer_seconds: 30     # a spoken yes or no counts this long after the prompt, then click
 
 agent:
   max_steps: 40                # safety cap on model turns per task

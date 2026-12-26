@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from .audio import SAMPLE_RATE, pcm_to_wav
@@ -18,7 +19,14 @@ from .vad import Endpointer
 log = logging.getLogger(__name__)
 
 TRANSCRIBE_SECONDS = 20.0     # after this an utterance counts as not understood
+MAX_FAILURES = 2              # this many failed transcriptions in a row, and Live is deaf
 _ENTRIES_PER_EXCHANGE = 8     # bounds a history full of turns that got no reply
+
+
+@dataclass(frozen=True)
+class _Heard:
+    text: str = ""
+    failure: str = ""     # why it could not be transcribed
 
 
 class PipelineBrain:
@@ -44,8 +52,8 @@ class PipelineBrain:
         self._closed = False
 
         # Transcriptions run at the same time, but are delivered in the order of the speech.
-        self._utterances: asyncio.Queue[asyncio.Task[str]] = asyncio.Queue()
-        self._transcribing: set[asyncio.Task[str]] = set()
+        self._utterances: asyncio.Queue[asyncio.Task[_Heard]] = asyncio.Queue()
+        self._transcribing: set[asyncio.Task[_Heard]] = set()
         self._deliverer: asyncio.Task[None] | None = None
 
         self._history: list[dict[str, Any] | Reply] = []     # user messages and replies
@@ -81,26 +89,33 @@ class PipelineBrain:
                 task.add_done_callback(self._transcribing.discard)
                 self._utterances.put_nowait(task)
 
-    async def _text_of(self, pcm16: bytes) -> str:
-        """What was said, or "" when that cannot be told. Never raises: the session counts on
+    async def _text_of(self, pcm16: bytes) -> _Heard:
+        """What was said, blank when that cannot be told. Never raises: the session counts on
         a turn for every speech start."""
         try:
             wav = pcm_to_wav(pcm16, SAMPLE_RATE)
             text = await asyncio.wait_for(asyncio.to_thread(self._transcribe, wav), TRANSCRIBE_SECONDS)
-            return (text or "").strip()
+            return _Heard((text or "").strip())
         except Exception as exc:  # noqa: BLE001
-            log.warning("Live speech was not transcribed: %s", exc or type(exc).__name__)
-            return ""
+            reason = str(exc).strip() or ("it takes too long" if isinstance(exc, TimeoutError)
+                                          else type(exc).__name__)
+            log.warning("Live speech was not transcribed: %s", reason)
+            return _Heard(failure=reason.splitlines()[0][:200])
 
     async def _deliver_turns(self, sink: BrainSink) -> None:
-        """Send one turn for each utterance, in order."""
+        """Send one turn for each utterance, in order. Give up when none can be understood."""
+        failures = 0
         while not self._closed:
-            text = await (await self._utterances.get())
-            if text:
-                self._remember(text)
-                await sink.on_transcript("user", text, True)
+            heard = await (await self._utterances.get())
+            if heard.text:
+                self._remember(heard.text)
+                await sink.on_transcript("user", heard.text, True)
             if not self._closed:
-                await sink.on_turn(Turn(text))
+                await sink.on_turn(Turn(heard.text))
+            failures = failures + 1 if heard.failure else 0
+            if failures >= MAX_FAILURES and not self._closed:
+                await sink.on_error(f"Speech recognition is not working: {heard.failure}")
+                return
 
     async def user_text(self, text: str) -> None:
         if self._closed or not self._sink:

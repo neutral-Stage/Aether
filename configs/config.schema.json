@@ -197,7 +197,8 @@
         "end_of_speech_ms": { "type": "number", "minimum": 100, "maximum": 10000 },
         "wake_starts_live": { "type": "boolean" },
         "screen": { "enum": ["on_turn", "on_request"] },
-        "voice_approval": { "enum": ["safe", "most"] }
+        "voice_approval": { "enum": ["safe", "most"] },
+        "voice_answer_seconds": { "type": "number", "minimum": 5 }
       }
     },
     "beta": {

@@ -152,7 +152,8 @@ def test_default_config_is_valid_and_has_the_live_block() -> None:
     assert validate_config(raw, strict=True) == []
     assert raw["live"] == {
         "enabled": True, "brain": "auto", "idle_end_seconds": 120, "end_of_speech_ms": 700,
-        "wake_starts_live": True, "screen": "on_turn", "voice_approval": "most"}
+        "wake_starts_live": True, "screen": "on_turn", "voice_approval": "most",
+        "voice_answer_seconds": 30}
     # What a config without the block means, too.
     assert live_api.live_settings(Config(raw={})) == raw["live"]
     assert voice_ok({"impact": "destructive"}, raw["live"]["voice_approval"])
@@ -160,7 +161,8 @@ def test_default_config_is_valid_and_has_the_live_block() -> None:
 
 @pytest.mark.parametrize("key, value", [
     ("brain", "hal"), ("screen", "always"), ("voice_approval", "all"),
-    ("idle_end_seconds", -1), ("end_of_speech_ms", 0)])
+    ("idle_end_seconds", -1), ("end_of_speech_ms", 0),
+    ("voice_answer_seconds", 4)])
 def test_schema_refuses_bad_live_values(key, value) -> None:
     with pytest.raises(ValueError, match=key):
         validate_config({"live": {key: value}}, strict=True)

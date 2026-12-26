@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 ANSWER_TEXT_SECONDS = 1.5   # how long a turn that may be an answer is held for its text
 HEARING_SECONDS = 90.0      # after this long without the turn of a speech, it got lost
 LATE_TEXT_SECONDS = 10.0   # how long to watch for the text of a turn already being answered
+ANSWER_SECONDS = 60.0       # after this long with no sign of a reply, none is coming
+NO_ANSWER = "No answer came back. Try again."
 
 
 class LiveBusy(Exception):
@@ -60,6 +62,7 @@ class LiveSettings:
     idle_end_seconds: float = 120      # 0 = never
     screen: str = "on_turn"            # "on_turn" | "on_request"
     voice_approval: str = "most"
+    voice_answer_seconds: float = 30   # how long a confirmation takes a spoken or typed answer
 
 
 class LiveSession:
@@ -156,11 +159,12 @@ class LiveSession:
     async def confirm_prompt_done(self, request_id: str) -> None:
         """The app finished speaking this confirmation's prompt."""
         if not self.ended:
-            self.confirms.prompts_done.add(request_id)
+            self.confirms.prompt_done(request_id)
 
     async def tick(self) -> None:
-        """Tell the brain about a new confirmation, and end the session once nothing has
+        """Tell the brain about a waiting confirmation, and end the session once nothing has
         happened for `idle_end_seconds`. A request waiting for the user holds that clock.
+        So does a reply that is being thought about, but not for longer than `ANSWER_SECONDS`.
 
         Also end it when a turn got lost: without it nothing would be answered any more, and
         what the user says next could not be told from what they said then."""
@@ -168,6 +172,9 @@ class LiveSession:
             return
         if self._hearing and self.deps.clock() - self._heard_at > HEARING_SECONDS:
             await self.end("error", "Lost track of the conversation. Start Live again.")
+            return
+        if self.state == "thinking" and self._reply.silent_for() > ANSWER_SECONDS:
+            await self._give_up_on_reply()
             return
         # With updates still held, the notice could be out of date once its turn came.
         if self._quiet and not self._updates and (notice := self.confirms.notice()):
@@ -266,6 +273,7 @@ class LiveSession:
     async def on_tool_call(self, name: str, args: dict[str, Any]) -> str:
         if self.ended:
             return "The Live session is over."
+        self._reply.progress()
         try:
             if name == "look_at_screen":
                 return await self._look_at_screen()
@@ -281,6 +289,8 @@ class LiveSession:
         except Exception as exc:  # noqa: BLE001 - the model hears the failure
             log.warning("Live tool %s failed: %s", name, exc)
             return f"That failed: {exc}"
+        finally:
+            self._reply.progress()
 
     def take_tool_image(self) -> str | None:
         """The frame `look_at_screen` just captured. Hands it over once."""
@@ -436,6 +446,20 @@ class LiveSession:
         finally:
             if audible:     # the app answers with how much was heard, see `interrupted`
                 await self._emit({"type": "live.interrupt"})
+
+    async def _give_up_on_reply(self) -> None:
+        """The brain does not answer. Have the user ask again, or the microphone would stay
+        open for good."""
+        log.warning("Live got no reply for %.0f s", ANSWER_SECONDS)
+        self._touch()
+        try:
+            await self._cut_reply()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("The missing reply could not be cancelled: %s", exc)
+        self._reply.unanswered = False     # noise must not ask for it again
+        await self._emit({"type": "error", "message": NO_ANSWER})
+        await self._show_state()
+        self._deliver_when_quiet()
 
     async def _silence_reply(self) -> None:
         """Stop playback for a tool call, which comes from inside a reply that goes on."""
