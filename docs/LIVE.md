@@ -1,0 +1,201 @@
+# Live mode
+
+Live is an open conversation with Aether. You talk without holding any keys,
+it answers out loud and keeps listening, it sees your screen, and it does
+things on your Mac while you go on talking. It is off until you start it, and
+the first start asks for your consent.
+
+## Starting and ending
+
+- **Start:** click **Live** in the menu bar, press ⌃⌥L, or say "Hey Aether"
+  while wake listening is on. "Hey Aether, open my Downloads" starts Live and
+  runs that request. Only the `speech` and `porcupine` wake engines start Live.
+- **Interrupt:** talk over it and it stops speaking.
+- **Stop the work:** say "stop". This is the same STOP as everywhere in
+  Aether: it halts every run, fleet agent and talk. Live stays on.
+- **End:** say "that's all", "goodbye" or "stop listening", or click Live
+  again. The STOP button, ⌃⇧S and Escape twice stop the work and end Live.
+- With nothing said and nothing running, it ends by itself after 2 minutes.
+
+Ending Live does not stop a task that is running. It finishes, and its result
+shows in the HUD and in chat. A confirmation that is waiting stays on its
+panel and needs a click.
+
+One Live session can be on at a time, and one task can run at a time in it.
+Tasks go through the same policy checks, confirmations, audit log and limit
+on concurrent runs as any other run.
+
+## The two brains
+
+| | `realtime` | `pipeline` |
+|---|---|---|
+| What it is | One OpenAI model that hears and speaks | Speech to text, then your model, then text to speech |
+| Needs | `OPENAI_API_KEY` | A working `voice.stt`, `voice.tts` and model |
+| Can run on this Mac only | No | Yes |
+
+`live.brain: auto` picks `realtime` when an OpenAI key is set, else `pipeline`.
+
+The pipeline brain uses `voice.stt`, `voice.tts` and the `cloud_frontier` model
+in `configs/router.yaml`. With `voice.tts: none` it answers in text only. If
+something it needs is missing, Live says what and does not start.
+
+For a setup where Live sends nothing off your Mac:
+
+```yaml
+# config.yaml
+live:
+  brain: pipeline
+voice:
+  stt: local       # pip install mlx-whisper
+  tts: macos       # or kokoro
+```
+
+and `AETHER_CLOUD_FRONTIER_PROVIDER=ollama_local` in `.env`.
+
+## What is sent where
+
+The first start shows where your voice, your screen and the text of the
+conversation go. You accept once for each set of services. If your settings
+change so that the set changes, Live asks again. Nothing is recorded or sent
+before you accept.
+
+- **`realtime`:** your voice, screenshots and text go to OpenAI. The microphone
+  streams the whole time Live is on.
+- **`pipeline`:** your voice goes to the speech-to-text service, and only the
+  parts where somebody speaks. The text and the screenshots go to your model,
+  and the replies go to the text-to-speech service. Services that run on your
+  Mac are shown as "this Mac".
+- Your model's failover services from `configs/router.yaml` are listed too, if
+  they have a key, because Live may have to use them. When the model runs on
+  this Mac, Live never fails over to a cloud service.
+- **Tasks** are ordinary Aether runs. They use the models your other runs use,
+  whichever brain Live has. The list does not cover those. For tasks to stay on
+  your Mac too, set `AETHER_VISION_PROVIDER=ollama_local` as well.
+
+Each time you speak, Live attaches a screenshot if the screen changed since the
+last one. It leaves the screenshot out when a private browser window, a
+password manager, a password field, or a sign-in or banking page is in front.
+With `live.screen: on_request` it only looks when it needs to. Screenshot files
+are deleted when they are no longer needed.
+
+The audit log gets `live_start` and `live_end`, with the brain, the reason and
+the duration. It never gets what was said.
+
+To take your consent back, delete `live_consent.json` in the data directory, or
+send `{"accept": false}` to `POST /live/consent`.
+
+## Confirmations by voice
+
+When a task needs a yes, Aether reads the confirmation out loud and shows its
+panel. After it has finished reading, say "yes" or "no", or click. Only a whole
+"yes" or "no" counts ("go ahead", "nope" and so on work too). "Yes, but change
+the title" is a normal turn, and the confirmation keeps waiting. The model
+cannot answer a confirmation.
+
+`live.voice_approval` sets what a spoken yes may approve:
+
+| Level | Voice can approve |
+|---|---|
+| `safe` | Only steps that are not destructive, such as calendar, reminder and note drafts |
+| `most` (default) | Also destructive steps, such as sending a mail or deleting a file |
+
+These always need a click, at both levels: anything that spends money,
+anything whose content looks like a prompt injection, tools that Aether wants to
+write for itself, and confirmations about sending private data out after reading
+untrusted content.
+
+The microphone hears everybody in the room. If that worries you, use `safe`.
+
+## Use headphones
+
+On speakers, the microphone picks up Aether's own voice. Live has no true echo
+cancellation. While Aether speaks, quiet microphone audio is treated as
+silence, so you have to speak up to interrupt it, and loud speakers can still
+make it interrupt itself. Headphones avoid both.
+
+## Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `live.enabled` | `true` | Show the Live control. Nothing listens until you start it. |
+| `live.brain` | `auto` | `auto`, `realtime` or `pipeline`. |
+| `live.idle_end_seconds` | `120` | End after this long with nothing said. `0` means never. |
+| `live.end_of_speech_ms` | `700` | Pipeline only: this much quiet ends what you say. |
+| `live.wake_starts_live` | `true` | "Hey Aether" starts Live (`speech` and `porcupine` engines). |
+| `live.screen` | `on_turn` | `on_turn`, or `on_request` to only look when needed. |
+| `live.voice_approval` | `most` | `safe` or `most`, see above. |
+
+The realtime brain also uses `voice.realtime_model` and
+`voice.realtime_speaker`. The pipeline brain also uses
+`voice.vad_energy_threshold`: raise it if background noise counts as speech.
+
+## Known limits
+
+- **The realtime brain has never run against the live OpenAI API.** Its
+  settings (turn detection and the transcription model) and its error handling
+  have not been checked against OpenAI's documentation. It is tested with a
+  fake server only.
+- With a local model that cannot stream, the model call behind a reply you
+  interrupted keeps running for up to 30 seconds. The next reply may be slow
+  for that long.
+- The first reply after "stop" waits until the stop has finished, which can
+  take a few seconds. If a task takes longer than that to wind down, replies
+  from the pipeline brain stay silent until it has.
+- Groq's speech has to arrive as 16-bit WAV. A sentence in another format is
+  shown but not spoken, and the sidecar log says so.
+
+## For the app: the protocol
+
+`WS /live` carries JSON text frames, with the same authorization header as the
+other endpoints. Audio is base64 PCM16, 24 kHz, mono, both ways.
+
+| App sends | |
+|---|---|
+| `start` `{source, text?}` | `source` is `menu`, `hotkey` or `wake`. `text` is a first request. |
+| `input_audio` `{audio}` | All the time, once `session.ready` came. Dropped before that. |
+| `input_text` `{text}` | A typed turn. |
+| `interrupted` `{item_id, audio_end_ms}` | The answer to `live.interrupt`: how much was heard. |
+| `confirm_prompt_done` `{request_id}` | The confirmation has been read out. |
+| `end` | |
+
+| Sidecar sends | |
+|---|---|
+| `session.ready` `{brain, model, sends_to}` | `sends_to` is empty when everything stays on this Mac. |
+| `live.state` `{state}` | `listening`, `hearing`, `thinking`, `speaking` or `working`. |
+| `live.transcript` `{role, text, final}` | |
+| `response.output_audio.delta` `{delta, item_id}` | Reply audio. |
+| `live.interrupt` | Stop playback now. |
+| `live.ended` `{reason, message?}` | `user`, `idle`, `stop`, `consent` or `error`. The socket closes after it. |
+| `error` `{message}` | Something went wrong, but Live goes on. |
+
+The socket closes with 4401 when the token is wrong, and with 4403 when
+`live.enabled` is off or a web page tries to connect.
+
+| Endpoint | |
+|---|---|
+| `GET /live/status` | `{active, brain, state, since}` |
+| `GET /live/disclosure` | The brain, the model, the destinations, a one-line summary, and whether you accepted. 409 with a message when Live cannot run. |
+| `POST /live/consent` `{accept}` | Accepts, or takes back, the destinations listed now. |
+| `GET /config/live` | The settings above. |
+
+`/metrics` and `/dashboard` have `live_sessions`, `live_turns`,
+`live_session_ms` and `live_first_audio_ms`. The last one runs from the end of
+your turn to the first audio of the reply. For the pipeline brain the turn ends
+once your words are transcribed, so the wait feels longer than the number.
+
+## Checklist for a real Mac
+
+Go through this once with each brain.
+
+- [ ] The first start shows where your voice and screen go. Declining starts nothing.
+- [ ] Start from the menu, with ⌃⌥L, and with "Hey Aether, open my Downloads".
+- [ ] Ask a question. The answer is spoken, and the HUD shows each state.
+- [ ] Ask about something on the screen.
+- [ ] Ask for a task, and talk about something else while it runs. The result is spoken.
+- [ ] Talk over a reply. It stops at once.
+- [ ] Ask for a calendar event, and approve the draft with a spoken "yes".
+- [ ] Ask for something that costs money. A spoken "yes" does nothing; it needs a click.
+- [ ] Say "stop" during a task. The task stops, Live stays on, and the next question is answered.
+- [ ] Say "that's all". Live ends.
+- [ ] Start again and say nothing. Live ends after 2 minutes.
+- [ ] Unplug the headphones during a session. Aether still hears you.
