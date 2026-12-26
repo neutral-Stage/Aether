@@ -13,7 +13,12 @@ the first start asks for your consent.
   request. With `porcupine`, say the request once Live is on. The wake word does not
   start Live while Aether shows you how to do something step by step, or while a
   confirmation or question is waiting: "Hey Aether, next" or "Hey Aether, yes" goes to
-  that instead.
+  that instead. That works for runs that were started elsewhere, such as by a trigger.
+  While a run that you started in the app is running, the wake word is off, so answer
+  it on its panel or with push-to-talk.
+- If Live cannot start, or you choose **Not now**, what you said after "Hey Aether"
+  runs as a normal request. After **Not now**, "Hey Aether" does not offer Live again
+  until you restart Aether, or start Live from the menu bar or with ⌃⌥L and accept.
 - **You can see that it is on:** the menu bar icon is a filled waveform, and the HUD
   shows what Live is doing (Connecting, Listening, Hearing you, Thinking, Speaking or
   Working) and where your voice and screen go, for example "Mic and screen → OpenAI"
@@ -27,6 +32,8 @@ the first start asks for your consent.
   choose **Stop Live** in the menu bar. The STOP button, ⌃⇧S and Escape twice
   stop the work and end Live.
 - With nothing said and nothing running, it ends by itself after 2 minutes.
+- If no answer comes back within 60 seconds, the HUD shows "No answer came back. Try
+  again." and Live listens again.
 
 Ending Live does not stop a task that is running. It finishes, and its result
 shows in the HUD and in chat. A confirmation that is waiting stays on its
@@ -36,10 +43,18 @@ One Live session can be on at a time, and one task can run at a time in it.
 Tasks go through the same policy checks, confirmations, audit log and limit
 on concurrent runs as any other run.
 
-Push-to-talk (⌃Space) and the wake word are off while Live is on. While you use talk
-mode, dictation or a spoken quick skill, or record a meeting, Live gets silence
-instead of the microphone, and it listens again afterwards. A recording longer than
-the idle time ends Live.
+Push-to-talk (⌃Space) and the wake word are off while Live is on: it hears you
+already. While you use talk mode, dictation or a spoken quick skill, or record a
+meeting, Live gets silence instead of the microphone, and it listens again
+afterwards. A recording longer than the idle time ends Live.
+
+## First run on your Mac
+
+Try the pipeline brain first (`live.brain: pipeline`), with the `voice.stt`,
+`voice.tts` and model that you already use. The settings Live uses for OpenAI's
+Realtime API are unverified: nobody has run them against the real service yet. With
+an OpenAI key set, `auto` picks the realtime brain, so set `pipeline` yourself. Then
+go through the checklist at the end of this page.
 
 ## The two brains
 
@@ -89,10 +104,20 @@ before you accept.
   your Mac too, set `AETHER_VISION_PROVIDER=ollama_local` as well.
 
 Each time you speak, Live attaches a screenshot if the screen changed since the
-last one. It leaves the screenshot out when a private browser window, a
-password manager, a password field, or a sign-in or banking page is in front.
-With `live.screen: on_request` it only looks when it needs to. Screenshot files
-are deleted when they are no longer needed.
+last one. With `live.screen: on_request` it only looks when it needs to
+(`look_at_screen`). Screenshot files are deleted when they are no longer needed.
+
+Before every screenshot in Live, `look_at_screen` included, a privacy gate looks
+at the front window, and only at that one. Other windows you can see on the
+screen are in the picture, whatever they show.
+
+- **Always left out** when in front: password managers, password fields, and pages whose title
+  looks like a sign-in or banking page.
+- **Private windows in Chromium browsers** (Chrome, Edge, Brave and so on) are left out
+  when the browser answers Aether's question about it. When it does not answer,
+  only the window title is checked.
+- **Private windows in Safari, Arc, Opera, Orion and DuckDuckGo** cannot be
+  detected. They are shared, unless the window title shows that they are private.
 
 The audit log gets `live_start` and `live_end`, with the brain, the reason and
 the duration. It never gets what was said.
@@ -104,7 +129,9 @@ send `{"accept": false}` to `POST /live/consent`.
 
 When a task needs a yes, Aether reads the confirmation out loud and shows its
 panel. The same goes for a draft, such as a calendar event, which is approved as shown.
-After it has finished reading, say "yes" or "no", or click. Only a whole
+After it has finished reading, say "yes" or "no", or click. A spoken or typed
+answer counts for 30 seconds (`live.voice_answer_seconds`). After that, or when the
+prompt could not be played to the end, only a click counts. Only a whole
 "yes" or "no" counts ("go ahead", "nope" and so on work too). "Yes, but change
 the title" is a normal turn, and the confirmation keeps waiting. The model
 cannot answer a confirmation.
@@ -133,6 +160,18 @@ cancellation. While Aether speaks, quiet microphone audio is treated as
 silence, so you have to speak up to interrupt it, and loud speakers can still
 make it interrupt itself. Headphones avoid both.
 
+## Live does not hear me
+
+Lower `voice.vad_energy_threshold` in `config.yaml` (default `0.02`), for example to
+`0.01`. It is how loud sound has to be to count as speech for the pipeline brain. While
+Aether speaks, you have to be about 2.5 times louder than that with either brain. A
+lower value picks up quiet voices and distant microphones, but also more background
+noise, and on speakers more of Aether's own voice.
+
+When speech recognition itself fails twice in a row, such as with a wrong key, the
+pipeline brain ends Live and the HUD shows "Speech recognition is not working", with the
+reason.
+
 ## Settings
 
 | Setting | Default | Meaning |
@@ -144,6 +183,7 @@ make it interrupt itself. Headphones avoid both.
 | `live.wake_starts_live` | `true` | "Hey Aether" starts Live (`speech` and `porcupine` engines). |
 | `live.screen` | `on_turn` | `on_turn`, or `on_request` to only look when needed. |
 | `live.voice_approval` | `most` | `safe` or `most`, see above. |
+| `live.voice_answer_seconds` | `30` | A spoken or typed yes or no counts this long after the prompt was read out. At least 5. |
 
 The realtime brain also uses `voice.realtime_model` and
 `voice.realtime_speaker`. The pipeline brain also uses
@@ -163,7 +203,7 @@ The realtime brain also uses `voice.realtime_model` and
   for more than 90 seconds without a pause does the same.
 - While stopped work winds down, a new task is refused, not queued, so ask again.
   After 15 seconds Aether gives up on work that hangs. If that work comes back
-  later, it may go on.
+  later, it stops before its next step. The step that hung may still have finished.
 - The first reply after "stop" waits until the stop has finished, which can
   take a few seconds. If a task takes longer than that to wind down, replies
   from the pipeline brain stay silent until it has, or until Aether gives up on
@@ -183,7 +223,7 @@ other endpoints. Audio is base64 PCM16, 24 kHz, mono, both ways.
 | `input_audio` `{audio}` | All the time, once `session.ready` came. Dropped before that. |
 | `input_text` `{text}` | A typed turn. |
 | `interrupted` `{item_id, audio_end_ms}` | The answer to `live.interrupt`: how much was heard. |
-| `confirm_prompt_done` `{request_id}` | The confirmation has been read out. |
+| `confirm_prompt_done` `{request_id}` | The confirmation has been read out, to the end. Not sent when that failed. |
 | `end` | |
 
 | Sidecar sends | |
@@ -204,8 +244,8 @@ tell which. The app should treat anything that keeps it from getting
 | Endpoint | |
 |---|---|
 | `GET /live/status` | `{active, brain, state, since}` |
-| `GET /live/disclosure` | The brain, the model, the destinations, a one-line summary, and whether you accepted. 409 with a message when Live cannot run. |
-| `POST /live/consent` `{accept}` | Accepts, or takes back, the destinations listed now. |
+| `GET /live/disclosure` | The brain, the model, the destinations, a one-line summary, whether you accepted, and a `key` that names the destinations. 409 with a message when Live cannot run. |
+| `POST /live/consent` `{accept, key?}` | Accepts, or takes back, the destinations listed now. 409 when `key` is not the current one. |
 | `GET /config/live` | The settings above. |
 
 `/metrics` and `/dashboard` have `live_sessions`, `live_turns`,
