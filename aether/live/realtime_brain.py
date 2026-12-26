@@ -84,7 +84,7 @@ class RealtimeBrain:
 
         # Speech, each by the id of its conversation item.
         self._started: set[str] = set()
-        self._unmatched = 0                       # speech starts that have had no turn yet
+        self._untaken: list[str] = []             # those that have had no turn yet, oldest first
         self._turns: dict[str, Turn | None] = {}     # None: a commit that was not speech
 
         self._reply = _Reply(open=False)     # the latest
@@ -141,21 +141,28 @@ class RealtimeBrain:
         if item_id and item_id in self._started:
             return
         self._started.add(item_id)
-        self._unmatched += 1
+        self._untaken.append(item_id)
         # The session cuts the reply now, and the server has cancelled it by itself.
         self._reply.open = False
         self._report(self._sink.on_speech_start())
 
     def _speech_committed(self, item_id: str) -> None:
         """One turn for each speech start, no more: the session pairs them by order, to tell
-        whether a spoken "yes" may approve something."""
+        whether a spoken "yes" may approve something. Speech is committed in the order it
+        started, so what started before this item and has no turn by now was dropped by the
+        server. Its turn is sent blank, or every later one would be taken for the one before."""
         if item_id and item_id in self._turns:
             return
-        if not self._unmatched:
+        if not self._untaken:
             log.warning("Live audio was committed that no speech start came for")
             self._turns[item_id] = None
             return
-        self._unmatched -= 1
+        while item_id in self._untaken and self._untaken[0] != item_id:
+            dropped = self._untaken.pop(0)
+            log.warning("The speech model dropped speech that it had reported")
+            self._turns[dropped] = None
+            self._report(self._sink.on_turn(Turn("")))
+        self._untaken.pop(0)     # the item, or the oldest if its start had another id
         turn = self._turns[item_id] = Turn()
         self._report(self._sink.on_turn(turn))
 

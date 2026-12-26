@@ -247,6 +247,24 @@ def test_config_live_returns_the_settings(world) -> None:
         "wake_starts_live": True, "screen": "on_turn", "voice_approval": "most"}
 
 
+def test_secrets_in_errors_do_not_reach_the_app(world) -> None:
+    key = "sk-" + "a1" * 15
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+
+        async def refuse(_text: str) -> None:
+            raise RuntimeError(f"bad key {key}")
+        world.brains[0].user_text = refuse
+        ws.send_json({"type": "input_text", "text": "hello"})
+        error = ws.receive_json()
+        assert error["type"] == "error" and "bad key [REDACTED]" in error["message"]
+        world.run(world.brains[0].sink.on_error, f"refused: {key}")
+        for kind in ("error", "live.ended"):
+            event = ws.receive_json()
+            assert event["type"] == kind and event["message"] == "refused: [REDACTED]"
+
+
 # ---- while it is on ---------------------------------------------------------------------------
 
 def test_input_audio_reaches_brain(world) -> None:
@@ -573,6 +591,10 @@ def test_metrics_count_sessions_and_turns(world) -> None:
             await sink.on_reply_done()
         world.run(lambda: turn("one", audio=True))
         world.run(lambda: turn("two", audio=False))
+        world.run(lambda: turn(" ", audio=False))     # noise
+        ws.send_json({"type": "input_text", "text": "three"})
+        until(lambda: len(world.calls("respond")) == 3)
+        world.run(sink.on_reply_done)
         # Speaking up by itself, long after the last turn, is no answer to it.
         world.run(lambda: sink.on_tool_call("do_task", {"goal": "mail Sam"}))
 
@@ -586,7 +608,7 @@ def test_metrics_count_sessions_and_turns(world) -> None:
             pass
     until(lambda: "live_session_ms" in MetricsCollector.get().snapshot()["histograms"])
     snapshot = MetricsCollector.get().snapshot()
-    assert snapshot["counters"]["live_sessions"] == 1 and snapshot["counters"]["live_turns"] == 2
+    assert snapshot["counters"]["live_sessions"] == 1 and snapshot["counters"]["live_turns"] == 3
     assert snapshot["histograms"]["live_session_ms"]["count"] == 1
     assert snapshot["histograms"]["live_first_audio_ms"]["count"] == 1
 

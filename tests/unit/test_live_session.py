@@ -1090,14 +1090,14 @@ def test_anything_said_or_typed_restarts_the_idle_clock() -> None:
 def test_idle_does_not_cut_off_the_user_or_a_reply() -> None:
     async def scenario(rig, s) -> None:
         await s.on_speech_start()
-        rig.now += 121
+        rig.now += 90
         await s.tick()
         assert not s.ended
         await s.on_turn(Turn("hello"))
-        rig.now += 121
+        rig.now += 90
         await s.tick()
         assert not s.ended
-    run(scenario)
+    run(scenario, idle_end_seconds=60)
 
 
 def test_idle_zero_never_ends() -> None:
@@ -1205,4 +1205,65 @@ def test_confirm_prompt_done_is_remembered() -> None:
     async def scenario(rig, s) -> None:
         await s.confirm_prompt_done("c1")
         assert s.confirms.prompts_done == {"c1"}
+    run(scenario)
+
+
+# ---- a speech whose turn does not come --------------------------------------------------------
+
+def test_lost_turn_ends_the_session() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        rig.now += 90
+        await s.tick()
+        assert not s.ended and s.state == "hearing"
+        rig.now += 1
+        await s.tick()
+        assert rig.of("live.ended") == [{
+            "type": "live.ended", "reason": "error",
+            "message": "Lost track of the conversation. Start Live again."}]
+        assert rig.calls("close") == [()]
+    run(scenario)
+
+
+def test_session_goes_on_while_turns_keep_arriving() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_speech_start()
+        for _ in range(5):     # always one speech ahead, so never done hearing
+            await s.on_speech_start()
+            rig.now += 60
+            await s.on_turn(Turn("go on"))
+            await s.tick()
+            assert s.state == "hearing" and not s.ended
+        rig.now += 91
+        await s.tick()
+        assert s.ended
+    run(scenario)
+
+
+def test_long_utterance_is_no_lost_turn() -> None:
+    async def scenario(rig, s) -> None:
+        for _ in range(2):
+            await s.on_speech_start()
+            rig.now += 50
+            await s.tick()
+            await s.on_turn(Turn("a long story"))
+            await s.on_reply_done()
+            rig.now += 50     # quiet, which is not hearing
+            await s.tick()
+        assert not s.ended and len(rig.calls("respond")) == 2
+    run(scenario)
+
+
+# ---- counting ------------------------------------------------------------------------------------
+
+def test_turns_are_counted_unless_blank() -> None:
+    async def scenario(rig, s) -> None:
+        await s.input_text("typed")
+        for turn in (Turn("spoken"), Turn("  "), Turn()):     # the last: no words, or not yet
+            await s.on_speech_start()
+            await s.on_turn(turn)
+        assert s.turns == 3
+        await s.end("user")
+        await s.on_turn(Turn("too late"))
+        assert s.turns == 3
     run(scenario)

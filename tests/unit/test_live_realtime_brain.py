@@ -209,6 +209,38 @@ def test_speech_can_start_again_before_the_first_is_committed() -> None:
     assert [t._text for t in rig.sink.turns] == ["first", "second"]  # noqa: SLF001
 
 
+def test_speech_the_server_never_commits_gets_a_blank_turn_once_a_newer_one_is() -> None:
+    async def scenario(rig, server) -> None:
+        for item in ("a", "b", "c", "d"):
+            server.started(item)
+        server.committed("c")
+        await settle()
+        assert [t._text for t in rig.sink.turns] == ["", "", None]  # noqa: SLF001
+        server.heard("c", "yes")
+        # Whatever still comes for the others, they had their turn.
+        server.committed("a")
+        server.committed("c")
+        server.heard("a", "late")
+        server.committed("d")
+
+    rig = play(scenario)
+    assert rig.sink.log[:7] == [("speech_start",)] * 4 + [("turn", False)] * 3
+    assert [t._text for t in rig.sink.turns] == ["", "", "yes", None]  # noqa: SLF001
+    assert not any(t.typed for t in rig.sink.turns)
+
+
+def test_commit_of_an_unknown_item_takes_only_the_oldest_speech() -> None:
+    async def scenario(rig, server) -> None:
+        server.started("a")
+        server.started("b")
+        server.committed("x")
+        server.committed("b")
+
+    rig = play(scenario)
+    assert rig.sink.log == [("speech_start",)] * 2 + [("turn", False)] * 2
+    assert [t._text for t in rig.sink.turns] == [None, None]  # noqa: SLF001
+
+
 def test_stray_and_repeated_commits_make_no_turn() -> None:
     async def scenario(rig, server) -> None:
         server.committed("stray")
@@ -890,3 +922,19 @@ def test_session_ends_from_the_models_own_tool() -> None:
     rig, server = converse(scenario)
     assert rig.of("live.ended") == [{"type": "live.ended", "reason": "user"}]
     assert server.closed and not server.outputs()
+
+
+def test_conversation_goes_on_after_a_speech_that_was_never_committed() -> None:
+    async def scenario(rig, server) -> None:
+        server.started("lost")
+        for n in range(1, 4):
+            server.started(f"u{n}")
+            server.committed(f"u{n}")
+            server.heard(f"u{n}", "what is this")
+            await until(lambda n=n: server.kinds().count("response.create") == n)
+            server.created(f"r{n}")
+            server.done(f"r{n}")
+            await until(lambda: rig.session.state == "listening")
+
+    rig, _server = converse(scenario)
+    assert not rig.of("error")

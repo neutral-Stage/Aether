@@ -138,6 +138,11 @@ The realtime brain also uses `voice.realtime_model` and
 - With a local model that cannot stream, the model call behind a reply you
   interrupted keeps running for up to 30 seconds. The next reply may be slow
   for that long.
+- If a spoken turn gets lost on the way, Live ends after 90 seconds with "Lost
+  track of the conversation. Start Live again." With the realtime brain, talking
+  for more than 90 seconds without a pause does the same.
+- Right after a STOP, a new task is refused while the old one is still winding
+  down.
 - The first reply after "stop" waits until the stop has finished, which can
   take a few seconds. If a task takes longer than that to wind down, replies
   from the pipeline brain stay silent until it has.
@@ -168,8 +173,10 @@ other endpoints. Audio is base64 PCM16, 24 kHz, mono, both ways.
 | `live.ended` `{reason, message?}` | `user`, `idle`, `stop`, `consent` or `error`. The socket closes after it. |
 | `error` `{message}` | Something went wrong, but Live goes on. |
 
-The socket closes with 4401 when the token is wrong, and with 4403 when
-`live.enabled` is off or a web page tries to connect.
+The connection is refused with HTTP 403 when the token is wrong, when
+`live.enabled` is off, or when a web page tries to connect. The client cannot
+tell which. The app should treat anything that keeps it from getting
+`session.ready` as "could not start", and show the `message` if there is one.
 
 | Endpoint | |
 |---|---|
@@ -179,7 +186,10 @@ The socket closes with 4401 when the token is wrong, and with 4403 when
 | `GET /config/live` | The settings above. |
 
 `/metrics` and `/dashboard` have `live_sessions`, `live_turns`,
-`live_session_ms` and `live_first_audio_ms`. The last one runs from the end of
+`live_session_ms` and `live_first_audio_ms`. `live_turns` is updated when a
+session ends. It counts spoken and typed turns, but not noise or speech that the
+pipeline brain could not transcribe. For the realtime brain, noise can count,
+because the turn comes before its words. `live_first_audio_ms` runs from the end of
 your turn to the first audio of the reply. For the pipeline brain the turn ends
 once your words are transcribed, so the wait feels longer than the number.
 

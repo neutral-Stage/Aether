@@ -452,7 +452,7 @@ class _Connection:
             await self._start(source, text)
         except Exception as exc:  # noqa: BLE001
             log.warning("Live could not start: %s", exc)
-            await self.end("error", redact_error_message(str(exc) or type(exc).__name__))
+            await self.end("error", str(exc) or type(exc).__name__)
 
     async def _start(self, source: str, text: str) -> None:
         # In threads: loading a model client or a local voice takes a while.
@@ -554,6 +554,8 @@ class _Connection:
     async def _emit(self, event: dict[str, Any]) -> None:
         kind = event["type"]
         self._measure(event)
+        if kind in ("error", "live.ended") and event.get("message"):
+            event = {**event, "message": redact_error_message(event["message"])}
         if self._held is not None and kind not in ("error", "live.ended"):
             self._held.append(event)
             return
@@ -569,16 +571,14 @@ class _Connection:
         await asyncio.wait_for(self._ws.send_json(event), SEND_SECONDS)
 
     def _measure(self, event: dict[str, Any]) -> None:
-        """Count turns, and time each from the end of the user's speech to the first audio."""
-        kind, metrics = event["type"], MetricsCollector.get()
-        if kind == "live.transcript" and event["role"] == "user" and event["final"]:
-            metrics.inc("live_turns")
-        elif kind == "live.state" and event["state"] != "speaking":     # which comes just before audio
+        """Time each reply, from the end of the user's speech to the first audio."""
+        kind = event["type"]
+        if kind == "live.state" and event["state"] != "speaking":     # which comes just before audio
             answering = event["state"] == "thinking" and self._was_hearing
             self._turn_at = time.perf_counter() if answering else None
             self._was_hearing = event["state"] == "hearing"
         elif kind == "response.output_audio.delta" and self._turn_at is not None:
-            metrics.observe("live_first_audio_ms", (time.perf_counter() - self._turn_at) * 1000)
+            MetricsCollector.get().observe("live_first_audio_ms", (time.perf_counter() - self._turn_at) * 1000)
             self._turn_at = None
 
     def _audit(self, event: str, text: str, **extra: Any) -> None:
@@ -608,7 +608,9 @@ class _Connection:
                 confirmation.set_voice_ok_provider(None)
             if self.since is not None:
                 seconds = time.time() - self.since
-                MetricsCollector.get().observe("live_session_ms", seconds * 1000)
+                metrics = MetricsCollector.get()
+                metrics.inc("live_turns", self.session.turns)
+                metrics.observe("live_session_ms", seconds * 1000)
                 self._audit("live_end", f"Live ended ({self._reason or 'user'}) after {seconds:.0f} s.",
                             reason=self._reason or "user", duration_s=round(seconds, 1))
             try:
