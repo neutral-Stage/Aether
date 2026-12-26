@@ -132,3 +132,81 @@ def test_config_from_env(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     cfg = rt.RealtimeConfig.from_env(model=None, voice="cedar")
     assert (cfg.model, cfg.voice) == ("gpt-realtime", "cedar")
+
+
+def test_push_to_talk_session_update_is_unchanged() -> None:
+    pcm = {"type": "audio/pcm", "rate": 24000}
+    cfg = rt.RealtimeConfig(api_key="k", instructions="Be brief.")
+    assert json.dumps(cfg.session_update()) == json.dumps({"type": "session.update", "session": {
+        "type": "realtime",
+        "instructions": "Be brief.",
+        "output_modalities": ["audio"],
+        "audio": {"input": {"format": pcm, "turn_detection": None},
+                  "output": {"format": pcm, "voice": "marin"}},
+        "tools": rt.TOOLS,
+        "tool_choice": "auto",
+    }})
+
+
+def test_live_session_update_uses_server_vad_without_auto_response() -> None:
+    tools = [{"type": "function", "name": "stop_task"}]
+    session = rt.RealtimeConfig(api_key="k", live=True, tools=tools).session_update()["session"]
+    assert session["audio"]["input"] == {
+        "format": {"type": "audio/pcm", "rate": 24000},
+        "turn_detection": {"type": "server_vad", "create_response": False, "interrupt_response": True},
+        "transcription": {"model": "gpt-4o-mini-transcribe"}}
+    assert session["tools"] == tools
+    assert rt.RealtimeConfig(api_key="k", tools=[]).session_update()["session"]["tools"] == []
+
+
+def test_tool_handler_replaces_the_built_in_tools() -> None:
+    called: list = []
+
+    async def handler(name: str, args: dict) -> str:
+        called.append((name, args))
+        if name == "do_task":
+            raise RuntimeError("no network")
+        return "ok"
+
+    async def never(*args) -> str:  # noqa: ANN002
+        raise AssertionError("built-in tool used")
+
+    async def scenario() -> list[dict]:
+        ws = FakeWS([{"type": "response.function_call_arguments.done", "call_id": "z",
+                      "name": "look_at_screen", "arguments": "{}"}])
+        s = rt.RealtimeSession(rt.RealtimeConfig(api_key="k"), screen_fn=never, task_fn=never,
+                               tool_handler=handler)
+        await s.connect(ws)
+        await asyncio.sleep(0.02)
+        assert not called     # when a call runs is up to the handler's owner
+        await s.handle_tool_call({"call_id": "a", "name": "look_at_screen", "arguments": "{}"})
+        await s.handle_tool_call({"call_id": "b", "name": "do_task", "arguments": '{"goal": "x"}'})
+        await s.close()
+        await s.handle_tool_call({"call_id": "c", "name": "end_session", "arguments": "{}"})
+        return ws.sent[1:]
+
+    sent = asyncio.run(scenario())
+    assert called == [("look_at_screen", {}), ("do_task", {"goal": "x"}), ("end_session", {})]
+    assert [(m["item"]["call_id"], m["item"]["output"]) for m in sent] == [
+        ("a", "ok"), ("b", "That failed: no network")]
+
+
+def test_adding_items_asks_for_no_response(tmp_path) -> None:  # noqa: ANN001
+    png = tmp_path / "s.png"
+    png.write_bytes(b"png")
+
+    async def scenario() -> list[dict]:
+        ws = FakeWS()
+        s = rt.RealtimeSession(rt.RealtimeConfig(api_key="k"))
+        s._ws = ws  # noqa: SLF001
+        await s.add_user_text("typed")
+        await s.add_system_text("a note")
+        await s.add_image(str(png))
+        return ws.sent
+
+    sent = asyncio.run(scenario())
+    assert {m["type"] for m in sent} == {"conversation.item.create"}
+    assert [(m["item"]["role"], m["item"]["content"]) for m in sent] == [
+        ("user", [{"type": "input_text", "text": "typed"}]),
+        ("system", [{"type": "input_text", "text": "a note"}]),
+        ("user", [{"type": "input_image", "image_url": "data:image/png;base64,cG5n"}])]
