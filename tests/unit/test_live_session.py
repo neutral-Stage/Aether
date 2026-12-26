@@ -9,6 +9,7 @@ from PIL import Image
 
 from aether.live import LiveSession
 from aether.live import session as session_mod
+from aether.live.approval import PendingConfirm
 from aether.live.brain import INSTRUCTIONS, TOOLS, Turn
 from aether.live.session import LiveBusy, LiveDeps, LiveSettings, TaskHandle
 from aether.screen_memory.privacy import WindowState
@@ -68,6 +69,8 @@ class Rig:
         self.on_capture = None     # an async function to run in place of the capture
         self.stop_gate: asyncio.Event | None = None     # holds up stop_all
         self.busy = False
+        self.confirm: PendingConfirm | None = None          # the one waiting
+        self.question: tuple[str, str] | None = None        # (request_id, run_id) waiting
         self.emit_fails = False
         self.handles: list[TaskHandle] = []
         self.goals: list[tuple[str, str]] = []
@@ -76,8 +79,9 @@ class Rig:
             emit=self._emit, start_task=self._start_task, stop_all=self._stop_all,
             clear_stop=lambda: self.log.append(("clear_stop",)),
             capture_screen=self._capture, front_window=self._front,
-            pending_confirmation=self._not_used, resolve_confirmation=self._not_used,
-            pending_question=self._not_used, resolve_question=self._not_used,
+            pending_confirmation=self._pending_confirmation,
+            resolve_confirmation=self._resolve_confirmation,
+            pending_question=self._pending_question, resolve_question=self._resolve_question,
             clock=lambda: self.now)
         self.session = LiveSession(self.brain, deps, LiveSettings(**settings))
 
@@ -111,8 +115,25 @@ class Rig:
     async def _front(self) -> WindowState:
         return self.window
 
-    def _not_used(self, *_args):
-        raise AssertionError("confirmations and questions are not routed here")
+    def _pending_confirmation(self, run_ids: set[str]) -> PendingConfirm | None:
+        return self.confirm if self.confirm and self.confirm.run_id in run_ids else None
+
+    def _resolve_confirmation(self, request_id: str, approved: bool) -> bool:
+        self.log.append(("resolve_confirmation", request_id, approved))
+        known = self.confirm is not None and self.confirm.request_id == request_id
+        if known:
+            self.confirm = None
+        return known
+
+    def _pending_question(self, run_ids: set[str]) -> str | None:
+        return self.question[0] if self.question and self.question[1] in run_ids else None
+
+    def _resolve_question(self, request_id: str, answer: str) -> bool:
+        self.log.append(("resolve_question", request_id, answer))
+        known = self.question is not None and self.question[0] == request_id
+        if known:
+            self.question = None
+        return known
 
     def calls(self, name: str) -> list[tuple]:
         return [entry[1:] for entry in self.log if entry[0] == name]
@@ -1129,12 +1150,12 @@ def test_nothing_happens_after_the_end(act) -> None:
         rig.now += 1000
         await act(s)
         assert not rig.log and not rig.events and not rig.goals
-        assert s.take_tool_image() is None and not s.prompts_done
+        assert s.take_tool_image() is None and not s.confirms.prompts_done
     run(scenario)
 
 
 def test_confirm_prompt_done_is_remembered() -> None:
     async def scenario(rig, s) -> None:
         await s.confirm_prompt_done("c1")
-        assert s.prompts_done == {"c1"}
+        assert s.confirms.prompts_done == {"c1"}
     run(scenario)

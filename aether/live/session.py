@@ -19,11 +19,13 @@ from ..screen_memory.privacy import WindowState
 from . import phrases
 from .approval import PendingConfirm
 from .brain import Brain, Turn
+from .confirm import ConfirmGate, Open
 from .reply import ReplyTracker
 from .screen_source import ScreenSource
 
 log = logging.getLogger(__name__)
 
+ANSWER_TEXT_SECONDS = 1.5   # how long a turn that may be an answer is held for its text
 LATE_TEXT_SECONDS = 10.0   # how long to watch for the text of a turn already being answered
 
 
@@ -67,7 +69,7 @@ class LiveSession:
         self.session_id = f"live-{uuid.uuid4().hex[:8]}"
         self.ended = False
         self.run_ids: set[str] = set()
-        self.prompts_done: set[str] = set()     # confirmations whose spoken prompt has finished
+        self.confirms = ConfirmGate(deps, settings, self.run_ids)
 
         self._turn_lock = asyncio.Lock()
         self._helpers: set[asyncio.Task[None]] = set()
@@ -83,9 +85,12 @@ class LiveSession:
         self._stop_flag_set = False             # clear it before the next reply
         self._stops: set[asyncio.Future[None]] = set()     # `stop_all` calls under way
 
+        self._open_to_speech: Open | None = None     # what the speech under way may answer
+        self._was_waiting = False               # for the user's answer, at the last tick
         self._speech_starts = 0                 # tells whether the user spoke again meanwhile
         self._turns_open = 0                    # turns waiting or being handled
-        self._results: deque[tuple[str, bool]] = deque()     # (text, say it?), held until quiet
+        # What to tell the brain, as (text, say it?). Held until quiet.
+        self._updates: deque[tuple[str, bool]] = deque()
         self._delivering = False
 
         self._screen = ScreenSource(deps.capture_screen, deps.front_window)
@@ -148,12 +153,23 @@ class LiveSession:
     async def confirm_prompt_done(self, request_id: str) -> None:
         """The app finished speaking this confirmation's prompt."""
         if not self.ended:
-            self.prompts_done.add(request_id)
+            self.confirms.prompts_done.add(request_id)
 
     async def tick(self) -> None:
-        """End the session once nothing has happened for `idle_end_seconds`."""
+        """Tell the brain about a new confirmation, and end the session once nothing has
+        happened for `idle_end_seconds`. A request waiting for the user holds that clock."""
+        if self.ended:
+            return
+        # With updates still held, the notice could be out of date once its turn came.
+        if self._quiet and not self._updates and (notice := self.confirms.notice()):
+            self._updates.append((notice, False))
+            self._deliver_when_quiet()
+        waiting = self.confirms.waiting
+        if waiting or self._was_waiting:
+            self._touch()
+        self._was_waiting = waiting
         limit = self.settings.idle_end_seconds
-        if self.ended or limit <= 0 or self.state != "listening":
+        if limit <= 0 or self.state != "listening":
             return
         quiet_since = max(self._active_at, self._reply.playing_until)
         if self.deps.clock() - quiet_since >= limit:
@@ -164,7 +180,7 @@ class LiveSession:
         if self.ended:
             return
         self.ended = True
-        self._results.clear()
+        self._updates.clear()
         log.info("Live session %s ended: %s", self.session_id, reason)
         for helper in self._helpers:
             if helper is not asyncio.current_task():
@@ -190,6 +206,7 @@ class LiveSession:
         self._touch()
         self._hearing = True
         self._speech_starts += 1
+        self._open_to_speech = self.confirms.open_now()
         try:
             await self._cut_reply()
         except Exception as exc:  # noqa: BLE001
@@ -200,8 +217,11 @@ class LiveSession:
         if self.ended:
             return
         self._touch()
+        open_ = self.confirms.open_now()
         if not turn.typed:
             self._hearing = False
+            if self._open_to_speech is not None:
+                open_, self._open_to_speech = self._open_to_speech, None
         speech = self._speech_starts
         self._turns_open += 1
         try:
@@ -209,7 +229,7 @@ class LiveSession:
                 if self.ended:
                     return
                 try:
-                    await self._handle_turn(turn, speech)
+                    await self._handle_turn(turn, speech, open_)
                 except Exception as exc:  # noqa: BLE001
                     self._reply.close()
                     await self._report("That did not work", exc)
@@ -265,10 +285,11 @@ class LiveSession:
 
     # ---- turns -----------------------------------------------------------------------------
 
-    async def _handle_turn(self, turn: Turn, speech: int) -> None:
-        """``speech`` is the count of speech starts when the turn was committed."""
-        # Task 5: a waiting confirmation, then a waiting question, is checked here, before
-        # stop and end phrases.
+    async def _handle_turn(self, turn: Turn, speech: int, open_: Open) -> None:
+        """``speech`` is the count of speech starts when the turn was committed,
+        ``open_`` what the turn may answer."""
+        if open_ and await self._answers(turn, open_):
+            return
         late = not turn.ready
         if not late and await self._needs_no_reply(turn, speech):
             return
@@ -294,6 +315,16 @@ class LiveSession:
         await self.brain.respond(screen_png=png, note=note)
         if png:
             self._screen.mark_sent()
+
+    async def _answers(self, turn: Turn, open_: Open) -> bool:
+        """Whether the turn was the answer to a waiting confirmation or question."""
+        text = await turn.text(ANSWER_TEXT_SECONDS)
+        if self.ended:     # what waits now is left to a click
+            return True
+        answered, news = self.confirms.answer(open_, text or "")
+        if news:
+            self._updates.append((news, False))
+        return answered
 
     def _talked_over(self, speech: int) -> bool:
         """Whether the user is talking, or did since: the reply is left to what they say."""
@@ -358,7 +389,7 @@ class LiveSession:
     async def _stop(self, quiet_reply: Callable[[], Awaitable[None]] | None) -> None:
         """Stop all work, but stay on. ``quiet_reply`` is what to do about the reply, if anything."""
         self._task_stopped = True
-        self._results = deque((text, False) for text, _ in self._results)
+        self._updates = deque((text, False) for text, _ in self._updates)
         stopping = self._start_stop()
         try:
             if quiet_reply:
@@ -436,7 +467,7 @@ class LiveSession:
             text = f"Task failed: {error}"
         else:
             text = f"Task finished: {handle.done.result()}"
-        self._results.append((text, not self._task_stopped))
+        self._updates.append((text, not self._task_stopped))
         await self._show_state()
         self._deliver_when_quiet()
 
@@ -446,28 +477,28 @@ class LiveSession:
         return not (self.ended or self._hearing or self._reply.phase or self._turns_open)
 
     def _deliver_when_quiet(self) -> None:
-        """Pass on held task results if this is a good moment. Called whenever one may have come."""
-        if self._results and self._quiet and not self._delivering:
-            self._spawn(self._deliver_results())
+        """Pass on held updates if this is a good moment. Called whenever one may have come."""
+        if self._updates and self._quiet and not self._delivering:
+            self._spawn(self._deliver_updates())
 
-    async def _deliver_results(self) -> None:
+    async def _deliver_updates(self) -> None:
         if self._delivering:
             return
         self._delivering = True
         try:
-            while self._results and self._quiet:     # a spoken one starts a reply: not quiet
-                text, speak = self._results.popleft()
+            while self._updates and self._quiet:     # a spoken one starts a reply: not quiet
+                text, speak = self._updates.popleft()
                 try:
                     if speak and not await self._begin_reply():
                         if not self.ended:     # the user started talking: keep it for later
-                            self._results.appendleft((text, speak))
+                            self._updates.appendleft((text, speak))
                             self._reply.unanswered = False     # it was no turn's reply
                         return
                     await self.brain.add_context(text, respond=speak)
                 except Exception as exc:  # noqa: BLE001
                     if speak:
                         self._reply.close()
-                    await self._report("The task's result could not be passed on", exc)
+                    await self._report("The assistant could not be told what happened", exc)
                 await self._show_state()
         finally:
             self._delivering = False

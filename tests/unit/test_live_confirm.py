@@ -1,0 +1,432 @@
+"""LiveSession: when a turn answers a waiting confirmation or question, and when it must not."""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from aether.live import session as session_mod
+from aether.live.approval import PendingConfirm
+from aether.live.brain import Turn
+from sidecar import questions
+
+from .test_live_session import Rig, run, settle
+
+WRITE = {"impact": "write"}
+
+
+def confirm(request_id: str = "c1", *, run_id: str = "run-1", meta: dict | None = None,
+            **kind) -> PendingConfirm:
+    return PendingConfirm(request_id, run_id, "Send the mail to Sam", meta or WRITE,
+                          is_draft=kind.get("is_draft", False), is_grant=False)
+
+
+async def with_task(rig: Rig) -> None:
+    """Have the session start the task "run-1"."""
+    await rig.session.on_tool_call("do_task", {"goal": "mail Sam"})
+
+
+async def ask(rig: Rig, pending: PendingConfirm | None = None, *, prompt_done: bool = True) -> None:
+    """A confirmation of the session's own task is waiting."""
+    await with_task(rig)
+    rig.confirm = pending or confirm()
+    if prompt_done:
+        await rig.session.confirm_prompt_done(rig.confirm.request_id)
+
+
+def answers(rig: Rig) -> list[tuple]:
+    return rig.calls("resolve_confirmation")
+
+
+# ---- a yes or no that counts ---------------------------------------------------------------
+
+@pytest.mark.parametrize("spoken_draft", [False, True])
+def test_voice_yes_approves_own_task_after_prompt(spoken_draft) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, confirm(is_draft=spoken_draft, meta={"impact": "destructive"}))
+        await s.on_speech_start()
+        await s.on_turn(Turn("Yes, please."))
+        await settle()
+        assert answers(rig) == [("c1", True)] and not rig.calls("respond")
+        assert rig.calls("add_context") == [("The user approved: Send the mail to Sam", False)]
+        assert not s.confirms.prompts_done and s.state == "working"
+    run(scenario)
+
+
+def test_voice_no_declines() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.on_turn(Turn("no"))
+        await settle()
+        assert answers(rig) == [("c1", False)] and not rig.calls("respond")
+        assert rig.calls("add_context") == [("The user declined: Send the mail to Sam", False)]
+    run(scenario)
+
+
+@pytest.mark.parametrize("said, approved", [("yes", True), ("no", False)])
+def test_typed_answer_counts_under_the_same_gate(said, approved) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, prompt_done=False)
+        await s.input_text(said)
+        assert not answers(rig) and len(rig.calls("respond")) == 1
+        await s.confirm_prompt_done("c1")
+        await s.input_text(said)
+        assert answers(rig) == [("c1", approved)] and len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_answer_that_comes_too_late_is_handled_quietly() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.on_speech_start()
+        rig.confirm = None     # clicked while the user was saying it
+        await s.on_turn(Turn("yes"))
+        await settle()
+        assert answers(rig) == [("c1", True)]
+        assert not rig.calls("respond") and not rig.calls("add_context") and not rig.of("error")
+    run(scenario)
+
+
+# ---- a yes or no that must not count ----------------------------------------------------------
+
+@pytest.mark.parametrize("said", ["yes", "no"])
+def test_voice_yes_ignored_before_prompt_done(said) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, prompt_done=False)
+        await s.confirm_prompt_done("another")
+        await s.on_turn(Turn(said))
+        assert not answers(rig) and len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_yes_begun_before_the_prompt_was_done_does_not_count() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, prompt_done=False)
+        await s.on_speech_start()
+        await s.confirm_prompt_done("c1")
+        await s.on_turn(Turn("yes"))
+        assert not answers(rig) and len(rig.calls("respond")) == 1
+        await s.on_speech_start()
+        await s.on_turn(Turn("yes"))
+        assert answers(rig) == [("c1", True)]
+    run(scenario)
+
+
+def test_yes_held_up_behind_another_turn_does_not_answer_a_later_confirmation() -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        gate = asyncio.Event()
+
+        async def slow_capture() -> None:
+            await gate.wait()
+        rig.on_capture = slow_capture
+        turns = [asyncio.create_task(s.on_turn(Turn(t))) for t in ("what is this", "yes")]
+        await settle()
+        rig.confirm = confirm()
+        await s.confirm_prompt_done("c1")
+        gate.set()
+        await asyncio.gather(*turns)
+        assert not answers(rig) and len(rig.calls("respond")) == 2
+    run(scenario)
+
+
+def test_late_yes_does_not_answer_the_confirmation_that_came_next() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        turn = Turn()
+        waiting = asyncio.create_task(s.on_turn(turn))
+        await settle()
+        rig.confirm = confirm("c2")
+        await s.confirm_prompt_done("c2")
+        turn.set_text("yes")
+        await waiting
+        assert answers(rig) == [("c1", True)]     # the one it was said to, now gone
+        assert rig.confirm is not None and not rig.calls("respond")
+    run(scenario)
+
+
+CLICK_ONLY = [
+    ("most", {"impact": "write", "money": True}),
+    ("most", {"impact": "write", "injection": True}),
+    ("most", {"impact": "write", "rule_of_two": True}),
+    ("safe", {"impact": "destructive"}),
+    ("most", {"voice_ok": True}),                            # impact unknown
+    ("safe", {"impact": "destructive", "voice_ok": True}),   # what an event says is not asked
+]
+
+
+@pytest.mark.parametrize("level, meta", CLICK_ONLY)
+@pytest.mark.parametrize("said", ["yes", "no"])
+def test_click_only_confirmations_ignore_voice(level, meta, said) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, confirm(meta=meta))
+        await s.on_turn(Turn(said))
+        assert not answers(rig) and len(rig.calls("respond")) == 1
+    run(scenario, voice_approval=level)
+
+
+def test_other_sessions_confirmation_is_not_touched() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, confirm(run_id="someone-else"))
+        await s.on_turn(Turn("yes"))
+        # Not even if the lookup hands over one it was not asked for.
+        s.deps.pending_confirmation = lambda _run_ids: rig.confirm
+        await s.on_turn(Turn("yes"))
+        await s.tick()
+        await settle()
+        assert not answers(rig) and len(rig.calls("respond")) == 2
+        assert not rig.calls("add_context")
+    run(scenario)
+
+
+def test_failing_lookup_means_nothing_is_approved() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+
+        def broken(_run_ids):
+            raise RuntimeError("lookup broke")
+        s.deps.pending_confirmation = broken
+        await s.on_speech_start()
+        await s.on_turn(Turn("yes"))
+        await s.tick()
+        assert not answers(rig) and len(rig.calls("respond")) == 1 and not s.ended
+    run(scenario)
+
+
+@pytest.mark.parametrize("said", ["read it back to me", "yes but change the title", "I know"])
+def test_non_yes_no_is_a_normal_turn_and_keeps_waiting(said) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.on_turn(Turn(said))
+        assert len(rig.calls("respond")) == 1 and not answers(rig)
+        await s.on_turn(Turn("yes"))
+        assert answers(rig) == [("c1", True)]
+    run(scenario)
+
+
+def test_stop_while_a_confirmation_waits_stops_and_answers_nothing() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.on_turn(Turn("stop"))
+        assert len(rig.calls("stop_all")) == 1
+        assert not answers(rig) and not rig.calls("respond") and not s.ended
+    run(scenario)
+
+
+# ---- turns whose text comes later --------------------------------------------------------------
+
+def test_realtime_turn_waits_for_text_only_while_confirm_pending() -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        await s.on_turn(Turn())     # nothing is waiting: answered at once
+        assert len(rig.calls("respond")) == 1
+        await ask(rig)
+        turn = Turn()
+        waiting = asyncio.create_task(s.on_turn(turn))
+        await settle()
+        assert len(rig.calls("respond")) == 1 and not waiting.done()
+        turn.set_text("yes")
+        await waiting
+        assert answers(rig) == [("c1", True)] and len(rig.calls("respond")) == 1
+    assert session_mod.ANSWER_TEXT_SECONDS == 1.5
+    run(scenario)
+
+
+def test_realtime_turn_without_text_in_time_is_a_normal_turn(monkeypatch) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        turn = Turn()
+        await s.on_turn(turn)
+        assert len(rig.calls("respond")) == 1
+        turn.set_text("yes")     # too late to count
+        await settle()
+        assert not answers(rig)
+    monkeypatch.setattr(session_mod, "ANSWER_TEXT_SECONDS", 0.01)
+    run(scenario)
+
+
+@pytest.mark.parametrize("pending, prompt_done", [
+    (confirm(), False), (confirm(meta={"impact": "write", "money": True}), True)])
+def test_realtime_turn_does_not_wait_when_voice_cannot_answer(pending, prompt_done) -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, pending, prompt_done=prompt_done)
+        await asyncio.wait_for(s.on_turn(Turn()), 0.5)
+        assert len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_yes_whose_text_lands_after_the_end_does_not_count() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        turn = Turn()
+        waiting = asyncio.create_task(s.on_turn(turn))
+        await settle()
+        await s.end("user")
+        turn.set_text("yes")
+        await waiting
+        assert not answers(rig) and not rig.calls("respond")
+    run(scenario)
+
+
+# ---- telling the brain -------------------------------------------------------------------------
+
+def test_brain_is_told_a_confirmation_is_waiting_once() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, prompt_done=False)
+        for _ in range(3):
+            await s.tick()
+            await settle()
+        told = ("A confirmation is waiting for the user: Send the mail to Sam. Do not answer it "
+                "for them. They can say yes or no, or use the panel.", False)
+        assert rig.calls("add_context") == [told]
+        rig.confirm = confirm("c2")
+        await s.tick()
+        await settle()
+        assert rig.calls("add_context") == [told, told] and not rig.calls("respond")
+    run(scenario, idle_end_seconds=0)
+
+
+def test_brain_is_told_when_a_confirmation_needs_a_click() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig, confirm(meta={"impact": "write", "money": True}))
+        await s.tick()
+        await settle()
+        assert rig.calls("add_context") == [
+            ("A confirmation is waiting for the user: Send the mail to Sam. Do not answer it for "
+             "them. It needs a click on the panel.", False)]
+    run(scenario)
+
+
+def test_brain_is_told_only_once_it_is_quiet() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.on_turn(Turn("tell me a story"))
+        await s.tick()
+        await settle()
+        assert not rig.calls("add_context")
+        await s.on_reply_done()
+        await s.tick()
+        await settle()
+        assert len(rig.calls("add_context")) == 1
+    run(scenario)
+
+
+# ---- questions -----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("late", [False, True])
+def test_question_takes_the_turn_as_its_answer(late) -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        rig.question = ("q1", "run-1")
+        turn = Turn() if late else Turn(" the blue one ")
+        answering = asyncio.create_task(s.on_turn(turn))
+        await settle()
+        if late:
+            turn.set_text(" the blue one ")
+        await answering
+        assert rig.calls("resolve_question") == [("q1", "the blue one")]
+        assert not rig.calls("respond")
+    run(scenario)
+
+
+@pytest.mark.parametrize("said, stops, ended", [
+    ("stop", 1, False), ("goodbye", 0, True), ("  ", 0, False)])
+def test_stop_end_and_noise_do_not_answer_a_question(said, stops, ended) -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        rig.question = ("q1", "run-1")
+        await s.on_turn(Turn(said))
+        assert not rig.calls("resolve_question") and not rig.calls("respond")
+        assert len(rig.calls("stop_all")) == stops and s.ended is ended
+    run(scenario)
+
+
+def test_other_sessions_question_is_not_answered() -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        rig.question = ("q1", "someone-else")
+        await s.on_turn(Turn("the blue one"))
+        assert not rig.calls("resolve_question") and len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_words_for_a_question_that_is_gone_are_a_normal_turn() -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        rig.question = ("q1", "run-1")
+        await s.on_speech_start()
+        rig.question = None     # answered on the panel meanwhile
+        await s.on_turn(Turn("what is the weather"))
+        assert len(rig.calls("respond")) == 1
+    run(scenario)
+
+
+def test_confirmation_comes_before_a_question() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        rig.question = ("q1", "run-1")
+        await s.on_turn(Turn("yes"))
+        assert answers(rig) == [("c1", True)] and not rig.calls("resolve_question")
+        await s.on_turn(Turn("yes"))
+        assert rig.calls("resolve_question") == [("q1", "yes")]
+    run(scenario)
+
+
+def test_questions_pending_for_matches_run_id() -> None:
+    async def scenario() -> None:
+        async def send(_event) -> None:
+            pass
+        asked = [asyncio.create_task(questions.request_answer("Which?", run_id=r, broadcaster=send))
+                 for r in ("", "a", "b", "a")]
+        await settle()
+        assert questions.pending_for({"nope", ""}) is None and questions.pending_for(set()) is None
+        first, other = questions.pending_for({"a"}), questions.pending_for({"b"})
+        assert first and other and first != other
+        assert questions.pending_for({"a", "b"}) == first     # the oldest
+        assert questions.resolve_answer(first, "blue")
+        assert await asked[1] == "blue"
+        second = questions.pending_for({"a"})
+        assert second and second != first
+        for task in asked:
+            task.cancel()
+        await asyncio.gather(*asked)
+        assert questions.pending_for({"a", "b"}) is None and questions.pending_count() == 0
+    asyncio.run(scenario())
+
+
+# ---- idle and the end ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("what", ["confirm", "question"])
+def test_idle_clock_pauses_while_confirm_waits(what) -> None:
+    async def scenario(rig, s) -> None:
+        await with_task(rig)
+        rig.handles[0].done.set_result("ok")
+        await settle()
+        await s.on_reply_done()
+        assert s.state == "listening"     # so only the waiting request holds the clock
+        setattr(rig, what, confirm() if what == "confirm" else ("q1", "run-1"))
+        rig.now += 1000
+        await s.tick()
+        assert not s.ended
+        setattr(rig, what, None)
+        rig.now += 1000
+        await s.tick()     # the first to see it gone: the clock starts again here
+        assert not s.ended
+        rig.now += 119
+        await s.tick()
+        assert not s.ended
+        rig.now += 1
+        await s.tick()
+        assert s.ended
+    run(scenario)
+
+
+def test_end_leaves_task_running() -> None:
+    async def scenario(rig, s) -> None:
+        await ask(rig)
+        await s.end("user")
+        await settle()
+        assert not rig.calls("stop_all") and not rig.handles[0].done.done()
+        await s.on_turn(Turn("yes"))
+        assert not answers(rig) and rig.confirm is not None     # left to a click
+    run(scenario)
