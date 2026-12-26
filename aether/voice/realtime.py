@@ -199,8 +199,9 @@ class RealtimeSession:
     async def clear_audio(self) -> None:
         await self._send({"type": "input_audio_buffer.clear"})
 
-    async def request_response(self) -> None:
-        await self._send({"type": "response.create"})
+    async def request_response(self, event_id: str | None = None) -> None:
+        """``event_id`` comes back with the error if the request is refused."""
+        await self._send({"type": "response.create", **({"event_id": event_id} if event_id else {})})
 
     async def send_text(self, text: str) -> None:
         await self._send({"type": "conversation.item.create", "item": {

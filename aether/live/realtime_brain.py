@@ -25,8 +25,10 @@ log = logging.getLogger(__name__)
 APOLOGY = "Sorry, I couldn't answer that."
 NOT_RUN = "Not run: the user started talking first."
 CONNECTION_LOST = "The connection to the speech model closed."
+NOT_CONFIRMED = "The speech model did not accept the session settings."
+CONFIRM_SECONDS = 10.0     # how long the server has to accept the session settings
 
-# Error codes that do not end the session.
+# Error codes that are to be expected.
 _NOTHING_TO_CANCEL = "response_cancel_not_active"     # the response ended before our cancel came
 _STILL_RESPONDING = "conversation_already_has_active_response"     # our request came too early
 
@@ -41,6 +43,7 @@ class _Response:
     """One the server was asked for, as a part of ``reply``."""
 
     reply: _Reply
+    request_id: str
     id: str = ""     # known once the server has created it
     cancelled: bool = False
     calls: list[dict[str, Any]] = field(default_factory=list)     # its tool calls, as events
@@ -59,7 +62,8 @@ class RealtimeBrain:
 
     name = "realtime"
 
-    def __init__(self, config: RealtimeConfig, *, ws: Any = None) -> None:
+    def __init__(self, config: RealtimeConfig, *, ws: Any = None,
+                 confirm_seconds: float = CONFIRM_SECONDS) -> None:
         self.model = config.model
         self.destinations = [Destination("OpenAI", ("voice", "screen", "text"), False)]
         tools = [{"type": "function", "name": tool["name"], "description": tool["description"],
@@ -71,6 +75,8 @@ class RealtimeBrain:
         self._ws = ws
         self._sink: BrainSink | None = None
         self._closed = False
+        self._confirm_seconds = confirm_seconds
+        self._confirmed = asyncio.Event()     # the server accepted the session settings
         self._reports: set[asyncio.Task[None]] = set()     # calls to the sink under way
         self._work: set[asyncio.Task[None]] = set()        # tool calls and requests under way
 
@@ -81,6 +87,7 @@ class RealtimeBrain:
 
         self._reply = _Reply(open=False)     # the latest
         self._requests: deque[_Response] = deque()     # asked for, but not created yet
+        self._request_count = 0
         self._active: _Response | None = None          # being produced by the server
         self._refused: _Reply | None = None            # to ask for again after `_active`
         self._spoken: dict[str, _Spoken] = {}          # by item id
@@ -95,6 +102,7 @@ class RealtimeBrain:
             await self._session.close()
             return
         self._report(self._deliver_output())
+        self._report(self._expect_confirmation())
 
     async def close(self) -> None:
         # This may run in one of our own tasks. Tool calls are left to finish: cutting one off
@@ -197,8 +205,10 @@ class RealtimeBrain:
     async def _request(self, reply: _Reply) -> None:
         """Ask for a response, unless the reply has been cut."""
         if reply.open and not self._closed:
-            self._requests.append(_Response(reply))
-            await self._session.request_response()
+            self._request_count += 1
+            request_id = f"reply-{self._request_count}"
+            self._requests.append(_Response(reply, request_id))
+            await self._session.request_response(request_id)
 
     async def _cancel(self) -> None:
         """Cancel the response in progress, if there is one."""
@@ -223,6 +233,8 @@ class RealtimeBrain:
             return
         item_id = str(event.get("item_id") or "")
         match event.get("type"):
+            case "session.updated":
+                self._confirmed.set()
             case "input_audio_buffer.speech_started":
                 self._speech_started(item_id)
             case "input_audio_buffer.committed":
@@ -280,8 +292,7 @@ class RealtimeBrain:
             reply.open = False     # its calls may have been cut off halfway: they do not run
         elif status == "failed" and reply.open:
             log.warning("The speech model failed to answer: %s", ended.get("status_details"))
-            self._put(reply, lambda: self._sink.on_transcript("assistant", APOLOGY, True))
-            self._put(reply, self._sink.on_reply_done, last=True)
+            self._apologize(reply)
         elif response.calls:
             self._do(self._run_calls(reply, response.calls))
         elif reply.open:
@@ -292,13 +303,35 @@ class RealtimeBrain:
 
     def _error(self, error: dict[str, Any]) -> None:
         code, message = error.get("code"), str(error.get("message") or "The speech model failed.")
-        if code == _NOTHING_TO_CANCEL:
-            log.debug("Live cancel came too late: %s", message)
-        elif code == _STILL_RESPONDING and self._active and self._requests:
-            # The response that was cancelled for this one is not over yet.
-            self._refused = self._requests.popleft().reply
-        else:
+        if not self._confirmed.is_set():
+            # The settings may be what was refused, and without them no turn would ever end.
             self._report(self._sink.on_error(message))
+            return
+        expected = code in (_NOTHING_TO_CANCEL, _STILL_RESPONDING)
+        log.log(logging.DEBUG if expected else logging.WARNING,
+                "The speech model reported an error (%s): %s", code, message)
+        request = next((r for r in self._requests if r.request_id == error.get("event_id")), None)
+        if not request and code == _STILL_RESPONDING and self._requests:
+            request = self._requests[0]
+        if not request:
+            return
+        self._requests.remove(request)     # no response will be created for it
+        if code == _STILL_RESPONDING and self._active:
+            # The response that was cancelled for this one is not over yet.
+            self._refused = request.reply
+        elif request.reply.open:
+            self._apologize(request.reply)
+
+    def _apologize(self, reply: _Reply) -> None:
+        """End a reply that the model could not give."""
+        self._put(reply, lambda: self._sink.on_transcript("assistant", APOLOGY, True))
+        self._put(reply, self._sink.on_reply_done, last=True)
+
+    async def _expect_confirmation(self) -> None:
+        try:
+            await asyncio.wait_for(self._confirmed.wait(), self._confirm_seconds)
+        except TimeoutError:
+            await self._sink.on_error(NOT_CONFIRMED)
 
     def _disconnected(self) -> None:
         self._report(self._sink.on_error(CONNECTION_LOST))

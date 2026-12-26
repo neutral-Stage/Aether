@@ -69,8 +69,12 @@ class Server(FakeWS):
     def done(self, response: str, status: str = "completed", **fields) -> None:
         self.push("response.done", response={"id": response, "status": status, **fields})
 
-    def error(self, message: str, code: str | None = None) -> None:
-        self.push("error", error={"type": "invalid_request_error", "code": code, "message": message})
+    def error(self, message: str, code: str | None = None, event_id: str | None = None) -> None:
+        self.push("error", error={"type": "invalid_request_error", "code": code, "message": message,
+                                  "event_id": event_id})
+
+    def confirm(self) -> None:
+        self.push("session.updated", session={})
 
     def kinds(self) -> list[str]:
         """What was sent after the session update, items by their kind."""
@@ -99,10 +103,10 @@ class Sink(PipelineSink):
 
 
 class Rig:
-    def __init__(self) -> None:
+    def __init__(self, **options) -> None:
         self.server = Server()
         self.sink = Sink()
-        self.brain = RealtimeBrain(rt.RealtimeConfig(api_key="k", model="m-1"), ws=self.server)
+        self.brain = RealtimeBrain(rt.RealtimeConfig(api_key="k", model="m-1"), ws=self.server, **options)
 
     async def reply(self, response: str, **respond) -> None:
         """Ask for a reply that the server then begins."""
@@ -111,9 +115,11 @@ class Rig:
         await settle()
 
 
-def play(scenario) -> Rig:
+def play(scenario, *, confirmed: bool = True, **options) -> Rig:
     async def main() -> Rig:
-        rig = Rig()
+        rig = Rig(**options)
+        if confirmed:
+            rig.server.confirm()
         await rig.brain.start(rig.sink)
         try:
             await scenario(rig, rig.server)
@@ -579,18 +585,74 @@ def test_speech_during_a_tool_call_ends_the_reply_there() -> None:
 # ---- errors and closing -----------------------------------------------------------------------
 
 
-def test_error_event_reaches_sink() -> None:
+@pytest.mark.parametrize("code", ["invalid_value", "response_cancel_not_active"])
+def test_error_event_reaches_sink(code) -> None:
+    """Before the session is confirmed: its settings may be what was refused."""
     async def scenario(rig, server) -> None:
-        server.error("Session expired.", "session_expired")
+        server.push("session.created", session={})
+        server.error("Unknown turn detection.", code)
 
-    assert play(scenario).sink.log == [("error", "Session expired.")]
+    assert play(scenario, confirmed=False).sink.log == [("error", "Unknown turn detection.")]
 
 
-def test_cancel_that_came_too_late_is_harmless() -> None:
+def test_error_once_confirmed_is_logged_and_the_session_goes_on(caplog) -> None:
+    async def scenario(rig, server) -> None:
+        await rig.reply("r1")
+        server.error("Odd item.", "item_odd")
+        server.audio("r1", "a1", 1)
+        server.done("r1")
+        await settle()
+        server.started("u1")
+        server.committed("u1")
+
+    with caplog.at_level("WARNING"):
+        rig = play(scenario)
+    assert rig.sink.log == [("audio", MS, "a1"), ("done",), ("speech_start",), ("turn", False)]
+    assert "item_odd" in caplog.text and "Odd item." in caplog.text
+
+
+def test_expected_errors_are_not_warned_about(caplog) -> None:
     async def scenario(rig, server) -> None:
         server.error("Cancellation failed: no active response found", "response_cancel_not_active")
 
-    assert not play(scenario).sink.log
+    with caplog.at_level("WARNING"):
+        assert not play(scenario).sink.log
+    assert not caplog.records
+
+
+def test_refused_request_ends_its_reply_and_the_next_one_works() -> None:
+    async def scenario(rig, server) -> None:
+        await rig.brain.respond()
+        server.error("Too many requests.", "rate_limited", event_id=server.sent[-1]["event_id"])
+        await settle()
+        assert [entry[0] for entry in rig.sink.log] == ["transcript", "done"]
+        await rig.reply("r2")
+        server.audio("r2", "a2", 1)
+        server.done("r2")
+
+    assert play(scenario).sink.log[2:] == [("audio", MS, "a2"), ("done",)]
+
+
+def test_session_never_confirmed_is_an_error() -> None:
+    async def scenario(rig, server) -> None:
+        await until(lambda: rig.sink.log)
+
+    rig = play(scenario, confirmed=False, confirm_seconds=0.01)
+    assert rig.sink.log == [("error", "The speech model did not accept the session settings.")]
+
+    async def wait(rig, server) -> None:
+        await settle()
+
+    assert not play(wait, confirm_seconds=0.02).sink.log
+
+
+def test_close_while_waiting_to_be_confirmed() -> None:
+    async def scenario(rig, server) -> None:
+        await rig.brain.close()
+        await settle()
+
+    rig = play(scenario, confirmed=False, confirm_seconds=0.01)
+    assert not rig.sink.log and not rig.server.kinds()
 
 
 def test_request_refused_while_the_old_response_ends_is_sent_again() -> None:
@@ -656,7 +718,7 @@ def test_close_from_inside_any_report(method) -> None:
         setattr(rig.sink, method, close)
         {"on_speech_start": lambda: server.started("u1"),
          "on_audio": lambda: server.audio("r1", "a1"),
-         "on_error": lambda: server.error("Broken.")}[method]()
+         "on_error": server.hang_up}[method]()
         await until(lambda: closed)
 
     closed: list = []
@@ -691,6 +753,7 @@ def converse(scenario) -> tuple[live.Rig, Server]:
     async def main() -> tuple[live.Rig, Server]:
         rig, server = live.Rig(), Server()
         rig.session.brain = RealtimeBrain(rt.RealtimeConfig(api_key="k"), ws=server)
+        server.confirm()
         await rig.session.start("menu")
         await scenario(rig, server)
         await settle()
