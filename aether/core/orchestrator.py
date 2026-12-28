@@ -243,6 +243,8 @@ class Agent:
     _guiding: str | None = None
     # Completes the trace of a batch that began while the reply streamed (_early_executor).
     _batch_record: Callable[[dict, str], None] | None = None
+    # The call that is being dispatched: step, tool and description. For ``_announce``.
+    _current_call: tuple[int, str, str] | None = None
 
     def __init__(
         self,
@@ -359,6 +361,8 @@ class Agent:
             browser_attach_mode=config.browser_attach_mode,
             browser_cdp_url=config.browser_cdp_url,
             mode=self.mode,
+            announce=self._announce,
+            notify=self._notify_companion,
         )
         self.ctx.locate = self._locate
 
@@ -451,6 +455,33 @@ class Agent:
         except Exception:  # noqa: BLE001 — the step log must never break a run
             log.debug("emit failed", exc_info=True)
 
+    def _announce(self, target: dict | None) -> None:
+        """``ctx.announce``: the current call is about to act there. From a tool's thread."""
+        if self._current_call is not None:
+            step, name, desc = self._current_call
+            self._emit({"type": "action_target", "step": step, "tool": name,
+                        "description": desc, "target": target})
+
+    def _notify_companion(self, state: str, label: str) -> None:
+        """``ctx.notify``: a Background run waits for the user, or borrows from them."""
+        self._emit({"type": "companion_notice", "state": state, "label": label})
+
+    async def _announce_would(self, name: str, args: dict, desc: str, *, step: int) -> None:
+        """Tell where a call of a dry run would act, when that can be told without acting."""
+        from ..tools import targeting_tools
+
+        if self.emit is None:
+            return
+        try:
+            place = await asyncio.to_thread(targeting_tools.would_target, name, args, self.ctx)
+            target = None if place is None else dict(zip("xywh", map(float, place)))
+        except Exception:  # noqa: BLE001 - it is not known where, and that is fine
+            log.debug("no place known for %s", name, exc_info=True)
+            return
+        if target is not None:
+            self._emit({"type": "action_target", "step": step, "tool": name,
+                        "description": desc, "target": target, "would": True})
+
     def _stopped(self) -> bool:
         """Whether a STOP hit this run. That lasts: once a hung run has been given up on, the
         flag is lifted for others, and this run must not go on when its tool returns."""
@@ -476,6 +507,7 @@ class Agent:
         borrower = await asyncio.to_thread(executor_fx.new_borrower, float(
             self.cfg.get("agent", "background_wait_s", default=20)))
         over = self._over
+        borrower.notify = self.ctx.notify
         borrower.check_stop = lambda: self._check_stop(over)
         return borrower
 
@@ -508,8 +540,8 @@ class Agent:
         impact = self.policy.impact_of(spec, args, self._focus_for(name, args))
         return mode_ctl.is_acting_call(name, impact, args)
 
-    def _mode_gate(self, name: str, spec: ToolSpec, args: dict, desc: str, *,
-                   step: int, rid: str) -> CallOutcome | None:
+    async def _mode_gate(self, name: str, spec: ToolSpec, args: dict, desc: str, *,
+                         step: int, rid: str) -> CallOutcome | None:
         """What an acting call gives in Dry-run and Guide, where it does not happen; None when
         the call may go on. Asks nothing and leaves the grants alone. In Dry-run it notes the call:
         nothing else keeps it."""
@@ -528,6 +560,7 @@ class Agent:
                               extra={"would_ask": would_ask})
             self._emit({"type": "would_action", "step": step, "tool": name,
                         "description": desc, "detail": logged, "would_ask": would_ask})
+            await self._announce_would(name, args, desc, step=step)
             text = DRY_RESULT.format(desc=desc) + (DRY_WOULD_ASK if would_ask else "")
         else:
             text = GUIDE_RESULT
@@ -636,7 +669,7 @@ class Agent:
         if name == "start_guide":
             return await self._start_guide(args, step=step)
         if name == "make_tool" and spec:
-            gated = self._mode_gate(name, spec, args, desc, step=step, rid=rid)
+            gated = await self._mode_gate(name, spec, args, desc, step=step, rid=rid)
             if gated is not None:
                 return gated
             return await self._make_tool(spec, args, step=step, rid=rid)
@@ -660,7 +693,7 @@ class Agent:
         focus = self._focus_for(name, args)
         ro2 = bool(spec and self.policy.is_rule_of_two_risk(spec, args, untrusted, focus))
         if spec:
-            gated = self._mode_gate(name, spec, args, desc, step=step, rid=rid)
+            gated = await self._mode_gate(name, spec, args, desc, step=step, rid=rid)
             if gated is not None:
                 return gated
         # Ask once per identical payload per run, or not at all when the user
@@ -756,6 +789,7 @@ class Agent:
         tool_start = time.time()
         self.ctx.pending_images = []
         self._mark_first_action()
+        self._current_call = (step, name, desc)
         self._tool_began = True
         if name.startswith("my_") and self.toolsmith.enabled:
             observation = await self._run_my_tool(name, args, step=step, rid=rid)
@@ -1686,6 +1720,7 @@ class Agent:
         # these a focus surface (and a granted confirmation) leaked into the
         # next goal — neither reset nor seed was called anywhere before now.
         self._ro2_grants.clear()
+        self._current_call = None
         self.would_steps = []
         self._guiding = None
         self.redacted_count = 0

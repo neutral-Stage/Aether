@@ -619,7 +619,7 @@ def test_background_run_has_a_borrower_for_the_front_app(agent_in, mac) -> None:
     _one_key(agent)
     first = agent.had[0]
     assert isinstance(first, ex.Borrower) and first.working_app == SAFARI
-    assert first._wait_s == 7 and first.notify is None
+    assert first._wait_s == 7 and first.notify == agent.ctx.notify
     mac.front = {"name": "Aether", "pid": 9, "bundle": "dev.aether.macos"}
     _one_key(agent)
     assert agent.had[1] is not first and agent.had[1].working_app is None

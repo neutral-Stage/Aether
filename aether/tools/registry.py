@@ -66,12 +66,52 @@ class AgentContext:
     # index of one app is never used in another.
     elements_app: dict | None = None
     marks_app: dict | None = None
+    # Set by the agent loop, for the companion on screen. ``announce``: a call is about to act at
+    # this target ({"x", "y", "w", "h"}, or None). ``notify``: (state, label) of a Background run
+    # that waits for the user or borrows from them.
+    announce: Callable[[dict | None], None] | None = None
+    notify: Callable[[str, str], None] | None = None
 
 
 def _set_next_settle(ctx: Any, seconds: float | None) -> None:
     # A context that cannot take attributes just gets the tool's own pause.
     with contextlib.suppress(AttributeError):
         ctx.next_settle = seconds
+
+
+def announce(ctx: Any, x: float | None = None, y: float | None = None,
+             w: float = 0.0, h: float = 0.0) -> None:
+    """Say where a handler is about to act: ``x``, ``y`` is the centre, in global screen points.
+    For right before the action (before a borrow), with what the handler knows anyway. Does
+    nothing on a context without the hook, and never raises or waits."""
+    with contextlib.suppress(Exception):
+        hook = getattr(ctx, "announce", None)
+        if hook is not None:
+            hook(None if x is None or y is None else {
+                "x": float(x), "y": float(y), "w": float(w), "h": float(h)})
+
+
+def element_frame(elements: list | None, index: Any) -> tuple[float, float, float, float] | None:
+    """(centre x, centre y, w, h) of the element with this index, as ``announce`` takes it."""
+    for el in elements or []:
+        if el.get("idx") == int(index):
+            return (el["x"] + el["w"] / 2.0, el["y"] + el["h"] / 2.0, el["w"], el["h"])
+    return None
+
+
+def pressable_elements(ctx: Any) -> list:
+    """The elements that an index means when it is pressed (``ax_actions.press_element``): those
+    of the latest read, which can be newer than ``ctx.elements``."""
+    return getattr(getattr(ctx, "world", None), "elements", None) \
+        or getattr(ctx, "elements", None) or []
+
+
+def announce_element(ctx: Any, elements: list | None, index: Any) -> None:
+    """``announce`` for one of ``elements``. Nothing when it is not among them."""
+    with contextlib.suppress(Exception):
+        frame = element_frame(elements, index)
+        if frame is not None:
+            announce(ctx, *frame)
 
 
 def mode_of(ctx: Any) -> str:
@@ -342,12 +382,17 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
         return background.click(args, ctx)
     if app:
         _set_next_settle(ctx, 0.0)  # AX works without the screen settling
-        return _background_click(app, args)
+        return _background_click(app, args, ctx)
     if idx is not None and ax_actions.can_press(int(idx)) and not args.get("double"):
         if args.get("button", "left") == "left":
             _set_next_settle(ctx, 0.0)
+            announce_element(ctx, pressable_elements(ctx), idx)
             return ax_actions.press_element(int(idx))
     x, y = _resolve_click_target(args, ctx)
+    if idx is None:
+        announce(ctx, x, y)
+    else:
+        announce_element(ctx, ctx.elements, idx)
     count = 2 if args.get("double") else 1
     if count == 1 and args.get("button", "left") == "left":
         # The Swift effector only does a plain left click at a point, so it
@@ -361,7 +406,7 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
     return f"Clicked at ({int(x)}, {int(y)})."
 
 
-def _background_click(app: str, args: dict) -> str:
+def _background_click(app: str, args: dict, ctx: Any = None) -> str:
     """AX-first background click; guarded focus-juggle fallback for x,y."""
     idx = args.get("element_index")
     if idx is not None:
@@ -382,6 +427,7 @@ def _background_click(app: str, args: dict) -> str:
         return (f"ERROR: background AXPress failed ({fallback_reason}) and no x,y "
                 f"for focus-switch fallback.")
     x, y = float(args["x"]), float(args["y"])
+    announce(ctx, x, y)
     try:
         executor.focused_action(
             info["pid"],

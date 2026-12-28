@@ -152,9 +152,11 @@ def label_of(el: ax.Element) -> str:
 
 def click_element(query: str, role: str | None = None, app: str | None = None,
                   double: bool = False, button: str = "left", *, ctx: Any = None) -> str:
-    """``ctx``: that of the run, whose borrower does the real click in Background."""
+    """``ctx``: that of the run, whose borrower does the real click in Background, and which is
+    told where the click goes."""
     from . import ax_actions, executor
     from . import input as kbd
+    from ..tools.registry import announce
 
     match, candidates, app_name = find(query, role, app)
     if match is None:
@@ -172,13 +174,14 @@ def click_element(query: str, role: str | None = None, app: str | None = None,
         if match.ambiguous else ""
     if not el.enabled:
         return f"ERROR: {what} is disabled right now."
+    cx, cy = el.center
+    announce(ctx, cx, cy, el.w, el.h)
     if button == "left" and not double and match.handle is not None:
         try:
             ax_actions.press_handle(match.handle, label=what)
             return f"Clicked {what} via AXPress.{note}"
         except Exception:  # noqa: BLE001 — fall back to a real click
             pass
-    cx, cy = el.center
     count = 2 if double else 1
     if executor.acting_borrower(ctx) is not None:
         # The click is for the app that the element was found in.

@@ -58,6 +58,12 @@ def attach_image(ctx: "AgentContext", path: str) -> str:
     return model_path
 
 
+def _announce(ctx: "AgentContext", x: float, y: float, w: float, h: float) -> None:
+    from .registry import announce
+
+    announce(ctx, x, y, w, h)
+
+
 def _click_point(x: float, y: float, args: dict, ctx: "AgentContext") -> None:
     executor.borrow(ctx, lambda: kbd.click(x, y, button=str(args.get("button") or "left"),
                                            count=2 if args.get("double") else 1))
@@ -132,6 +138,7 @@ def _click_text(text: str, args: dict, ctx: "AgentContext") -> str:
         return "ERROR: could not map the OCR box to screen points."
     r = pts[0]
     cx, cy = r.x + r.w / 2.0, r.y + r.h / 2.0
+    _announce(ctx, cx, cy, r.w, r.h)
     _click_point(cx, cy, args, ctx)
     more = (f" {len(hits)} matches on screen; pass occurrence=2… for the others."
             if len(hits) > 1 else "")
@@ -263,8 +270,8 @@ def _h_mark_screen(args: dict, ctx: "AgentContext") -> str:
     if not marks:
         return ("ERROR: found nothing to mark on this display. Use screenshot and "
                 "click(x, y, space='image') as the last resort.")
-    ctx.marks = {m.n: {"x": m.center[0], "y": m.center[1], "label": m.label, "kind": m.kind}
-                 for m in marks}
+    ctx.marks = {m.n: {"x": m.center[0], "y": m.center[1], "w": m.w, "h": m.h,
+                       "label": m.label, "kind": m.kind} for m in marks}
     try:
         img = draw_marks(cap, marks, model_edge())
         ctx.pending_images.append(img)
@@ -287,6 +294,7 @@ def _h_click_mark(args: dict, ctx: "AgentContext") -> str:
         return f"ERROR: no mark {n}. Call mark_screen first."
     if executor.acting_borrower(ctx) is not None:
         background.check_source(ctx.marks_app, background.target_app({}, ctx))
+    _announce(ctx, m["x"], m["y"], m.get("w") or 0.0, m.get("h") or 0.0)
     _click_point(float(m["x"]), float(m["y"]), args, ctx)
     return f"Clicked mark {n} '{str(m.get('label', ''))[:60]}' at ({int(m['x'])}, {int(m['y'])})."
 
@@ -314,6 +322,8 @@ def _click_described(desc: str, args: dict, ctx: "AgentContext") -> str:
         refusal = targeting.sensitivity_guard(desc, label, "click_described", "description")
         if refusal:
             return refusal
+    el = getattr(found, "element", None)      # its centre is the point
+    _announce(ctx, found.x, found.y, getattr(el, "w", 0.0), getattr(el, "h", 0.0))
     _click_point(found.x, found.y, args, ctx)
     by = "the local grounder" if found.source == "grounder" else "the vision model"
     on = f" on '{label[:60]}'" if label else ""
@@ -397,6 +407,36 @@ def resolve_point_target(args: dict, ctx: "AgentContext") -> tuple[float, float,
             x, y = float(args["x"]), float(args["y"])
         return (x, y, 0.0, 0.0, label)
     raise ValueError("point_at needs name, element_index, description, or x and y")
+
+
+def would_target(name: str, args: dict, ctx: "AgentContext",
+                 ) -> tuple[float, float, float, float] | None:
+    """Where a call that a dry run holds back would act, as ``registry.announce`` takes it. Reads
+    the accessibility tree at most: no screenshot, no text recognition and no model. None or an
+    error when that does not tell."""
+    from .registry import element_frame, pressable_elements
+
+    keys: tuple[str, ...] = ("element_index", "x", "y")
+    if name == "click_mark":
+        mark = ctx.marks[int(args["mark"])]
+        return mark["x"], mark["y"], mark.get("w") or 0.0, mark.get("h") or 0.0
+    if name == "click_element":
+        keys = ("name", "role", "app")
+    elif name == "click":
+        if args.get("element_index") is not None:
+            # In a dry run the elements of another app are not kept.
+            return None if args.get("app") else element_frame(
+                pressable_elements(ctx), args["element_index"])
+        keys = ("x", "y", "space")
+    elif name == "drag":
+        args = {"element_index": args.get("from_index"), "x": args.get("from_x"),
+                "y": args.get("from_y")}
+    elif name not in ("scroll", "hover"):
+        return None
+    # Only these: a description would be looked up by a model.
+    x, y, w, h, _label = resolve_point_target(
+        {key: args[key] for key in keys if args.get(key) is not None}, ctx)
+    return x, y, w, h
 
 
 def specs() -> list["ToolSpec"]:

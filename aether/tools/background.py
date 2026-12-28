@@ -163,6 +163,8 @@ def click(args: dict, ctx: "AgentContext") -> str:
             return (f"ERROR: element [{index}] is now '{current[:60]}', not '{label}'. The "
                     f"screen changed or the index is wrong. Use click_element(name='{label}') "
                     "or call get_app_context again.")
+        x, y = el["x"] + el["w"] / 2.0, el["y"] + el["h"] / 2.0
+        registry.announce(ctx, x, y, el["w"], el["h"])
         if plain and handle is not None:
             try:
                 res = ax_actions.press_handle(handle, label=f"[{index}] in {app['name']}")
@@ -170,10 +172,10 @@ def click(args: dict, ctx: "AgentContext") -> str:
                 return res
             except RuntimeError:
                 pass        # a real click then
-        x, y = el["x"] + el["w"] / 2.0, el["y"] + el["h"] / 2.0
     elif "x" in args and "y" in args:
         check_point(app)
         x, y = float(args["x"]), float(args["y"])
+        registry.announce(ctx, x, y)
     else:
         raise ValueError("click needs element_index or (x, y).")
 
@@ -192,7 +194,7 @@ def click(args: dict, ctx: "AgentContext") -> str:
 def type_text(args: dict, ctx: "AgentContext") -> str:
     """Into an element by index through accessibility, else with the real keyboard."""
     from ..effectors import clipboard
-    from . import desktop_tools
+    from . import desktop_tools, registry
 
     text = str(args["text"])
     if args.get("element_index") is not None:
@@ -202,6 +204,7 @@ def type_text(args: dict, ctx: "AgentContext") -> str:
         if handle is None:
             return (f"ERROR: no element [{index}] cached for '{app['name']}'. "
                     "Call get_app_context first.")
+        registry.announce_element(ctx, ctx.elements, index)
         return ax_actions.set_value_handle(handle, text, label=f"[{index}] in {app['name']}")
     if str(args.get("app") or "").strip():
         return "ERROR: typing into a background app needs element_index (AXSetValue)."

@@ -39,6 +39,18 @@ def _point(args: dict, ctx: "AgentContext", prefix: str = "") -> tuple[float, fl
     return None
 
 
+def _announce(point: tuple[float, float], args: dict, ctx: "AgentContext",
+              prefix: str = "") -> None:
+    """Announce a point that ``_point`` gave, with its element's size when it is one."""
+    from . import registry
+
+    idx = args.get(f"{prefix}index", args.get("element_index") if not prefix else None)
+    if idx is not None:
+        registry.announce_element(ctx, ctx.elements, idx)
+    else:
+        registry.announce(ctx, *point)
+
+
 def _h_scroll(args: dict, ctx: "AgentContext") -> str:
     direction = str(args.get("direction", "down")).lower()
     amount = max(1, min(int(args.get("amount") or 5), 50))
@@ -50,6 +62,7 @@ def _h_scroll(args: dict, ctx: "AgentContext") -> str:
     if in_background:
         background.check_aim(args, ctx)
     pt = _point(args, ctx)
+    known = pt is not None
 
     def aim_at_window() -> None:
         nonlocal pt
@@ -60,10 +73,14 @@ def _h_scroll(args: dict, ctx: "AgentContext") -> str:
     def scroll() -> None:
         if in_background:       # only now is the right window in front
             aim_at_window()
+            if pt and not known:
+                _announce(pt, args, ctx)
         kbd.scroll(dx=dx, dy=dy, x=pt[0] if pt else None, y=pt[1] if pt else None)
 
     if not in_background:
         aim_at_window()
+    if pt:
+        _announce(pt, args, ctx)
     executor.borrow(ctx, scroll)
     where = f" at ({int(pt[0])},{int(pt[1])})" if pt else ""
     return f"Scrolled {direction} {amount} lines{where}. Call get_screen_context to see the result."
@@ -77,6 +94,7 @@ def _h_drag(args: dict, ctx: "AgentContext") -> str:
     if start is None or end is None:
         return "ERROR: drag needs from_index or from_x/from_y, and to_index or to_x/to_y."
     duration = max(0.1, min(float(args.get("duration") or 0.5), 3.0))
+    _announce(start, args, ctx, "from_")
     executor.borrow(ctx, lambda: kbd.drag(start[0], start[1], end[0], end[1],
                                           duration=duration))
     return (f"Dragged ({int(start[0])},{int(start[1])}) → ({int(end[0])},{int(end[1])}).")
@@ -88,6 +106,7 @@ def _h_hover(args: dict, ctx: "AgentContext") -> str:
     pt = _point(args, ctx)
     if pt is None:
         return "ERROR: hover needs element_index or x, y."
+    _announce(pt, args, ctx)
     executor.borrow(ctx, lambda: kbd.hover(pt[0], pt[1]), restore_pointer=False)
     time.sleep(max(0.2, min(float(args.get("seconds") or 0.8), 5.0)))
     return f"Hovering at ({int(pt[0])},{int(pt[1])})."
