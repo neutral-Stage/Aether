@@ -394,7 +394,7 @@ def test_a_live_turn_runs_an_instant_command(world, instant_tools) -> None:
 
 
 @pytest.mark.parametrize("text", ["click", "press return", "type hello", "what app is this",
-                                  "volume 30"])
+                                  "volume 30", "press control c", "undo?"])
 def test_what_is_not_instant_in_live_goes_to_the_brain(world, instant_tools, text) -> None:
     world.consent()
     with world.connect() as ws:
@@ -437,8 +437,9 @@ def test_a_command_that_fails_part_way_is_not_done_again(world, instant_tools) -
 
 def test_a_command_that_breaks_after_acting_is_not_done_again(
         world, instant_tools, monkeypatch) -> None:
-    def broken(*_a, **_kw) -> None:
-        raise OSError("disk full")
+    def broken(_self, event: str, **_kw) -> None:
+        if event == "action":
+            raise OSError("disk full")
     monkeypatch.setattr(FakeAudit, "record", broken)
     world.consent()
     with world.connect() as ws:

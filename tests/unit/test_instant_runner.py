@@ -1,16 +1,18 @@
 """InstantRunner: what runs, with which arguments, and what falls through to the model."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from aether.core import fast_router
 from aether.core import stop as stop_ctl
 from aether.core.audit_log import AuditLog
-from aether.core.config import Config
+from aether.core.config import Config, load_config
 from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy, PolicyConfig
 from sidecar import instant_api
@@ -340,16 +342,47 @@ def test_an_error_while_another_command_runs_falls_through(world: World, monkeyp
 
 def test_an_error_after_an_action_does_not_fall_through(world: World, monkeypatch) -> None:
     """None would have the caller scroll once more."""
-    monkeypatch.setattr(world.audit, "record", broken)
+    monkeypatch.setattr(world.audit, "record",
+                        lambda event, **kw: broken() if event == "action" else None)
     with pytest.raises(RuntimeError):
         world.run("scroll down 2 pages")
     assert world.tools == ["scroll"] and not instant_api.executing()
 
 
+def test_a_command_that_cannot_be_recorded_falls_through(world: World, monkeypatch) -> None:
+    monkeypatch.setattr(world.audit, "record", broken)
+    assert world.run("scroll down") is None
+    assert world.registry.calls == [] and not instant_api.executing()
+
+
+@pytest.mark.parametrize("source", ["run", "live"])
+def test_what_was_said_is_recorded_before_anything_runs(world: World, source) -> None:
+    seen: list[list[str]] = []
+    world.registry.on_dispatch = lambda: seen.append([e for e, _ in world.audit.records])
+    world.run("  Scroll down 2 pages, please ", source=source)
+    assert seen[0] == ["instant_command"]
+    (_, said), *actions = world.audit.records
+    assert said["summary"] == "Scroll down 2 pages, please"
+    assert said["extra"] == {"instant": True, "source": source}
+    assert [event for event, _ in world.audit.records[1:]] == ["action", "action"]
+    assert said["run_id"] and {f["run_id"] for _, f in actions} == {said["run_id"]}
+
+
+def test_only_a_command_that_is_carried_out_is_recorded(world: World) -> None:
+    world.run("write a poem")
+    world.busy = True
+    world.run("scroll down")
+    assert world.audit.records == []
+    world.busy = False
+    world.run("what app is this", run_id="r2")      # answered with no tool
+    assert [(e, f["run_id"]) for e, f in world.audit.records] == [("instant_command", "r2")]
+
+
 def test_audit_and_metrics(world: World) -> None:
     world.run("scroll down 2 pages", run_id="r1")
-    assert [event for event, _ in world.audit.records] == ["action", "action"]
-    fields = world.audit.records[0][1]
+    assert [event for event, _ in world.audit.records] == ["instant_command", "action", "action"]
+    assert world.audit.records[0][1]["run_id"] == "r1"
+    fields = world.audit.records[1][1]
     assert fields == {"run_id": "r1", "tool": "scroll", "tool_args": scroll("down", 30)[1],
                       "summary": "ok", "extra": {"instant": True}}
     snap = world.metrics.snapshot()
@@ -403,7 +436,7 @@ def test_two_commands_do_not_interleave(world: World) -> None:
 def config(monkeypatch: pytest.MonkeyPatch, use_instant_runner) -> dict:  # noqa: ANN001
     use_instant_runner()
     raw = {"agent": {}, "audit": {"enabled": False}}
-    monkeypatch.setattr(instant_api, "load_config",
+    monkeypatch.setattr(instant_api, "_config",
                         lambda: Config(raw={k: dict(v) for k, v in raw.items()}))
     monkeypatch.setattr(instant_api, "_hooks", None)
     monkeypatch.setattr(instant_api, "_built", None)
@@ -443,4 +476,60 @@ def test_audit_goes_to_the_current_log(config: dict, tmp_path, monkeypatch) -> N
     monkeypatch.setattr(runner, "_registry", FakeRegistry())
     log = AuditLog.configure(path=tmp_path / "audit.jsonl", enabled=True, hmac_key=b"k")
     assert runner.try_run("press escape") is not None
-    assert [e["tool"] for e in log.recent(5)] == ["press_key"]
+    assert [e.get("tool") for e in log.recent(5)] == ["press_key", None]
+
+
+# ---- the config file ------------------------------------------------------------------------
+
+@pytest.fixture
+def config_file(monkeypatch: pytest.MonkeyPatch, tmp_path, use_instant_runner):  # noqa: ANN001, ANN201
+    """The real loading, from a file of its own: (the file, the loads so far)."""
+    use_instant_runner()
+    path = tmp_path / "config.yaml"
+    path.write_text("agent: {fast_router: true}\n")
+    monkeypatch.setenv("AETHER_CONFIG_PATH", str(path))
+    loads: list[int] = []
+
+    def counted() -> Config:
+        loads.append(1)
+        return load_config()
+    monkeypatch.setattr(instant_api, "load_config", counted)
+    monkeypatch.setattr(instant_api, "_loaded", None)
+    monkeypatch.setattr(instant_api, "_hooks", None)
+    monkeypatch.setattr(instant_api, "_built", None)
+    instant_api.configure(busy=lambda: False, clear_stop=lambda: None)
+    return path, loads
+
+
+def test_an_unchanged_config_file_is_loaded_once(config_file) -> None:  # noqa: ANN001
+    _path, loads = config_file
+    first = instant_api.runner()
+    assert first is not None and instant_api.runner() is first
+    assert len(loads) == 1
+
+
+def test_a_changed_config_file_counts_at_once(config_file, monkeypatch) -> None:  # noqa: ANN001
+    path, loads = config_file
+    assert instant_api.runner() is not None
+    before = path.stat()
+    path.write_text("agent: {fast_router: false}\n")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1))
+    assert instant_api.runner() is None and len(loads) == 2
+    other = path.with_name("other.yaml")
+    other.write_text("agent: {fast_router: true}\n")
+    os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns + 1))
+    monkeypatch.setenv("AETHER_CONFIG_PATH", str(other))
+    assert instant_api.runner() is not None and len(loads) == 3
+
+
+def test_a_missing_or_broken_config_file_behaves_as_before(config_file) -> None:  # noqa: ANN001
+    path, loads = config_file
+    path.unlink()
+    assert instant_api.runner() is not None and instant_api.runner() is not None
+    assert len(loads) == 2                  # nothing to compare: looked at each time
+    path.write_text("agent: [")
+    for _ in range(2):
+        with pytest.raises(yaml.YAMLError):
+            instant_api.runner()
+    path.write_text("agent: {fast_router: false}\n")
+    assert instant_api.runner() is None

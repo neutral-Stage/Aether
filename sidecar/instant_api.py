@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -18,7 +19,7 @@ from typing import Any, TypeVar
 from aether.core import fast_router, instant
 from aether.core import stop as stop_ctl
 from aether.core.audit_log import AuditLog
-from aether.core.config import Config, load_config
+from aether.core.config import Config, config_path, load_config
 from aether.core.focus import FocusTracker
 from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy
@@ -92,9 +93,11 @@ class InstantRunner:
         """Run ``text`` if it is an instant command. Blocks; call it in a thread.
 
         None means that the normal path has to take it: nothing was done. It raises only once an action was begun:
-        do not run the text again then. ``run_id`` is for the audit log.
+        do not run the text again then. ``run_id`` is for the audit log, which gets one of its own
+        without it.
         """
         started = time.perf_counter()
+        run_id = run_id or f"instant-{uuid.uuid4().hex[:8]}"
         generation = stop_ctl.generation()     # a STOP from here on is meant for this command
         text = (text or "").strip()
         if not text or len(text) > _MAX_CHARS:
@@ -109,7 +112,8 @@ class InstantRunner:
                 return None
             _executing.set()
             try:
-                if not self._deciding(self._may_start, generation):
+                if not (self._deciding(self._may_start, generation)
+                        and self._deciding(self._record_said, text, source, run_id)):
                     return None
                 return self._run(*plan, generation, started, run_id)
             finally:
@@ -144,6 +148,12 @@ class InstantRunner:
         if stop_ctl.is_set() and stop_ctl.generation() == generation:
             self._clear_stop()                 # left over from before, as when a run starts
             return not stop_ctl.is_set() or stop_ctl.generation() != generation
+        return True
+
+    def _record_said(self, text: str, source: str, run_id: str) -> bool:
+        """What was said, for the audit log, as a run records its goal when it starts."""
+        self._audit.record("instant_command", run_id=run_id, summary=text[:500],
+                           extra={"instant": True, "source": source})
         return True
 
     def _match(self, text: str, source: str) -> _Command | None:
@@ -185,7 +195,7 @@ class InstantRunner:
         return [(name, {**args, **at}) for name, args in command.actions]
 
     def _run(self, command: _Command, actions: list[tuple[str, dict]], generation: int,
-             started: float, run_id: str | None) -> InstantResult | None:
+             started: float, run_id: str) -> InstantResult | None:
         done: list[str] = []
         observation = command.answer
 
@@ -257,13 +267,31 @@ def configure(*, busy: Callable[[], bool], clear_stop: Callable[[], None]) -> No
     _hooks, _built = _Hooks(busy, clear_stop), None
 
 
+_loaded: tuple[tuple, Config] | None = None      # with the state of the file it came from
+
+
+def _config() -> Config:
+    """``load_config()``, but the file is only read again once it has changed."""
+    global _loaded
+    path = config_path()
+    try:
+        stat = path.stat()     # before reading, so that a change meanwhile is seen next time
+    except OSError:
+        return load_config()
+    state = (path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    if _loaded is None or _loaded[0] != state:
+        _loaded = (state, load_config())
+    return _loaded[1]
+
+
 def runner() -> InstantRunner | None:
-    """The warm runner; None when ``agent.fast_router`` is off. Reads the config file, so that
-    careful mode or a capability switched off counts at once, as it does for an agent run."""
+    """The warm runner; None when ``agent.fast_router`` is off. Looks at the config file each time,
+    so that careful mode or a capability switched off counts at once, as it does for an agent
+    run."""
     global _built
     if _hooks is None:
         return None
-    cfg = load_config()
+    cfg = _config()
     if not bool(cfg.get("agent", "fast_router", default=True)):
         return None
     with _build_lock:

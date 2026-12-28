@@ -1170,19 +1170,26 @@ def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None
     return state, instant
 
 
-async def _keep_instant_turn(state: RunState, session_id: str) -> None:
-    """Add the command to its conversation, so that a follow-up there knows of it."""
+async def _keep_instant_turn(state: RunState, session_id: str | None) -> str | None:
+    """Add the command to its conversation, so that a follow-up there knows of it. Without a
+    ``session_id`` it is the first message of a new one. Returns the id."""
     try:
+        if session_id is None:
+            session_id = await asyncio.to_thread(session_store.create_session, state.goal)
         await asyncio.to_thread(session_store.add_turn, session_id, state.run_id, state.goal,
                                 state.result, status=state.status)
     except Exception:  # noqa: BLE001 — the command has run
         log.warning("could not save turn to session %s", session_id, exc_info=True)
+    return session_id
 
 
-async def _broadcast_instant(state: RunState, instant: instant_api.InstantResult) -> None:
+async def _broadcast_instant(state: RunState, instant: instant_api.InstantResult,
+                             session_id: str | None) -> None:
     """The events of a run. The app speaks the result, so that of a silent command is empty; the
     label in ``world`` is what its HUD goes on showing."""
     about = {"run_id": state.run_id, "instant": True, "label": instant.label}
+    if session_id:
+        about["session_id"] = session_id
     await _broadcast({"type": "run_start", "goal": state.goal, **about})
     await _broadcast({"type": "hud", **state.last_hud})
     await _broadcast({"type": "done", "result": instant.result,
@@ -1727,6 +1734,10 @@ async def run_agent(
     if not goal:
         raise HTTPException(400, "goal is required")
 
+    session_id = (body.session_id or "").strip() or None
+    if session_id and not await asyncio.to_thread(session_store.exists, session_id):
+        raise HTTPException(404, "Unknown session")
+
     streams = body.stream or "text/event-stream" in request.headers.get("accept", "")
 
     # Instant commands have their own limit; over it, the request is a run like any other.
@@ -1738,13 +1749,14 @@ async def run_agent(
         state, instant = ran
         _run_registry.register(state)
         _persist_run(state)
-        session_id = (body.session_id or "").strip() or None
-        if session_id:
-            await _keep_instant_turn(state, session_id)
+        # A silent command starts no conversation, nor does one that a STOP ended.
+        if session_id or not (instant.silent or instant.stopped):
+            session_id = await _keep_instant_turn(state, session_id)
         if streams:
-            return StreamingResponse(_sse_stream(lambda _queue: _broadcast_instant(state, instant)),
-                                     media_type="text/event-stream")
-        await _broadcast_instant(state, instant)
+            return StreamingResponse(
+                _sse_stream(lambda _queue: _broadcast_instant(state, instant, session_id)),
+                media_type="text/event-stream")
+        await _broadcast_instant(state, instant, session_id)
         return _run_response(state.run_id, session_id)
 
     _check_rate_limit(request, "run")
@@ -1758,9 +1770,6 @@ async def run_agent(
             "(see configs/router.yaml).",
         )
 
-    session_id = (body.session_id or "").strip() or None
-    if session_id and not await asyncio.to_thread(session_store.exists, session_id):
-        raise HTTPException(404, "Unknown session")
     if session_id is None:
         session_id = await asyncio.to_thread(session_store.create_session, goal)
 

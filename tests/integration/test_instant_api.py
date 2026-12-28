@@ -156,10 +156,50 @@ def test_a_stopped_command_is_kept_as_stopped(sidecar_client, registry: FakeRegi
 
 
 def test_a_turn_that_cannot_be_kept_does_not_fail_the_command(
-        sidecar_client, registry: FakeRegistry) -> None:
-    resp = sidecar_client.post("/run", json={"goal": "scroll down", "session_id": "missing"})
+        sidecar_client, registry: FakeRegistry, monkeypatch) -> None:
+    def broken(*_a, **_kw) -> None:
+        raise OSError("disk full")
+
+    sid = session_store.create_session("hello")
+    monkeypatch.setattr(session_store, "add_turn", broken)
+    resp = sidecar_client.post("/run", json={"goal": "scroll down", "session_id": sid})
     assert resp.status_code == 200 and events(resp)[-1]["type"] == "done"
-    assert len(registry.calls) == 1 and not session_store.exists("missing")
+    monkeypatch.setattr(session_store, "create_session", broken)
+    resp = sidecar_client.post("/run", json={"goal": "volume 30"})
+    assert resp.status_code == 200 and events(resp)[-1]["result"] == "ok"
+    assert len(registry.calls) == 2
+
+
+@pytest.mark.parametrize("goal", ["scroll down", "volume 30", "write a poem"])
+def test_an_unknown_session_is_refused_before_anything_runs(
+        sidecar_client, registry: FakeRegistry, goal: str) -> None:
+    resp = sidecar_client.post("/run", json={"goal": goal, "session_id": "missing",
+                                             "local_only": True})
+    assert resp.status_code == 404 and "Unknown session" in resp.text
+    assert registry.calls == [] and not session_store.exists("missing")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_one_step_request_as_the_first_message_starts_a_conversation(
+        sidecar_client, registry: FakeRegistry, stream: bool) -> None:
+    resp = sidecar_client.post("/run", json={"goal": "volume 30", "stream": stream})
+    if stream:
+        start, _hud, done = events(resp)
+        sid = start.get("session_id")
+        assert done.get("session_id") == sid
+    else:
+        sid = resp.json()["session_id"]
+    assert sid
+    [turn] = session_store.get_session(sid)["turns"]
+    assert (turn["goal"], turn["result"], turn["status"]) == ("volume 30", "ok", "idle")
+
+
+def test_a_stopped_silent_command_starts_no_conversation(
+        sidecar_client, registry: FakeRegistry) -> None:
+    registry.on_dispatch = lambda: stop_ctl.trigger("test")
+    body = sidecar_client.post("/run", json={"goal": "scroll down 3 pages",
+                                             "stream": False}).json()
+    assert (body["status"], body["session_id"]) == ("stopped", None)
 
 
 def test_a_command_that_fails_part_way_is_finished_and_starts_no_agent(
