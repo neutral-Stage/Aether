@@ -87,6 +87,8 @@ Safari, Chrome, Edge, Brave, Firefox or Arc.
   "click" in any form, "press return", "press enter", "press space", "type", a
   single letter or digit without ⌘, ⌃ or ⌥, and ⌃M and ⌃J. The one-step
   requests also go to Live's brain.
+- **No model key needed.** An instant command uses no model, so it works even
+  when no key is set up. Everything else still needs one, or a local model.
 - **Same safety.** An instant command uses the same tools, policy check, audit
   log and STOP as a task. If the policy would ask you first (careful mode, for
   example), or the tool fails, the request goes to the model as usual.

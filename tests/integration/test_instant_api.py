@@ -5,13 +5,16 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Iterator
 
 import pytest
 
+from aether.core import fast_router
 from aether.core import stop as stop_ctl
 from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy, PolicyConfig
 from aether.live.session import LiveBusy
+from aether.tools.registry import Registry
 from sidecar import instant_api, run_store, server, session_store
 from sidecar.instant_api import InstantRunner
 from sidecar.rate_limit import get_limiter
@@ -25,37 +28,59 @@ class NoAgent(Exception):
 
 
 @pytest.fixture
-def registry(monkeypatch: pytest.MonkeyPatch, tmp_path) -> FakeRegistry:
+def no_agent(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Building an agent raises ``NoAgent``. No run is left over, before or after."""
+    def build(*_a, **_kw):  # noqa: ANN202
+        raise NoAgent("an agent was built")
+
+    def clear() -> None:
+        _run_registry._runs.clear()
+        _run_registry._order.clear()
+        server._unfinished_runs.clear()
+        for bucket in ("run", "instant"):
+            get_limiter().reset(bucket)
+
+    monkeypatch.setattr(server, "Agent", build)
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture
+def registry(monkeypatch: pytest.MonkeyPatch, no_agent,  # noqa: ANN001
+             use_instant_runner) -> FakeRegistry:  # noqa: ANN001
     fake = FakeRegistry()
     runner = InstantRunner(
         registry=fake, policy=Policy(PolicyConfig()), ctx=object(), audit=FakeAudit(),
         metrics=MetricsCollector.get(), front_bundle=lambda: "com.apple.Safari",
         front_app=lambda: "Safari", pointer=lambda: (1, 2),
         busy=instant_api._hooks.busy, clear_stop=instant_api._hooks.clear_stop)
-    monkeypatch.setattr(instant_api, "runner", lambda: runner)
-
-    def no_agent(*_a, **_kw):  # noqa: ANN202
-        raise NoAgent("an agent was built")
-
-    monkeypatch.setattr(server, "Agent", no_agent)
+    use_instant_runner(runner)
     persisted: list[tuple] = []
     monkeypatch.setattr(run_store, "append", lambda *a, **kw: persisted.append((a, kw)))
     fake.persisted = persisted
-    _run_registry._runs.clear()
-    _run_registry._order.clear()
-    server._unfinished_runs.clear()
-    for bucket in ("run", "instant"):
-        get_limiter().reset(bucket)
-    yield fake
-    for bucket in ("run", "instant"):
-        get_limiter().reset(bucket)
-    _run_registry._runs.clear()
-    _run_registry._order.clear()
-    server._unfinished_runs.clear()
+    return fake
 
 
 def events(resp) -> list[dict]:  # noqa: ANN001
     return [json.loads(line[5:]) for line in resp.text.splitlines() if line.startswith("data:")]
+
+
+def test_a_test_that_does_not_opt_in_reaches_no_tool(
+        sidecar_client, no_agent, monkeypatch) -> None:  # noqa: ANN001
+    """On a Mac Safari is installed, so "open safari" is an instant command there."""
+    dispatched: list[str] = []
+
+    def dispatch(_self, name: str, *_a, **_kw) -> str:  # noqa: ANN001
+        dispatched.append(name)
+        return "Opened Safari"
+
+    monkeypatch.setattr(fast_router, "installed_apps", lambda: {"safari": "Safari"})
+    monkeypatch.setattr(Registry, "dispatch", dispatch)
+    with pytest.raises(NoAgent):
+        sidecar_client.post("/run", json={"goal": "open safari", "local_only": True,
+                                          "stream": False})
+    assert dispatched == []
 
 
 def test_run_instant_emits_run_start_hud_done_and_builds_no_agent(

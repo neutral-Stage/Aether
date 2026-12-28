@@ -1,7 +1,7 @@
 """Shared pytest fixtures for Aether Phase 6 test foundation."""
 from __future__ import annotations
 
-from typing import Any, Generator
+from typing import Any, Callable, Generator
 
 import pytest
 
@@ -55,6 +55,50 @@ def _reset_voice_ok_provider() -> Generator[None, None, None]:
     confirmation.set_voice_ok_provider(None)
     yield
     confirmation.set_voice_ok_provider(None)
+
+
+class _RefusingRegistry:
+    """The real tools, to look at only: running one would act on the machine under test."""
+
+    def __getattr__(self, name: str) -> Any:
+        from aether.tools.registry import DEFAULT_REGISTRY
+
+        return getattr(DEFAULT_REGISTRY, name)
+
+    def dispatch(self, name: str, *_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError(f"a test tried to run the real tool {name} as an instant command")
+
+
+@pytest.fixture(autouse=True)
+def _no_instant_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[[], Any]:
+    """A goal like "open safari" would really open Safari on a Mac. So there is no instant
+    runner unless a test asks for ``use_instant_runner``, and even the sidecar's own cannot
+    run a real tool. Returns the sidecar's own ``runner``."""
+    from sidecar import instant_api
+
+    monkeypatch.setattr(instant_api, "DEFAULT_REGISTRY", _RefusingRegistry())
+    monkeypatch.setattr(instant_api, "_built", None)
+    real = instant_api.runner
+    monkeypatch.setattr(instant_api, "runner", lambda: None)
+    return real
+
+
+@pytest.fixture
+def use_instant_runner(monkeypatch: pytest.MonkeyPatch,
+                       _no_instant_runner: Callable[[], Any]) -> Callable[..., None]:
+    """Opt in: ``use_instant_runner(runner)`` with one built on fakes, or without an argument
+    for the sidecar's own ``runner()``, whose tools refuse to run."""
+    from aether.tools.registry import Registry
+    from sidecar import instant_api
+
+    def use(runner: Any = None) -> None:
+        if runner is None:
+            monkeypatch.setattr(instant_api, "runner", _no_instant_runner)
+            return
+        assert not isinstance(runner._registry, Registry), "give it a fake registry"
+        monkeypatch.setattr(instant_api, "runner", lambda: runner)
+
+    return use
 
 
 @pytest.fixture(autouse=True)

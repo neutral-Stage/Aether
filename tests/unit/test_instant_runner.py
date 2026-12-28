@@ -333,7 +333,8 @@ def test_two_commands_do_not_interleave(world: World) -> None:
 # ---- the sidecar's own runner -------------------------------------------------------------
 
 @pytest.fixture
-def config(monkeypatch: pytest.MonkeyPatch) -> dict:
+def config(monkeypatch: pytest.MonkeyPatch, use_instant_runner) -> dict:  # noqa: ANN001
+    use_instant_runner()
     raw = {"agent": {}, "audit": {"enabled": False}}
     monkeypatch.setattr(instant_api, "load_config",
                         lambda: Config(raw={k: dict(v) for k, v in raw.items()}))
@@ -348,6 +349,11 @@ def test_disabled_by_config(config: dict) -> None:
     assert instant_api.runner() is not None
     config["agent"]["fast_router"] = False
     assert instant_api.runner() is None
+
+
+def test_the_sidecars_own_runner_cannot_run_a_real_tool_in_a_test(config: dict) -> None:
+    with pytest.raises(AssertionError, match="real tool press_key"):
+        instant_api.runner().try_run("press escape")
 
 
 def test_no_runner_before_configure(config: dict, monkeypatch) -> None:
