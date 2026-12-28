@@ -11,6 +11,8 @@ import asyncio
 import uuid
 from typing import Any, Awaitable, Callable
 
+from . import companion
+
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 _broadcaster: BroadcastFn | None = None
@@ -36,6 +38,7 @@ async def request_answer(question: str, options: list[str] | None = None, *,
     _pending[request_id] = (run_id, future)
     try:
         # Inside the try, so a send that fails still clears the pending entry.
+        companion.tell(lambda feed: feed.waiting(run_id or None, True, "Waiting for your answer"))
         await send({"type": "question", "request_id": request_id, "question": question,
                     "options": list(options or []), "run_id": run_id})
         return await asyncio.wait_for(future, timeout=timeout_sec)
@@ -43,6 +46,7 @@ async def request_answer(question: str, options: list[str] | None = None, *,
         return None
     finally:
         _pending.pop(request_id, None)
+        companion.tell(lambda feed: feed.waiting(run_id or None, False))
 
 
 def resolve_answer(request_id: str, answer: str | None) -> bool:

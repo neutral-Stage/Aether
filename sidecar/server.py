@@ -63,6 +63,7 @@ from aether.tools.mcp_client import MCPClient, get_active_mcp_client, set_active
 from .auth import cors_origins, require_auth
 from .errors import redact_error_message, structured_error
 from .hud_bridge import StreamingHUD, patch_agent_for_sidecar
+from . import companion
 from . import confirmation
 from . import percept_store
 from .rate_limit import get_limiter
@@ -152,6 +153,7 @@ app.include_router(_mode_router)
 
 @app.on_event("startup")
 async def _fleet_startup() -> None:
+    companion.set_loop(asyncio.get_running_loop())
     _register_fleet_sink(asyncio.get_running_loop(), _broadcast)
     _register_apps_sink(asyncio.get_running_loop(), _broadcast)
     _reconcile_persisted_state()
@@ -474,6 +476,17 @@ async def _send_events_only(event: dict[str, Any]) -> None:
         _put_or_evict(_events_only_subscribers, event)
 
 
+_companion_sends: set[asyncio.Task[None]] = set()     # so that none is lost while it runs
+
+
+def _send_companion(event: dict[str, Any]) -> None:
+    """``CompanionFeed``'s way out. Called on the event loop; tasks run in the order made."""
+    task = asyncio.get_running_loop().create_task(_send_events_only(event))
+    _companion_sends.add(task)
+    task.add_done_callback(_companion_sends.discard)
+
+
+companion.configure(send=_send_companion)
 talk_api.set_broadcaster(_broadcast)
 guide_api.set_broadcaster(_broadcast)
 
@@ -496,6 +509,7 @@ def _still_stopping() -> bool:
         else:
             # It hangs. Better that it may wake up one day than that nothing can run until then.
             _unfinished_runs.discard(state.run_id)
+            _tell_companion_ended(state.run_id, "stopped")
             log.warning("run %s has not returned since it was stopped; no longer waiting for it",
                         state.run_id)
     return stopping
@@ -513,7 +527,29 @@ def _tracks_unfinished(run):  # noqa: ANN001, ANN202
     return tracked
 
 
+def _tell_companion_ended(run_id: str, status: str) -> None:
+    companion.tell(lambda feed: feed.run_ended(run_id, status))
+
+
+def _tells_the_companion_when_over(run):  # noqa: ANN001, ANN202
+    """However the run ends, also before or without its agent."""
+    @functools.wraps(run)
+    async def told(run_id: str, *args: Any, **kwargs: Any) -> None:
+        ended = "stopped"     # when it is cancelled
+        try:
+            await run(run_id, *args, **kwargs)
+            state = _run_registry.get(run_id)
+            ended = state.status if state and state.status in ("error", "stopped") else "done"
+        except Exception:
+            ended = "error"
+            raise
+        finally:
+            _tell_companion_ended(run_id, ended)
+    return told
+
+
 @_tracks_unfinished
+@_tells_the_companion_when_over
 async def _run_agent_task(
     run_id: str,
     goal: str,
@@ -545,6 +581,7 @@ async def _run_agent_task(
     # Read once the run is registered: a switch from here on finds the run and stops it.
     run_mode = mode_ctl.current(cfg)
     cfg.raw.setdefault("agent", {})["mode"] = run_mode
+    companion.tell(lambda feed: feed.run_started(run_id, run_mode))
 
     stream_summary = percept_store.summary_for_context()
     # Per-run HUD so concurrent runs don't fight over one bound queue.
@@ -1779,12 +1816,19 @@ _EVENTS_PING_SEC = 30.0  # keep-alive interval for the subscribe-only stream
 
 async def _events_stream() -> AsyncIterator[str]:
     """Subscribe-only SSE: broadcasts (fleet, app_event, run_request, say) with no
-    run attached, so proactive triggers reach an idle client (Phase 11)."""
+    run attached, so proactive triggers reach an idle client (Phase 11), and the mode and
+    companion events, which no other stream has. Starts with the mode and the last companion
+    event."""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
     async with _subscribers_lock:
         _event_subscribers.append(queue)
         _events_only_subscribers.append(queue)
+        # What a new listener has missed. Read here, so that all that comes later is on the queue.
+        now = ({"type": "mode", "mode": mode_ctl.current(), "source": "api"},
+               companion.feed().snapshot())
     try:
+        for event in now:
+            yield f"data: {json.dumps(event)}\n\n"
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=_EVENTS_PING_SEC)

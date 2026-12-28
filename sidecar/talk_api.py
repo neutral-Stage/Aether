@@ -24,6 +24,7 @@ from aether.core.policy import Policy, PolicyConfig
 from aether.core.router import Router, RouterConfig, RouteTier
 from aether.core.stop import StopRequested
 
+from . import companion
 from .auth import require_auth
 from .errors import redact_error_message
 
@@ -159,6 +160,8 @@ async def talk_endpoint(body: TalkRequest, _auth: None = Depends(require_auth)) 
     if _broadcast is not None and body.stream:
         await _broadcast({"type": "talk_done", "talk_id": talk_id, "answer": reply.answer,
                           "session_id": reply.session_id})
+    if reply.targets:
+        companion.tell(lambda feed: feed.pointing(data["targets"]))
     if _broadcast is not None and reply.targets:
         await _broadcast({"type": "pointer", "source": "talk", "targets": data["targets"],
                           "answer": reply.answer})

@@ -13,6 +13,8 @@ from typing import Any, Awaitable, Callable
 
 from aether.live.approval import PendingConfirm
 
+from . import companion
+
 log = logging.getLogger(__name__)
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
@@ -138,12 +140,14 @@ async def _request(description: str, *, run_id: str, tool: str,
     try:
         # Inside the try, so a send that fails (or a cancelled run) still
         # clears the pending entry.
+        companion.tell(lambda feed: feed.waiting(run_id or None, True, "Waiting for your OK"))
         await send(event)
         return await asyncio.wait_for(future, timeout=timeout_sec)
     except asyncio.TimeoutError:
         return False, {}, False
     finally:
         _pending.pop(request_id, None)
+        companion.tell(lambda feed: feed.waiting(run_id or None, False))
 
 
 def resolve_confirmation(request_id: str, approved: bool,

@@ -278,6 +278,8 @@ def test_change_mode_applies_the_rule_for_other_callers(audit: FakeAudit) -> Non
 def test_the_events_stream_gets_events_only_sends() -> None:
     async def scenario() -> None:
         stream = server._events_stream()
+        for _ in range(2):      # the mode and the companion's last event
+            await stream.__anext__()
         first = asyncio.ensure_future(stream.__anext__())
         await asyncio.sleep(0)
         assert len(server._events_only_subscribers) == 1

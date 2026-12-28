@@ -30,6 +30,8 @@ from aether.core.policy import Policy
 from aether.core.world_model import WorldModel
 from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
 
+from . import companion
+
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -250,6 +252,9 @@ class InstantRunner:
         label = command.label
         if partial:                            # only scrolling by pages has several actions
             label += f" {len(done)} page{'s' * (len(done) > 1)} of {len(actions)}"
+        if done:                               # and not only an answer
+            place = actions[0][1] if command.at_pointer else None
+            companion.tell(lambda feed: feed.instant(label, place))
         return InstantResult(result, label, command.silent, done, partial=partial)
 
 

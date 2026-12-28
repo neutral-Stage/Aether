@@ -56,7 +56,7 @@ def patch_agent_for_sidecar(agent, hud: StreamingHUD, emit_queue: asyncio.Queue,
                             loop: asyncio.AbstractEventLoop, *, run_id: str = ""):
     """Route spoken lines to SSE; disable Python TTS; wire async confirmations,
     questions (ask_user) and structured step events."""
-    from . import confirmation, questions
+    from . import companion, confirmation, questions
 
     hud.bind(emit_queue, loop)
     agent.hud = hud
@@ -94,6 +94,8 @@ def patch_agent_for_sidecar(agent, hud: StreamingHUD, emit_queue: asyncio.Queue,
     agent.ask_async = ask_hook
 
     def emit(event: dict) -> None:
+        if event.get("type") in companion.RUN_EVENTS:
+            companion.tell(lambda feed: feed.run_event(run_id, event), loop)
         loop.call_soon_threadsafe(emit_queue.put_nowait, {**event, "run_id": run_id})
 
     agent.emit = emit

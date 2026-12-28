@@ -25,7 +25,7 @@ from aether.guide import plan
 from aether.guide.detect import ClickWatcher
 from aether.guide.session import ACTIONS, GuideSession
 
-from . import talk_api
+from . import companion, talk_api
 from .auth import require_auth
 from .errors import redact_error_message
 
@@ -42,6 +42,10 @@ def set_broadcaster(fn) -> None:  # noqa: ANN001
 
 
 async def _emit(event: dict) -> None:
+    if str(event.get("type")).startswith("guide_"):
+        # A step without a target, or the end of the guide: it no longer points at the last one.
+        target = event.get("target")
+        companion.tell(lambda feed: feed.pointing([target] if target else []))
     if _broadcast is not None:
         await _broadcast(event)
 

@@ -11,6 +11,12 @@ import json
 import pytest
 
 
+async def skip_opening(agen) -> None:
+    """The mode and the companion's last event, with which every stream starts."""
+    for expected in ("mode", "companion"):
+        assert json.loads((await agen.__anext__())[len("data:"):])["type"] == expected
+
+
 @pytest.mark.integration
 def test_events_stream_delivers_broadcast():
     import sidecar.server as server
@@ -18,6 +24,7 @@ def test_events_stream_delivers_broadcast():
     async def drive() -> str:
         agen = server._events_stream()
         # start the generator so it subscribes its queue, then push a broadcast
+        await skip_opening(agen)
         first = asyncio.ensure_future(agen.__anext__())
         await asyncio.sleep(0.05)
         await server._broadcast({"type": "run_request", "goal": "run the tests"})
@@ -42,6 +49,7 @@ def test_events_stream_breaks_when_evicted(monkeypatch):
 
     async def drive() -> bool:
         agen = server._events_stream()
+        await skip_opening(agen)
         first = asyncio.ensure_future(agen.__anext__())
         await asyncio.sleep(0.02)                 # let it subscribe
         async with server._subscribers_lock:
