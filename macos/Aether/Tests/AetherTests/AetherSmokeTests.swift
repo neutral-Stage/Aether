@@ -149,6 +149,51 @@ final class SidecarEventParseTests: XCTestCase {
         XCTAssertTrue(SidecarEvent.parse(["type": "mystery"], fallbackGoal: "").isEmpty)
         XCTAssertTrue(SidecarEvent.parse([:], fallbackGoal: "").isEmpty)
     }
+
+    func testParsesCompanionAndModeEvents() {
+        let events = SidecarEvent.parse(
+            ["type": "companion", "seq": 2, "state": "working", "label": "Bluetooth",
+             "target": ["x": 10.0, "y": 20.0, "w": 0.0, "h": 0.0], "would": false,
+             "mode": "drive", "run_id": NSNull()],
+            fallbackGoal: "")
+        XCTAssertEqual(events.count, 1)
+        guard case let .companion(event)? = events.first else { return XCTFail("no companion") }
+        XCTAssertEqual(event.seq, 2)
+        XCTAssertEqual(event.state, .working)
+        XCTAssertEqual(event.label, "Bluetooth")
+        XCTAssertEqual(event.target?.origin, CGPoint(x: 10, y: 20))
+        XCTAssertNil(event.runId)
+        XCTAssertTrue(SidecarEvent.parse(["type": "companion", "seq": 3, "state": "dancing"],
+                                         fallbackGoal: "").isEmpty)
+
+        let change = SidecarEvent.parse(["type": "mode", "mode": "dry_run", "source": "menu"],
+                                        fallbackGoal: "")
+        guard case let .modeChanged(mode, source)? = change.first else { return XCTFail("no mode") }
+        XCTAssertEqual(mode, .dryRun)
+        XCTAssertEqual(source, "menu")
+        XCTAssertTrue(SidecarEvent.parse(["type": "mode"], fallbackGoal: "").isEmpty)
+    }
+
+    func testRunRequestKeepsSourceAndGuideId() {
+        let trigger = SidecarEvent.parse(
+            ["type": "run_request", "goal": "tidy up", "source": "app_trigger"], fallbackGoal: "")
+        guard case let .runRequest(goal, source, guideId)? = trigger.first else {
+            return XCTFail("no run request")
+        }
+        XCTAssertEqual(goal, "tidy up")
+        XCTAssertEqual(source, "app_trigger")
+        XCTAssertNil(guideId)
+
+        let handoff = SidecarEvent.parse(
+            ["type": "run_request", "goal": "Finish this", "guide_id": "g1"], fallbackGoal: "")
+        guard case let .runRequest(rest, noSource, guide)? = handoff.first else {
+            return XCTFail("no handoff")
+        }
+        XCTAssertEqual(rest, "Finish this")
+        XCTAssertNil(noSource)
+        XCTAssertEqual(guide, "g1")
+        XCTAssertTrue(SidecarEvent.parse(["type": "run_request"], fallbackGoal: "").isEmpty)
+    }
 }
 
 final class OverlayGeometryTests: XCTestCase {

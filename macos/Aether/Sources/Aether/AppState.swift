@@ -689,6 +689,8 @@ final class AppState: ObservableObject {
                 }
             case .runRequest:
                 break  // proactive auto-run is handled by the persistent /events stream
+            case .companion, .modeChanged, .eventsStreamOpened:
+                break  // only on the /events stream
             case .question(let requestId, let question, let options):
                 if self.pendingQuestionId != requestId {
                     self.showQuestion(requestId: requestId, question: question, options: options)
@@ -826,7 +828,7 @@ final class AppState: ObservableObject {
             } else {
                 markSpeculationDone(id: id)
             }
-        case .runRequest(let goal):
+        case let .runRequest(goal, _, _):
             if !client.isRunning { submitGoal(goal) }
         case let .guideStep(id, index, total, say, target):
             activeGuideId = id

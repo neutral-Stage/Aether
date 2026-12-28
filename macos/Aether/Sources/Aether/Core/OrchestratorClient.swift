@@ -15,7 +15,9 @@ enum SidecarEvent {
     /// An outgoing message to approve, with fields the user can edit first.
     case draftRequest(requestId: String, description: String, fields: [DraftField], voiceOK: Bool)
     case fleet([String: Any])
-    case runRequest(goal: String)   // proactive trigger auto-run (Phase 11)
+    /// The sidecar asks for a run: a trigger's goal (Phase 11), or the rest of a guide ("do it
+    /// for me"), which has a `guideId`.
+    case runRequest(goal: String, source: String?, guideId: String?)
     case question(requestId: String, question: String, options: [String])  // ask_user
     case session(String)            // conversation id for follow-ups
     case step([String: Any])        // tool_call / tool_result / screenshot / text / plan
@@ -29,6 +31,12 @@ enum SidecarEvent {
     case requestOver(requestId: String)
     /// A task that Live started is over. Only on /events.
     case liveTaskDone(result: String)
+    /// What Aether is doing and where. Only on /events.
+    case companion(CompanionEvent)
+    /// The mode in effect: first on every /events stream, then whenever it changes.
+    case modeChanged(AgentMode, source: String)
+    /// A new /events stream is open. Comes before any event of that stream.
+    case eventsStreamOpened
 
     /// The result in a run's last event, when Live started that run.
     static func liveTaskResult(_ obj: [String: Any]) -> String? {
@@ -57,7 +65,17 @@ enum SidecarEvent {
         case "fleet":
             out.append(.fleet(obj))
         case "run_request":
-            if let g = obj["goal"] as? String { out.append(.runRequest(goal: g)) }
+            if let g = obj["goal"] as? String {
+                out.append(.runRequest(goal: g, source: obj["source"] as? String,
+                                       guideId: obj["guide_id"] as? String))
+            }
+        case "companion":
+            if let event = CompanionEvent(json: obj) { out.append(.companion(event)) }
+        case "mode":
+            if let mode = obj["mode"] as? String {
+                out.append(.modeChanged(AgentMode(reported: mode),
+                                        source: obj["source"] as? String ?? ""))
+            }
         case "done":
             if let sid = obj["session_id"] as? String { out.append(.session(sid)) }
             var world: WorldSnapshot?
@@ -264,6 +282,8 @@ struct RunOptions {
     var stream: Bool = true
     /// Continue this conversation (nil starts a new one).
     var sessionId: String? = nil
+    /// Where the goal came from. Only a typed one can switch to a mode that acts.
+    var origin: GoalOrigin = .typed
 }
 
 @MainActor
@@ -523,6 +543,22 @@ final class OrchestratorClient: ObservableObject {
         return obj
     }
 
+    /// Like `postJSON`, but the error's code is the HTTP status.
+    private func putJSON(_ path: String, _ body: [String: Any]) async throws -> [String: Any] {
+        var request = sessionsRequest(path, method: "PUT")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        guard (200 ... 299).contains(http.statusCode) else {
+            let detail = obj["detail"] as? String ?? String(data: data, encoding: .utf8) ?? "failed"
+            throw NSError(domain: "Aether", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: detail])
+        }
+        return obj
+    }
+
     /// Spoken text → text to type in the app in front (tone per app, vocabulary).
     func cleanDictation(_ text: String, bundleId: String, app: String) async -> String? {
         let obj = try? await postJSON("dictation/clean",
@@ -740,6 +776,29 @@ final class OrchestratorClient: ObservableObject {
             throw NSError(domain: "Aether", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
         }
         return obj["deleted"] as? Int ?? 0
+    }
+
+    // MARK: mode
+
+    /// The mode in effect (GET /mode).
+    func getMode() async throws -> AgentMode {
+        let (data, response) = try await URLSession.shared.data(for: sessionsRequest("mode"))
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.badServerResponse)
+        }
+        return AgentMode(reported: obj["mode"])
+    }
+
+    /// Changes the mode (PUT /mode) and returns the one in effect after it. `source`: menu,
+    /// typed, voice or auto. Throws `ModeError.refused` when that source may not set this mode.
+    func setMode(_ mode: AgentMode, source: String) async throws -> AgentMode {
+        do {
+            let obj = try await putJSON("mode", ["mode": mode.rawValue, "source": source])
+            return AgentMode(reported: obj["mode"])
+        } catch let error as NSError where error.domain == "Aether" && error.code == 403 {
+            throw ModeError.refused(error.localizedDescription)
+        }
     }
 
     // MARK: integrations
@@ -1192,7 +1251,8 @@ final class OrchestratorClient: ObservableObject {
 
     /// Persistent subscribe-only stream for proactive/global events (Phase 11).
     /// Reconnects after drops (e.g. a sidecar restart). Delivers run_request,
-    /// say, and fleet events that fire outside any /run.
+    /// say, and fleet events that fire outside any /run, and the companion and
+    /// mode events. Each stream it opens starts with `eventsStreamOpened`.
     func subscribeEvents(onEvent: @escaping (SidecarEvent) -> Void) async {
         let url = AetherConfig.sidecarBaseURL.appendingPathComponent("events")
         var waiting = WaitingRequests()
@@ -1207,6 +1267,7 @@ final class OrchestratorClient: ObservableObject {
                     try await Task.sleep(nanoseconds: 2_000_000_000)
                     continue
                 }
+                onEvent(.eventsStreamOpened)
                 for try await line in bytes.lines {
                     try Task.checkCancellation()
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1223,10 +1284,8 @@ final class OrchestratorClient: ObservableObject {
                     }
                     switch type {
                     case "guide_step", "guide_done", "talk_token", "talk_done",
-                         "confirm_request", "question":
+                         "confirm_request", "question", "run_request", "companion", "mode":
                         for event in SidecarEvent.parse(obj, fallbackGoal: "") { onEvent(event) }
-                    case "run_request":
-                        if let g = obj["goal"] as? String { onEvent(.runRequest(goal: g)) }
                     case "say":
                         if let t = obj["text"] as? String { onEvent(.say(t)) }
                     case "fleet":
@@ -1259,6 +1318,7 @@ final class OrchestratorClient: ObservableObject {
             "local_only": options.localOnly,
             "stream": options.stream,
             "narrate": false,
+            "origin": options.origin.rawValue,
         ]
         if let sessionId = options.sessionId { body["session_id"] = sessionId }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
