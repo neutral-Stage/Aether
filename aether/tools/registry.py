@@ -19,6 +19,7 @@ from ..effectors import browser as browser_fx
 from ..effectors import executor
 from ..effectors.settle import wait_until
 from ..tools import delegation as delegate_fx
+from ..core import fast_router
 from ..core import stop as stop_ctl
 from ..core.policy import normalize_file_roots
 
@@ -228,10 +229,10 @@ def _h_get_screen_context(_args: dict, ctx: AgentContext) -> str:
             f"({data['element_count']} elements)\n{data['rendered']}")
 
 
-def _app_window_ready(name: str) -> bool:
-    """Is ``name`` the frontmost app, with a window that can be read?"""
+def _app_window_ready(*names: str) -> bool:
+    """Is an app with one of ``names`` frontmost, with a window that can be read?"""
     front = ax.frontmost_app()
-    if front.get("name", "").casefold() != name.casefold():
+    if front.get("name", "").casefold() not in {name.casefold() for name in names}:
         return False
     return (ax.focused_window_title(front.get("pid", -1)) is not None
             or ax.focused_window_frame() is not None)
@@ -240,8 +241,10 @@ def _app_window_ready(name: str) -> bool:
 def _h_open_app(args: dict, _ctx: AgentContext) -> str:
     name = args["name"]
     res = app_ctl.open_app(name)
+    # "chrome" opens Google Chrome. The app can also go by the name that was asked for.
+    names = {name, fast_router.resolve_app(name) or name}
     # The caller re-reads the screen next, so the new app needs a window.
-    wait_until(lambda: _app_window_ready(name), timeout=1.0, hold=0.2)
+    wait_until(lambda: _app_window_ready(*names), timeout=1.0, hold=0.2)
     return res
 
 

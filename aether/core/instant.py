@@ -161,7 +161,8 @@ def match(text: str, *, source: str = "run", front_bundle: str | None = None,
 
     if spoken[:5].lower() == "type ":
         return None if live else _type(spoken, normalize(spoken))
-    if len(utterance) > MAX_COMMAND_CHARS:
+    # "Undo?" asks, or was heard wrong.
+    if len(utterance) > MAX_COMMAND_CHARS or "?" in utterance:
         return None
     command = normalize(_TAIL_COMMA_RE.sub("", spoken)).rstrip(" ,.!?").lower()
 
@@ -196,15 +197,17 @@ def _press(m: re.Match, live: bool) -> Instant | None:
 
 
 def _refused_in_live(key: str, modifiers: tuple[str, ...]) -> bool:
-    """What a stray voice must not press: keys that send, activate or type."""
+    """What a stray voice must not press: keys that send, activate, type, delete or
+    end what runs in a terminal."""
     # Several apps send on ctrl or shift+return; space presses a focused button.
     if key in ("return", "space"):
         return True
     # A terminal reads ctrl+m and ctrl+j as return and newline.
     if "ctrl" in modifiers and key in ("m", "j"):
         return True
-    # A letter or digit types itself unless cmd, ctrl or option is held.
-    return len(key) == 1 and not {"cmd", "ctrl", "option"}.intersection(modifiers)
+    # Without cmd a letter or digit types itself, with option it types a symbol, and with ctrl
+    # it can end a job or a shell (ctrl+c, ctrl+d) or delete text (ctrl+h, ctrl+k).
+    return len(key) == 1 and "cmd" not in modifiers
 
 
 def _scroll(command: str, last: LastScroll | None, now: float) -> Instant | None:

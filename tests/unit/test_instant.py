@@ -55,9 +55,15 @@ def test_refused_chords():
     assert chord_refused("backspace", ["option"]) and not chord_refused("return", [])
 
 def test_live_source_refuses_click_return_and_type():
-    for t in ["click", "double click", "right click", "press return", "press enter", "type hello"]:
+    for t in ["click", "double click", "right click", "press return", "press enter", "type hello",
+              "press control c", "press control d", "press control z", "press control l",
+              "press control r", "press control h", "press control k", "press control 5",
+              "press control shift c", "press option x", "press option shift 4",
+              "press control option i"]:
         assert one(t, source="live") is None, t
+        assert one(t, source="run"), t
     assert one("scroll down", source="live") and one("press escape", source="live")
+    assert one("press command t", source="live") and one("next tab", source="live")
     assert one("press return", source="run")
 
 def test_not_when_aether_is_in_front():
@@ -299,11 +305,21 @@ def test_keys_that_type_are_not_instant_in_live(text):
 
 
 @pytest.mark.parametrize("text", [
-    "press command t", "press control c", "press option e", "press command shift 4",
-    "press escape", "press tab", "press shift tab", "press up",
+    "press command t", "press command option i", "press command control f",
+    "press command shift 4", "press escape", "press tab", "press shift tab", "press up",
+    "press control left", "press option down",
 ])
 def test_chords_and_named_keys_stay_instant_in_live(text):
     assert one(text, source="live") == one(text, source="run") is not None
+
+
+@pytest.mark.parametrize("source", ["run", "live"])
+@pytest.mark.parametrize("text", [
+    "undo?", "Paste?", "scroll down?", "next tab?!", "press command t?", "undo? please",
+])
+def test_a_question_is_not_a_command(text, source):
+    assert one(text, source=source) is None
+    assert one(text.replace("?", ""), source=source) is not None
 
 
 def test_unknown_source_is_treated_as_live():

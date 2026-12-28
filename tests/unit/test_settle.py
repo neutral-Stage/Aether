@@ -8,6 +8,7 @@ import pytest
 import aether.tools.desktop_tools as dt
 import aether.tools.registry as reg
 import aether.tools.targeting_tools as tt
+from aether.core import fast_router
 from aether.effectors import settle
 from aether.tools.registry import AgentContext, Registry, build_default_registry
 
@@ -168,6 +169,24 @@ def test_open_app_still_waits_at_most_a_second(monkeypatch) -> None:  # noqa: AN
     monkeypatch.setattr(reg, "_app_window_ready", lambda name: False)
     reg._h_open_app({"name": "Notes"}, AgentContext())  # noqa: SLF001
     assert t.now == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("asked", "front", "waited"), [
+    ("chrome", "Google Chrome", 0.2),     # the app that the spoken name stands for
+    ("code", "Code", 0.2),                # a name the app goes by, whatever its file is called
+    ("chrome", "Safari", 1.0),
+    ("Notes", "Notes", 0.2),              # not in the list of installed apps
+])
+def test_open_app_knows_the_app_behind_a_spoken_name(
+        monkeypatch, asked, front, waited) -> None:  # noqa: ANN001
+    t = FakeTime()
+    _fake_open_app(monkeypatch, t)
+    monkeypatch.setattr(fast_router, "installed_apps", lambda: {
+        "google chrome": "Google Chrome", "visual studio code": "Visual Studio Code"})
+    monkeypatch.setattr(reg.ax, "frontmost_app", lambda: {"name": front, "pid": 7})
+    monkeypatch.setattr(reg.ax, "focused_window_title", lambda pid: "")
+    reg._h_open_app({"name": asked}, AgentContext())  # noqa: SLF001
+    assert t.now == pytest.approx(waited, abs=0.03)
 
 
 @pytest.mark.parametrize(("front", "title", "frame", "ready"), [
