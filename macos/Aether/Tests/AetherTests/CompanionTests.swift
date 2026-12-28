@@ -420,6 +420,42 @@ final class CompanionTests: XCTestCase {
     }
 }
 
+/// What the user is told when the sidecar refuses a request. The bodies are those that
+/// tests/integration/test_mode_api.py and test_mode_entry_points.py pin.
+final class SidecarRefusalTests: XCTestCase {
+    private func message(_ body: String) -> String {
+        OrchestratorClient.errorMessage(fromBody: Data(body.utf8), fallback: "It failed.")
+    }
+
+    func testARefusedModeSwitchIsItsSentence() {
+        let body = "{\"ok\":false,\"error\":{\"code\":\"http_403\",\"message\":"
+            + "\"Use the menu to switch to Drive. I can't do that by voice.\"},\"status_code\":403}"
+        XCTAssertEqual(message(body), "Use the menu to switch to Drive. I can't do that by voice.")
+    }
+
+    func testARequestRefusedByTheModeIsItsSentence() {
+        let body = "{\"ok\":false,\"error\":{\"code\":\"http_409\",\"message\":"
+            + "\"Aether is in Guide mode. Switch to Background or Drive to do this.\"},"
+            + "\"status_code\":409}"
+        XCTAssertEqual(message(body),
+                       "Aether is in Guide mode. Switch to Background or Drive to do this.")
+    }
+
+    func testADetailIsUsedWithoutAnErrorMessage() {
+        XCTAssertEqual(message("{\"detail\":\"Not found\"}"), "Not found")
+        XCTAssertEqual(message("{\"error\":{\"code\":\"x\"},\"detail\":\"Not found\"}"), "Not found")
+        XCTAssertEqual(message("{\"error\":{\"message\":\"First\"},\"detail\":\"Second\"}"), "First")
+    }
+
+    func testTheBodyItselfIsNeverShown() {
+        for body in ["", "<html>Bad gateway</html>", "{\"error\":", "[1, 2]", "{}",
+                     "{\"detail\":[{\"msg\":\"field required\"}]}", "{\"error\":\"boom\"}",
+                     "{\"error\":{\"message\":\"\"}}"] {
+            XCTAssertEqual(message(body), "It failed.", body)
+        }
+    }
+}
+
 /// What the app decides around the companion and the mode (`AppState`, `ModeMenu`).
 final class CompanionAppTests: XCTestCase {
     func testHandoffNeedsPromptOnlyWhenTheModeDoesNotAct() {

@@ -467,7 +467,9 @@ final class AppState: ObservableObject {
     private func adoptMode(_ new: AgentMode) {
         guard new != mode else { return }
         mode = new
-        if !new.acts {
+        if new.acts {
+            closeHandoffQuestion()     // Aether can act now, so there is nothing left to switch
+        } else {
             // The sidecar stopped what was running and answered no to what it asked.
             if pendingConfirmId != nil {
                 pendingConfirmId = nil
@@ -514,14 +516,28 @@ final class AppState: ObservableObject {
         confirmId == nil && questionId == nil
     }
 
+    /// Why the handoff question is not shown. The guide is over by then, so "do it for me"
+    /// said once more would not reach it.
+    private static let handoffNotAsked =
+        "Not done. Answer what is open first, then start the guide again."
+
+    private static let handoffQuestion = "Switch modes to let Aether do it?"
+
+    /// The handoff question is about a goal that something newer has taken the place of. Nothing
+    /// happens when it is not open, as after a click on one of its own buttons.
+    private func closeHandoffQuestion() {
+        guard handoffPanel.isVisible else { return }
+        handoffPanel.hide()
+        if world.currentStep == Self.handoffQuestion { world.currentStep = "" }
+    }
+
     private func askToSwitchModes(for goal: String) {
         guard Self.handoffMayAsk(confirmId: pendingConfirmId, questionId: pendingQuestionId) else {
-            showStatus("Not done. Answer the open question first, then ask again.")
+            showStatus(Self.handoffNotAsked)
             return
         }
-        let question = "Switch modes to let Aether do it?"
-        showStatus(question)
-        handoffPanel.show(question: question,
+        showStatus(Self.handoffQuestion)
+        handoffPanel.show(question: Self.handoffQuestion,
                           options: AgentMode.allCases.filter(\.acts).map(\.label),
                           choicesOnly: true) { [weak self] answer in
             guard let self else { return }
@@ -800,6 +816,7 @@ final class AppState: ObservableObject {
             runModeCommand(new, origin: origin, observer: observer)
             return
         }
+        closeHandoffQuestion()
         if GuideIntent.isGuideRequest(trimmed), activeGuideId == nil {
             startGuide(trimmed)
             return
@@ -1036,6 +1053,7 @@ final class AppState: ObservableObject {
             companionModel.streamLost()
             updateCompanion()
         case let .guideStep(id, index, total, say, target):
+            closeHandoffQuestion()
             activeGuideId = id
             world.status = "guiding"
             world.currentStep = "Step \(index + 1) of \(total): \(say)"

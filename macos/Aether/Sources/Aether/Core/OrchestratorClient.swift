@@ -530,6 +530,18 @@ final class OrchestratorClient: ObservableObject {
 
     // MARK: dictation and select-and-transform
 
+    /// What to tell the user when the sidecar refused a request: the sentence in its error body
+    /// (`structured_error` in sidecar/errors.py), else `fallback`. Never the body itself.
+    nonisolated static func errorMessage(fromBody data: Data, fallback: String) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return fallback
+        }
+        let error = obj["error"] as? [String: Any]
+        if let message = error?["message"] as? String, !message.isEmpty { return message }
+        if let detail = obj["detail"] as? String, !detail.isEmpty { return detail }
+        return fallback
+    }
+
     private func postJSON(_ path: String, _ body: [String: Any],
                           timeout: TimeInterval = 30) async throws -> [String: Any] {
         var request = sessionsRequest(path, method: "POST")
@@ -554,7 +566,8 @@ final class OrchestratorClient: ObservableObject {
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         guard (200 ... 299).contains(http.statusCode) else {
-            let detail = obj["detail"] as? String ?? String(data: data, encoding: .utf8) ?? "failed"
+            let detail = Self.errorMessage(fromBody: data,
+                                           fallback: "Aether's engine refused the request.")
             throw NSError(domain: "Aether", code: http.statusCode,
                           userInfo: [NSLocalizedDescriptionKey: detail])
         }
@@ -1033,7 +1046,9 @@ final class OrchestratorClient: ObservableObject {
         }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
+            let msg = Self.errorMessage(fromBody: data,
+                                        fallback: "The coding agents did not answer.")
+            throw NSError(domain: "Aether", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
@@ -1068,7 +1083,7 @@ final class OrchestratorClient: ObservableObject {
         applySidecarAuth(&request)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200 ... 299).contains(http.statusCode) else {
-            let msg = String(data: data, encoding: .utf8) ?? "Replay failed"
+            let msg = Self.errorMessage(fromBody: data, fallback: "Replay failed")
             throw NSError(domain: "Aether", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
