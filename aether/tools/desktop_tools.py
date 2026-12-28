@@ -271,8 +271,12 @@ def describe(name: str, args: dict) -> str | None:
     if name == "shortcuts_run":
         return f"run the shortcut '{str(args.get('name', ''))[:50]}'"
     if name == "batch_actions":
-        n = len(args.get("actions") or []) if isinstance(args.get("actions"), list) else 0
-        return f"{n} actions in a row"
+        from ..core.batch_stream import leading_items
+        from ..core.llm import INVALID_ARGS_KEY
+
+        broken_text = args.get(INVALID_ARGS_KEY)
+        items, _ = leading_items(args if broken_text is None else str(broken_text))
+        return f"{len(items)} actions in a row"
     if name == "ask_user":
         return f"ask: {str(args.get('question', ''))[:60]}"
     if name == "quit_app":

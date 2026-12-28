@@ -147,6 +147,7 @@ class _StreamedCall:
     arguments: str = ""
     ended: bool = False          # no more of it can come
     handed_over: bool = False
+    dropped: bool = False        # fragments came after that
     reader: BatchItems = field(default_factory=BatchItems)   # for a batch_actions call
     read: int = 0                # how much of the arguments the reader has seen
     items_sent: int = 0
@@ -186,8 +187,12 @@ class _StreamedCalls:
             arguments: str = "") -> None:
         """One fragment of the call at ``index``."""
         call = self._calls.setdefault(index, _StreamedCall())
-        if call.handed_over:
-            return               # what was handed over is what the response says
+        if call.handed_over:     # what was handed over is what the response says
+            if not call.dropped:
+                call.dropped = True
+                log.debug("Dropped what came for the tool call at index %s after it was handed "
+                          "over (does the server reuse the index?).", index)
+            return
         if id and index not in self._started:
             call.id = id
         call.name = call.name or name
@@ -403,11 +408,10 @@ class LLM:
             if btype == "text":
                 text_parts.append(block.text)
             elif btype == "tool_use":
-                tool_calls.append({
-                    "id": block.id,
-                    "name": block.name,
-                    "input": dict(block.input or {}),
-                })
+                args = dict(block.input or {})
+                if on_tool_call is None and on_batch_item is None:   # else read from the text
+                    args = _call_input(block.name, args)
+                tool_calls.append({"id": block.id, "name": block.name, "input": args})
         in_tok, out_tok = _usage_from_anthropic(resp)
         return LLMResponse(
             model=self.model,
@@ -1217,9 +1221,15 @@ def _call_input(name: str, raw: Any) -> dict:
     started them while the text streamed. So where repairing the text does not give
     those same items first, the marker keeps the whole text for ``leading_items``.
     """
-    if name != BATCH_TOOL or not isinstance(raw, str):
+    if name != BATCH_TOOL:
         return _args_or_marker(raw)
     args = repair_json_args(raw)
+    if args is not None and INVALID_ARGS_KEY in args:
+        # The model wrote the marker itself (it can see one in the history). The text
+        # inside it is not the batch; the real top-level ``actions`` are.
+        return {INVALID_ARGS_KEY: raw if isinstance(raw, str) else json.dumps(raw)}
+    if not isinstance(raw, str):
+        return args if args is not None else _args_or_marker(raw)
     items, _ = leading_items(raw)
     if args is None or leading_items(args)[0][:len(items)] != items:
         return {INVALID_ARGS_KEY: raw}
@@ -1242,7 +1252,7 @@ def _json_to_tool_call(raw: str) -> dict | None:
     return {
         "id": f"local_{uuid.uuid4().hex[:12]}",
         "name": name,
-        "input": dict(obj.get("input") or obj.get("arguments") or {}),
+        "input": _call_input(name, dict(obj.get("input") or obj.get("arguments") or {})),
     }
 
 

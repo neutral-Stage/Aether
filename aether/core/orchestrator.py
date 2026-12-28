@@ -411,13 +411,13 @@ class Agent:
         self._hud_update(step=desc, last_action=desc)
 
         if self.cfg.narrate and name not in (
-            "get_screen_context", "finish", "analyze_screen", "batch_actions",
+            "get_screen_context", "finish", "analyze_screen", BATCH_TOOL,
         ):
             await self.say_async(desc)
 
         spec = self.registry.get(name)
         # A batch with a broken tail still runs its good leading items.
-        broken_batch = (name == "batch_actions" and INVALID_ARGS_KEY in args
+        broken_batch = (name == BATCH_TOOL and INVALID_ARGS_KEY in args
                         and bool(batch_items(args)[0]))
         if INVALID_ARGS_KEY in args and not broken_batch:
             return CallOutcome(
@@ -432,7 +432,7 @@ class Agent:
         if spec and not self.policy.allows_tool(spec):
             return CallOutcome(f"Permission denied for {name} ({spec.permission}).", error=True)
 
-        if name == "batch_actions":
+        if name == BATCH_TOOL:
             if in_batch:
                 return CallOutcome("ERROR: batch_actions cannot be nested.", error=True)
             return await self._execute_batch(args, step=step, rid=rid)

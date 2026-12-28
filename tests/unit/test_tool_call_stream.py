@@ -15,8 +15,9 @@ from aether.core.batch_stream import leading_items
 from aether.core.config import Config
 from aether.core.llm import INVALID_ARGS_KEY, LLMResponse, step_with_tokens
 from aether.core.llm_errors import FailoverLLMClient
-from aether.core.orchestrator import Agent
+from aether.core.orchestrator import Agent, batch_items
 from aether.core.router import RouteDecision, RouteTier
+from aether.tools.registry import DEFAULT_REGISTRY
 
 MESSAGES = [{"role": "user", "content": "hi"}]
 ITEMS = [{"tool": "click", "args": {"x": i}} for i in range(7)]
@@ -24,6 +25,10 @@ ITEMS = [{"tool": "click", "args": {"x": i}} for i in range(7)]
 
 def _batch(items: list) -> str:
     return json.dumps({"actions": items})
+
+
+MARKER_ONLY = json.dumps({INVALID_ARGS_KEY: _batch([{"tool": "press_key"}])})
+MARKER_AND_ACTIONS = MARKER_ONLY[:-1] + ', "actions": [{"tool": "wait"}]}'
 
 
 class Seen:
@@ -185,6 +190,8 @@ def test_a_call_index_that_comes_out_of_order_keeps_the_prefix(monkeypatch) -> N
     _batch(ITEMS[:3])[:-12], '{"actions": [{"tool": "wait"}, oops]}',
     '{"actions": [{"tool": "wait"}]} {"actions": [{"tool": "hover"}]}',
     '{"actions": [{"tool": "wait"}], "actions": [{"tool": "hover"}]}',
+    # the marker for invalid arguments, written by the model itself
+    MARKER_AND_ACTIONS, MARKER_ONLY,
     # longer than the 500 characters an invalid argument is cut to
     _batch([{"tool": "type_text", "args": {"text": "a" * 400}}] * 3)[:-1] + "!"])
 def test_stream_and_final_execution_agree_on_the_items(monkeypatch, text: str) -> None:  # noqa: ANN001
@@ -196,6 +203,41 @@ def test_stream_and_final_execution_agree_on_the_items(monkeypatch, text: str) -
     assert [n for _, n, _ in seen.items] == list(range(len(items)))
     assert items == leading_items(text)[0]
     assert items == leading_items(final.get(INVALID_ARGS_KEY, final))[0]
+
+
+@pytest.mark.parametrize(("text", "items"), [
+    (MARKER_AND_ACTIONS, [{"tool": "wait"}]), (MARKER_ONLY, [])])
+def test_a_marker_the_model_wrote_is_not_read_as_a_batch(monkeypatch, text, items) -> None:  # noqa: ANN001
+    """However the call arrives: streamed or whole, native or written as text."""
+    openai_client, _ = _openai(monkeypatch, [_tc(0, "a", "batch_actions", text), END])
+    anthropic_client, _ = _anthropic(monkeypatch, [("batch_actions", [text])])
+    as_text = json.dumps({"tool": "batch_actions", "input": json.loads(text)})
+    inputs = [
+        openai_client.step("s", MESSAGES, [], on_token=lambda t: None).tool_calls[0]["input"],
+        anthropic_client.step("s", MESSAGES, [], on_token=lambda t: None).tool_calls[0]["input"],
+        _step(anthropic_client, Seen()).tool_calls[0]["input"],
+        llm._json_to_tool_call(as_text)["input"],  # noqa: SLF001
+        llm._parse_ollama_tool_calls({"message": {"tool_calls": [{"function": {  # noqa: SLF001
+            "name": "batch_actions", "arguments": json.loads(text)}}]}})[0]["input"]]
+    assert [batch_items(i)[0] for i in inputs] == [items] * len(inputs)
+
+
+def test_a_marker_in_other_arguments_is_left_to_the_final_response(monkeypatch) -> None:  # noqa: ANN001
+    seen = Seen()
+    args = {"x": 1, INVALID_ARGS_KEY: "{}"}
+    client, _ = _openai(monkeypatch, [_tc(0, "a", "click", json.dumps(args)), END])
+    assert _step(client, seen).tool_calls[0]["input"] == args
+    assert seen.log == []
+
+
+def test_a_reused_call_index_is_logged(monkeypatch, caplog) -> None:  # noqa: ANN001
+    seen = Seen()
+    client, _ = _openai(monkeypatch, [
+        _tc(0, "a", "wait", "{}"), _tc(1, "b", "wait", "{}"),
+        _tc(0, "c", "click", '{"x"'), _tc(0, args=": 1}"), END])
+    with caplog.at_level(logging.DEBUG, logger=llm.__name__):
+        assert [c["id"] for c in _step(client, seen).tool_calls] == ["a", "b"]
+    assert [r.levelname for r in caplog.records if "index 0" in r.getMessage()] == ["DEBUG"]
 
 
 def test_streaming_turns_on_without_on_token(monkeypatch) -> None:  # noqa: ANN001
@@ -482,6 +524,13 @@ def test_execute_batch_with_malformed_tail_runs_the_good_items(minimal_config, m
     ran, text, error = _run_batch(minimal_config, monkeypatch, args)
     assert len(ran) == 2 and not error
     assert text.endswith("The rest of the batch was malformed and did not run.")
+
+
+@pytest.mark.parametrize(("args", "runs"), [
+    ({"actions": _waits(7)}, 5), ({"actions": _waits(3)}, 3), ({"actions": "x"}, 0),
+    ({INVALID_ARGS_KEY: _batch(_waits(2))[:-2] + ", oops"}, 2)])
+def test_a_batch_is_described_by_what_it_will_run(args, runs) -> None:  # noqa: ANN001
+    assert DEFAULT_REGISTRY.describe_call("batch_actions", args) == f"{runs} actions in a row"
 
 
 def test_execute_batch_with_a_malformed_first_item_runs_nothing(minimal_config, monkeypatch) -> None:  # noqa: ANN001
