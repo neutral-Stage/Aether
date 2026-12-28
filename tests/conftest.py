@@ -220,3 +220,24 @@ def _isolated_mode(tmp_path_factory: pytest.TempPathFactory,
     mode.set_default(None)
     yield
     mode.set_default(None)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a Background run and its borrower read from the machine (the front app, the running
+    apps, the pointer, the idle time, which app opens a file) is by default what it is without a
+    Mac. Nothing is brought to the front and no input is posted, also when a test forgets to
+    replace the keyboard. A test that needs a value sets its own fake."""
+    from aether.effectors import apps, executor, system
+    from aether.effectors import input as kbd
+    from aether.perception import accessibility, screen
+
+    monkeypatch.setattr(accessibility, "frontmost_app",
+                        lambda: {"name": "", "pid": -1, "bundle": ""})
+    monkeypatch.setattr(accessibility, "list_running_apps", lambda: [])     # and resolve_app
+    monkeypatch.setattr(screen, "cursor_position", lambda: None)
+    monkeypatch.setattr(executor, "user_idle_seconds", lambda: 0.0)
+    monkeypatch.setattr(executor, "_activate", lambda _pid: False)
+    monkeypatch.setattr(kbd, "CGEventPost", lambda *_event: None, raising=False)
+    monkeypatch.setattr(system, "default_app", lambda _target: "")
+    monkeypatch.setattr(apps, "bundle_id", lambda _name: "")

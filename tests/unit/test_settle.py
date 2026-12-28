@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+from types import SimpleNamespace
 
 import pytest
 
@@ -124,7 +125,9 @@ def test_handlers_no_longer_sleep_themselves(monkeypatch) -> None:  # noqa: ANN0
     def no_sleep(seconds: float) -> None:
         raise AssertionError(f"handler slept {seconds}")
 
-    monkeypatch.setattr(reg.time, "sleep", no_sleep)  # the shared time module
+    # The handlers' own ``time``, not the shared module: other threads sleep too.
+    for module in (reg, dt):
+        monkeypatch.setattr(module, "time", SimpleNamespace(sleep=no_sleep))
     monkeypatch.setattr(reg.kbd, "press_key", lambda *a, **k: None)
     monkeypatch.setattr(reg.kbd, "click", lambda *a, **k: None)
     monkeypatch.setattr(reg.kbd, "scroll", lambda **k: None)
@@ -215,7 +218,7 @@ def _click_rig(monkeypatch, *, axpress: bool = False,  # noqa: ANN001
     r = build_default_registry()
     pauses: list[float] = []
     r.settle_sleep = pauses.append
-    monkeypatch.setattr(reg.time, "sleep", no_sleep)
+    monkeypatch.setattr(reg, "time", SimpleNamespace(sleep=no_sleep))     # not the shared module
     monkeypatch.setattr(reg.kbd, "click", lambda *a, **k: None)
     monkeypatch.setattr(reg, "_try_native_effector", lambda tool, args: native)
     monkeypatch.setattr(reg.ax_actions, "can_press", lambda i: axpress)

@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import functools
 import subprocess
+import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import aether.effectors.executor as ex
+import aether.tools.desktop_tools as dt
 import aether.tools.registry as reg
 from aether.core import mode
 from aether.core import stop as stop_ctl
@@ -18,7 +21,7 @@ from aether.core.config import Config
 from aether.core.orchestrator import Agent
 from aether.core.router import RouteDecision, RouteTier
 from aether.effectors import (apps, applescript, ax_actions, browser, chrome_launcher, clipboard,
-                              computer_use, menus, settle, targeting, windows)
+                              computer_use, menus, settle, system, targeting, windows)
 from aether.effectors import input as kbd
 from aether.perception import accessibility as ax
 from aether.memory.skills import SkillStore
@@ -115,7 +118,11 @@ def bench(mac, monkeypatch, tmp_path) -> Bench:  # noqa: ANN001, F811
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(reg.time, "sleep", mac.sleep)     # the shared time module
+    # The handlers' own ``time``, not the shared module: another thread that sleeps (the fleet's
+    # watchdog) would move the fake clock.
+    for module in (dt, system, clipboard):
+        monkeypatch.setattr(module, "time", SimpleNamespace(sleep=mac.sleep))
+    monkeypatch.setattr(system, "_OK", False)       # else a Mac reads what is selected right now
     monkeypatch.setattr(background, "wait_until",
                         functools.partial(settle.wait_until, sleep=mac.sleep, clock=mac.clock))
     monkeypatch.setattr(background.fast_router, "installed_apps", lambda: {
@@ -185,6 +192,15 @@ def test_a_long_script_leaves_a_user_who_went_elsewhere(bench, monkeypatch) -> N
     assert bench.call("run_applescript", {"source": "beep"}) == "done"
     assert bench.mac.log == [] and bench.mac.front == MAIL
     assert bench.mac.pointer == (77.0, 77.0)
+
+
+def test_the_sleep_of_another_thread_does_not_move_the_clock(bench) -> None:  # noqa: ANN001
+    """The fleet's watchdog sleeps too. It made a busy user look idle on macOS CI."""
+    before = bench.mac.now
+    t = threading.Thread(target=lambda: time.sleep(0.001))
+    t.start()
+    t.join()
+    assert bench.mac.now == before
 
 
 def _site_native(b: Bench, monkeypatch) -> None:  # noqa: ANN001
@@ -1029,8 +1045,6 @@ def test_the_screen_is_that_of_the_working_app(bench, monkeypatch) -> None:  # n
 
 
 def test_the_selection_is_that_of_the_working_app(bench, monkeypatch) -> None:  # noqa: ANN001
-    from aether.effectors import system
-
     def system_wide() -> None:
         raise AssertionError("read the user's app")
 
@@ -1060,8 +1074,6 @@ def test_the_working_app_is_matched_exactly(bench, monkeypatch) -> None:  # noqa
 
 
 def test_what_opens_a_url_or_file_is_the_working_app(bench, monkeypatch, tmp_path) -> None:  # noqa: ANN001
-    from aether.effectors import system
-
     opens = {"https://example.com": SAFARI["bundle"], str(tmp_path): FINDER["bundle"]}
     monkeypatch.setattr(system, "default_app", lambda target: opens.get(target, ""))
     bench.call("open_url", {"url": "https://example.com"})
@@ -1077,8 +1089,6 @@ def test_what_opens_a_url_or_file_is_the_working_app(bench, monkeypatch, tmp_pat
 
 
 def test_a_slow_launch_says_what_to_do(bench, monkeypatch, tmp_path) -> None:  # noqa: ANN001
-    from aether.effectors import system
-
     hint = " It is still starting: name it with app= or open it again before you type."
     monkeypatch.setattr(system, "default_app", lambda target: "com.example.slow")
     path = str(tmp_path)
