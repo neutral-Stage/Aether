@@ -262,6 +262,9 @@ live:
   voice_answer_seconds: 30     # a spoken yes or no counts this long after the prompt, then click
 
 agent:
+  mode: drive                  # until you switch: dry_run | background | drive | guide
+  background_wait_s: 20        # Background: how long to wait for you to pause before giving up on an action
+  dry_run_max_steps: 12        # Dry-run: cap on model turns per task
   max_steps: 40                # safety cap on model turns per task
   cost_cap_usd: 2.0            # stop a task once its estimated model cost reaches this (0 = no cap)
   context_budget_chars: 60000  # collapse the oldest tool output past this much text

@@ -206,3 +206,17 @@ def sidecar_client(monkeypatch: pytest.MonkeyPatch) -> Generator[Any, None, None
 
     with TestClient(server.app) as client:
         yield client
+
+
+@pytest.fixture(autouse=True)
+def _isolated_mode(tmp_path_factory: pytest.TempPathFactory,
+                   monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Each test has its own mode file and no configured default, so none reads the repo's data
+    dir or what an earlier test left."""
+    from aether.core import mode
+
+    path = tmp_path_factory.mktemp("mode") / "mode.json"
+    monkeypatch.setattr(mode, "path", lambda: path)
+    mode.set_default(None)
+    yield
+    mode.set_default(None)

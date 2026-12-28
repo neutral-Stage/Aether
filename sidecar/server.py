@@ -12,6 +12,8 @@ Endpoints:
   POST /stt             transcribe base64 WAV (Groq Whisper or OpenAI)
   POST /tts             synthesize speech (Groq Orpheus TTS)
   POST /tts/stream      chunked/streaming TTS (Phase 10)
+  GET  /mode            the mode in effect; PUT /mode changes it (dry_run, background,
+                        drive, guide)
   GET  /config/voice    voice engine settings from config.yaml
   GET  /config/mcp      sanitized MCP server list (Phase 10)
   POST /config/mcp/reload  reload MCP sessions (Phase 10)
@@ -48,6 +50,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from aether.core.config import load_config
+from aether.core import mode as mode_ctl
 from aether.core import stop as stop_ctl
 from aether.core.orchestrator import Agent
 from aether.core.metrics import MetricsCollector
@@ -117,6 +120,8 @@ from .meetings_api import router as _meetings_router  # noqa: E402
 from .integrations_api import router as _integrations_router  # noqa: E402
 from .live_api import router as _live_router  # noqa: E402
 from . import live_api  # noqa: E402
+from .mode_api import router as _mode_router  # noqa: E402
+from . import mode_api  # noqa: E402
 from . import instant_api  # noqa: E402
 from . import screen_memory_api  # noqa: E402
 from . import questions  # noqa: E402
@@ -142,6 +147,7 @@ app.include_router(_hints_router)
 app.include_router(_meetings_router)
 app.include_router(_integrations_router)
 app.include_router(_live_router)
+app.include_router(_mode_router)
 
 
 @app.on_event("startup")
@@ -149,6 +155,7 @@ async def _fleet_startup() -> None:
     _register_fleet_sink(asyncio.get_running_loop(), _broadcast)
     _register_apps_sink(asyncio.get_running_loop(), _broadcast)
     _reconcile_persisted_state()
+    _set_default_mode()
     MetricsCollector.get().on_run_end = cost_history.record
     try:
         if screen_memory_api.start_if_enabled():
@@ -156,6 +163,15 @@ async def _fleet_startup() -> None:
     except Exception:  # noqa: BLE001 — never block startup
         log.warning("screen memory did not start", exc_info=True)
     asyncio.get_running_loop().run_in_executor(None, _warm_up)     # not waited for
+
+
+def _set_default_mode() -> None:
+    """Tell the mode module the configured ``agent.mode``, once."""
+    try:
+        mode_ctl.set_default(mode_ctl.default_mode(load_config(validate=False)))
+    except Exception:  # noqa: BLE001 — a broken setting must not make Aether act more
+        log.warning("could not read agent.mode; the default is Dry-run", exc_info=True)
+        mode_ctl.set_default("dry_run")
 
 
 def _warm_up() -> None:
@@ -318,6 +334,8 @@ class RunState:
 
 _run_lock = threading.Lock()
 _event_subscribers: list[asyncio.Queue[dict[str, Any]]] = []
+# The listeners of GET /events also stand here. Companion and mode events go only to these.
+_events_only_subscribers: list[asyncio.Queue[dict[str, Any]]] = []
 _subscribers_lock = asyncio.Lock()
 
 # Default concurrency cap (overridable via config sidecar.max_concurrent_runs).
@@ -424,17 +442,30 @@ def _run_state_dict(st: RunState) -> dict[str, Any]:
     }
 
 
+def _put_or_evict(queues: list[asyncio.Queue[dict[str, Any]]], event: dict[str, Any]) -> None:
+    """Put ``event`` on each queue. A full one is dropped from both lists, so that its stream
+    ends and the client subscribes again. Call with ``_subscribers_lock`` held."""
+    dead: list[asyncio.Queue] = []
+    for q in queues:
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            dead.append(q)
+    for q in dead:
+        for listed in (_event_subscribers, _events_only_subscribers):
+            if q in listed:
+                listed.remove(q)
+
+
 async def _broadcast(event: dict[str, Any]) -> None:
     async with _subscribers_lock:
-        dead: list[asyncio.Queue] = []
-        for q in _event_subscribers:
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                dead.append(q)
-        for q in dead:
-            if q in _event_subscribers:
-                _event_subscribers.remove(q)
+        _put_or_evict(_event_subscribers, event)
+
+
+async def _send_events_only(event: dict[str, Any]) -> None:
+    """To the listeners of GET /events, and not into the stream of a run."""
+    async with _subscribers_lock:
+        _put_or_evict(_events_only_subscribers, event)
 
 
 talk_api.set_broadcaster(_broadcast)
@@ -1151,6 +1182,20 @@ def _clear_stop_if_idle() -> None:
 instant_api.configure(busy=_busy, clear_stop=_clear_stop_if_idle)
 
 
+# ---- the mode ----
+
+async def _stop_for_mode() -> None:
+    """The new mode does not act: end what is running, as a spoken "stop" in Live does, and
+    lift the STOP so that a guide can start right after. With nothing running, leave it all."""
+    if not _busy():
+        return
+    await _stop_for_live()
+    _clear_stop_if_idle()
+
+
+mode_api.configure(send=_send_events_only, stop_tasks=_stop_for_mode, audit=lambda: _audit())
+
+
 def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None:
     """Run ``goal`` with no agent if it is an instant command. Blocks. The run it returns is over
     and is not registered yet."""
@@ -1700,12 +1745,13 @@ async def _events_stream() -> AsyncIterator[str]:
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
     async with _subscribers_lock:
         _event_subscribers.append(queue)
+        _events_only_subscribers.append(queue)
     try:
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=_EVENTS_PING_SEC)
             except asyncio.TimeoutError:
-                # If _broadcast evicted us on QueueFull, this queue is now dead
+                # If _broadcast or _send_events_only evicted us on QueueFull, this queue is now dead
                 # (nothing will ever put to it) — end the stream so the client
                 # reconnects with a fresh subscription instead of ping-forever.
                 if queue not in _event_subscribers:
@@ -1715,8 +1761,9 @@ async def _events_stream() -> AsyncIterator[str]:
             yield f"data: {json.dumps(event)}\n\n"
     finally:
         async with _subscribers_lock:
-            if queue in _event_subscribers:
-                _event_subscribers.remove(queue)
+            for listed in (_event_subscribers, _events_only_subscribers):
+                if queue in listed:
+                    listed.remove(queue)
 
 
 @app.get("/events")

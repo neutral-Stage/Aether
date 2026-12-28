@@ -25,6 +25,9 @@
     "agent": {
       "type": "object",
       "properties": {
+        "mode": { "enum": ["dry_run", "background", "drive", "guide"] },
+        "background_wait_s": { "type": "number", "minimum": 0 },
+        "dry_run_max_steps": { "type": "integer", "minimum": 1 },
         "max_steps": { "type": "integer", "minimum": 1, "maximum": 100 },
         "cost_cap_usd": { "type": "number", "minimum": 0 },
         "context_budget_chars": { "type": "integer", "minimum": 0 },
