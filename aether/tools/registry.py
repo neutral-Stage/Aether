@@ -18,6 +18,7 @@ from ..effectors import ax_actions
 from ..effectors import applescript as ascript
 from ..effectors import browser as browser_fx
 from ..effectors import executor
+from ..effectors.announcing import announce, announce_element, pressable_elements
 from ..effectors.settle import wait_until
 from ..tools import background
 from ..tools import delegation as delegate_fx
@@ -77,41 +78,6 @@ def _set_next_settle(ctx: Any, seconds: float | None) -> None:
     # A context that cannot take attributes just gets the tool's own pause.
     with contextlib.suppress(AttributeError):
         ctx.next_settle = seconds
-
-
-def announce(ctx: Any, x: float | None = None, y: float | None = None,
-             w: float = 0.0, h: float = 0.0) -> None:
-    """Say where a handler is about to act: ``x``, ``y`` is the centre, in global screen points.
-    For right before the action (before a borrow), with what the handler knows anyway. Does
-    nothing on a context without the hook, and never raises or waits."""
-    with contextlib.suppress(Exception):
-        hook = getattr(ctx, "announce", None)
-        if hook is not None:
-            hook(None if x is None or y is None else {
-                "x": float(x), "y": float(y), "w": float(w), "h": float(h)})
-
-
-def element_frame(elements: list | None, index: Any) -> tuple[float, float, float, float] | None:
-    """(centre x, centre y, w, h) of the element with this index, as ``announce`` takes it."""
-    for el in elements or []:
-        if el.get("idx") == int(index):
-            return (el["x"] + el["w"] / 2.0, el["y"] + el["h"] / 2.0, el["w"], el["h"])
-    return None
-
-
-def pressable_elements(ctx: Any) -> list:
-    """The elements that an index means when it is pressed (``ax_actions.press_element``): those
-    of the latest read, which can be newer than ``ctx.elements``."""
-    return getattr(getattr(ctx, "world", None), "elements", None) \
-        or getattr(ctx, "elements", None) or []
-
-
-def announce_element(ctx: Any, elements: list | None, index: Any) -> None:
-    """``announce`` for one of ``elements``. Nothing when it is not among them."""
-    with contextlib.suppress(Exception):
-        frame = element_frame(elements, index)
-        if frame is not None:
-            announce(ctx, *frame)
 
 
 def mode_of(ctx: Any) -> str:
@@ -677,7 +643,7 @@ def _h_computer_use_step(args: dict, ctx: AgentContext) -> str:
     if executor.acting_borrower(ctx) is not None:
         return computer_use.computer_use_step(args["instruction"], api_key=key, ctx=ctx)
     try:
-        return computer_use.computer_use_step(args["instruction"], api_key=key)
+        return computer_use.computer_use_step(args["instruction"], api_key=key, ctx=ctx)
     except Exception as e:  # noqa: BLE001
         return f"ERROR: computer-use failed: {e}"
 

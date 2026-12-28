@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..perception import accessibility as ax
+from .announcing import announce
 
 MIN_SCORE = 300
 
@@ -156,7 +157,6 @@ def click_element(query: str, role: str | None = None, app: str | None = None,
     told where the click goes."""
     from . import ax_actions, executor
     from . import input as kbd
-    from ..tools.registry import announce
 
     match, candidates, app_name = find(query, role, app)
     if match is None:

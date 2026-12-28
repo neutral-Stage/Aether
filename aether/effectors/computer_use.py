@@ -102,6 +102,7 @@ def computer_use_step(instruction: str, api_key: str,
 def _step(instruction: str, api_key: str, model: str, ctx: Any) -> str:
     from . import executor
     from . import input as kbd
+    from .announcing import announce
 
     cap = _screenshot()
     inp, text = _call(api_key, model, cap,
@@ -123,16 +124,19 @@ def _step(instruction: str, api_key: str, model: str, ctx: Any) -> str:
                       "middle_click"):
             x, y = pt()
             count = {"double_click": 2, "triple_click": 3}.get(action, 1)
+            announce(ctx, x, y)
             kbd.click(x, y, button="right" if action == "right_click" else "left",
                       count=count)
             did = f"{action} at ({int(x)},{int(y)})"
         elif action == "mouse_move":
             x, y = pt()
+            announce(ctx, x, y)
             kbd.move(x, y)
             did = f"moved the mouse to ({int(x)},{int(y)})"
         elif action == "left_click_drag":
             x0, y0 = pt("start_coordinate")
             x1, y1 = pt()
+            announce(ctx, x0, y0)
             kbd.drag(x0, y0, x1, y1)
             did = f"dragged ({int(x0)},{int(y0)}) → ({int(x1)},{int(y1)})"
         elif action == "scroll":
@@ -141,6 +145,7 @@ def _step(instruction: str, api_key: str, model: str, ctx: Any) -> str:
             direction = str(inp.get("scroll_direction") or "down")
             dy = {"down": -amount, "up": amount}.get(direction, 0)
             dx = {"left": amount, "right": -amount}.get(direction, 0)
+            announce(ctx, x, y)
             kbd.scroll(dx=dx, dy=dy, x=x, y=y)
             did = f"scrolled {direction} {amount} at ({int(x)},{int(y)})"
         elif action == "type":

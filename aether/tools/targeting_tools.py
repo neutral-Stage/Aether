@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 
 from ..effectors import executor, targeting
 from ..effectors import input as kbd
+from ..effectors.announcing import announce, element_frame, pressable_elements
 from ..perception import accessibility as ax
 from ..perception import ocr, screen
 from . import background
@@ -56,12 +57,6 @@ def attach_image(ctx: "AgentContext", path: str) -> str:
     ctx.pending_images.append(model_path)
     ctx.last_model_image = model_path
     return model_path
-
-
-def _announce(ctx: "AgentContext", x: float, y: float, w: float, h: float) -> None:
-    from .registry import announce
-
-    announce(ctx, x, y, w, h)
 
 
 def _click_point(x: float, y: float, args: dict, ctx: "AgentContext") -> None:
@@ -138,7 +133,7 @@ def _click_text(text: str, args: dict, ctx: "AgentContext") -> str:
         return "ERROR: could not map the OCR box to screen points."
     r = pts[0]
     cx, cy = r.x + r.w / 2.0, r.y + r.h / 2.0
-    _announce(ctx, cx, cy, r.w, r.h)
+    announce(ctx, cx, cy, r.w, r.h)
     _click_point(cx, cy, args, ctx)
     more = (f" {len(hits)} matches on screen; pass occurrence=2… for the others."
             if len(hits) > 1 else "")
@@ -294,7 +289,7 @@ def _h_click_mark(args: dict, ctx: "AgentContext") -> str:
         return f"ERROR: no mark {n}. Call mark_screen first."
     if executor.acting_borrower(ctx) is not None:
         background.check_source(ctx.marks_app, background.target_app({}, ctx))
-    _announce(ctx, m["x"], m["y"], m.get("w") or 0.0, m.get("h") or 0.0)
+    announce(ctx, m["x"], m["y"], m.get("w") or 0.0, m.get("h") or 0.0)
     _click_point(float(m["x"]), float(m["y"]), args, ctx)
     return f"Clicked mark {n} '{str(m.get('label', ''))[:60]}' at ({int(m['x'])}, {int(m['y'])})."
 
@@ -323,7 +318,7 @@ def _click_described(desc: str, args: dict, ctx: "AgentContext") -> str:
         if refusal:
             return refusal
     el = getattr(found, "element", None)      # its centre is the point
-    _announce(ctx, found.x, found.y, getattr(el, "w", 0.0), getattr(el, "h", 0.0))
+    announce(ctx, found.x, found.y, getattr(el, "w", 0.0), getattr(el, "h", 0.0))
     _click_point(found.x, found.y, args, ctx)
     by = "the local grounder" if found.source == "grounder" else "the vision model"
     on = f" on '{label[:60]}'" if label else ""
@@ -411,11 +406,9 @@ def resolve_point_target(args: dict, ctx: "AgentContext") -> tuple[float, float,
 
 def would_target(name: str, args: dict, ctx: "AgentContext",
                  ) -> tuple[float, float, float, float] | None:
-    """Where a call that a dry run holds back would act, as ``registry.announce`` takes it. Reads
+    """Where a call that a dry run holds back would act, as ``announce`` takes it. Reads
     the accessibility tree at most: no screenshot, no text recognition and no model. None or an
     error when that does not tell."""
-    from .registry import element_frame, pressable_elements
-
     keys: tuple[str, ...] = ("element_index", "x", "y")
     if name == "click_mark":
         mark = ctx.marks[int(args["mark"])]

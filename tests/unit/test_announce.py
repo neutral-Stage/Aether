@@ -1,12 +1,13 @@
 """Tools say where they are about to act, before they act, and only what they know."""
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import aether.tools.registry as reg
-from aether.effectors import ax_actions, executor, targeting
+from aether.effectors import ax_actions, computer_use, executor, targeting
 from aether.effectors import input as kbd
 from aether.perception import accessibility as ax
 from aether.perception import ocr, screen
@@ -184,6 +185,38 @@ def test_scroll_and_hover_announce_their_point(desk: Desk, monkeypatch) -> None:
     assert desk.call("hover", x=1, y=2) == [at(1.0, 2.0), "hover"]
     monkeypatch.setattr(ax, "focused_window_frame", lambda: None)
     assert desk.call("scroll") == ["scroll"]
+
+
+@pytest.mark.parametrize("action,did,place", [
+    ({"action": "left_click", "coordinate": [30, 40]}, "click", at(30.0, 40.0)),
+    ({"action": "scroll", "coordinate": [30, 40]}, "scroll", at(30.0, 40.0)),
+    ({"action": "mouse_move", "coordinate": [30, 40]}, "move", at(30.0, 40.0)),
+    ({"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [30, 40]}, "drag",
+     at(1.0, 2.0)),
+    ({"action": "type", "text": "hi"}, "type_text", None)])
+def test_computer_use_announces_the_point_it_was_given(
+        desk: Desk, monkeypatch, action, did, place) -> None:  # noqa: ANN001
+    monkeypatch.setattr("aether.core.config.load_config",
+                        lambda **_kw: SimpleNamespace(anthropic_api_key="k"))
+    monkeypatch.setattr(kbd, "move", lambda *_a: desk.log.append("move"))
+    monkeypatch.setattr(computer_use, "_screenshot",
+                        lambda: SimpleNamespace(to_points=lambda x, y: (x, y)))
+    monkeypatch.setattr(computer_use, "_call", lambda *_a: (action, ""))
+    desk.registry.register(reg.ToolSpec("computer_use_step", {}, "input", "reversible",
+                                        handler=reg._h_computer_use_step))  # noqa: SLF001
+    acts = [did] if place is None else [place, did]
+    assert desk.call("computer_use_step", instruction="go") == acts
+    desk.borrows()
+    desk.ctx.borrower.check_still_idle = lambda: None
+    assert desk.call("computer_use_step", instruction="go") == ["borrow", *acts]
+
+
+def test_the_helpers_belong_to_the_lower_layer() -> None:
+    """Effectors announce too, and must not import the tools for it."""
+    from aether.effectors import announcing
+
+    assert announce is announcing.announce
+    assert "tools" not in Path(targeting.__file__).read_text(encoding="utf-8")
 
 
 def test_typing_without_a_known_field_announces_nothing(desk: Desk) -> None:

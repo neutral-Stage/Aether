@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from ..core import mode as mode_ctl
 from ..effectors import clipboard, executor, files, menus, system, windows
 from ..effectors import input as kbd
+from ..effectors.announcing import announce, announce_element
 from ..perception import accessibility as ax
 from . import background
 
@@ -42,13 +43,11 @@ def _point(args: dict, ctx: "AgentContext", prefix: str = "") -> tuple[float, fl
 def _announce(point: tuple[float, float], args: dict, ctx: "AgentContext",
               prefix: str = "") -> None:
     """Announce a point that ``_point`` gave, with its element's size when it is one."""
-    from . import registry
-
     idx = args.get(f"{prefix}index", args.get("element_index") if not prefix else None)
     if idx is not None:
-        registry.announce_element(ctx, ctx.elements, idx)
+        announce_element(ctx, ctx.elements, idx)
     else:
-        registry.announce(ctx, *point)
+        announce(ctx, *point)
 
 
 def _h_scroll(args: dict, ctx: "AgentContext") -> str:
