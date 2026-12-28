@@ -18,12 +18,12 @@ to try on your Mac.
 
 Two more things arrive with later changes in this release: acting while the
 model is still writing (`agent.early_actions`), and a faster local brain
-(`agent.stable_prompt` and `agent.warm_local`). Instant commands inside Live
-also arrive with a later change.
+(`agent.stable_prompt` and `agent.warm_local`).
 
 ## Instant commands
 
 Say one of these with push to talk or after the wake word, or send it to `/run`.
+Most of them also work in Live (see [Instant commands in Live](#instant-commands-in-live)).
 
 | Say | What happens |
 |---|---|
@@ -83,15 +83,32 @@ Safari, Chrome, Edge, Brave, Firefox or Arc.
 - **Some chords are never instant:** ⌘Q, ⌘W, ⌘Return and ⌘Enter (with or
   without more modifiers), ⌘⇧D, ⌘⌥Esc, and Delete or Backspace with any
   modifier. They go to the model, where the usual policy decides.
-- **Refused in Live.** Live's microphone is open, so a stray voice must not act:
-  "click" in any form, "press return", "press enter", "press space", "type", a
-  single letter or digit without ⌘, ⌃ or ⌥, and ⌃M and ⌃J. The one-step
-  requests also go to Live's brain.
 - **No model key needed.** An instant command uses no model, so it works even
   when no key is set up. Everything else still needs one, or a local model.
 - **Same safety.** An instant command uses the same tools, policy check, audit
   log and STOP as a task. If the policy would ask you first (careful mode, for
   example), or the tool fails, the request goes to the model as usual.
+
+### Instant commands in Live
+
+The first table also works in Live, except for what is listed below. The command
+runs at once, nothing is spoken, and the brain is told what was done, so you can
+refer to it later. The sidecar sends the app the label of what was done, but the
+app does not show it in Live yet.
+
+- **Refused in Live.** Live's microphone is open, so a stray voice must not act:
+  "click" in any form, "press return", "press enter", "press space", "type", a
+  single letter or digit without ⌘, ⌃ or ⌥, and ⌃M and ⌃J. These go to Live's
+  brain, and so do the one-step requests and questions like "what app is this".
+- **Your words come first for other things.** An answer to a waiting
+  confirmation or question, "stop" and "goodbye" are never taken as a command.
+- **Not while a task runs.** The brain gets the command then. It also does when
+  you went on talking, or when an earlier question still waits for its answer.
+- **The two brains differ.** The pipeline brain has your words before it answers,
+  so it is skipped. The realtime brain starts to answer before your words arrive
+  as text. It asks for a task instead, and if that task is an instant command, it
+  runs right away and no task is started. This takes a little longer, and the
+  brain may say a few words about it.
 
 ## Switches
 
@@ -190,8 +207,12 @@ building the agent.
    what app is this. After "open Notes", check that Notes has a window before
    Aether goes on.
 5. Say "type a reply to Anna". It should go to the model, not be typed.
-6. In Live, say the same commands. Once instant commands reach Live, check that
-   "click", "press return" and "type hello" still go to the brain.
+6. In Live, with a browser in front, say: scroll down, again, next tab, go back.
+   With the pipeline brain each should act at once, with nothing spoken. With the
+   realtime brain it goes through the brain, which may say a few words. Then ask
+   "what did you just do?": the brain should know. Say "click", "press return"
+   and "type hello": they should go to the brain. Start a task and say "scroll
+   down" while it runs: that should go to the brain too.
 7. Run a three-step task with a cloud model, for example "open Notes, make a new
    note and write milk and eggs". Then run it with the local model.
 8. Read the Speed section again and compare `first_action_ms`,

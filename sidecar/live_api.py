@@ -29,13 +29,14 @@ from aether.core.paths import data_dir
 from aether.core.providers import is_loopback_url
 from aether.live.approval import voice_ok
 from aether.live.brain import Brain, Destination
+from aether.live.instant import STOPPED
 from aether.live.pipeline_brain import PipelineBrain
 from aether.live.realtime_brain import RealtimeBrain
 from aether.live.session import LiveBusy, LiveDeps, LiveSession, LiveSettings, TaskHandle
 from aether.screen_memory import recorder
 from aether.voice.realtime import RealtimeConfig
 
-from . import confirmation, questions, talk_api
+from . import confirmation, instant_api, questions, talk_api
 from .auth import cors_origins, require_auth, ws_auth_ok
 from .errors import redact_error_message
 from .live_frames import Frames
@@ -232,6 +233,25 @@ def _make_brain(cfg: Config, name: str, dests: list[Destination]) -> Brain:
         threshold=float(cfg.get("voice", "vad_energy_threshold", default=0.02)))
 
 
+# ---- instant commands ------------------------------------------------------------------------------
+
+def _run_instant(text: str) -> str | None:
+    """``LiveDeps.instant``. Blocks."""
+    runner = instant_api.runner()
+    if runner is None:
+        return None
+    try:
+        ran = runner.try_run(text, source="live")
+    except Exception:  # noqa: BLE001 - it broke after it began: the brain must not do it again
+        log.exception("An instant command broke off")
+        return STOPPED
+    if ran is None:
+        return None
+    if ran.stopped:
+        return STOPPED
+    return ran.label if ran.silent else None
+
+
 # ---- a session and its socket ----------------------------------------------------------------------
 
 class _Connection:
@@ -369,6 +389,9 @@ class _Connection:
                 raise LiveBusy("Live is over.")
             return await server.start_task(goal, session_id)
 
+        async def instant(text: str) -> str | None:
+            return await asyncio.to_thread(_run_instant, text) if self.active else None
+
         return LiveDeps(
             emit=self._emit,
             start_task=start_task, stop_all=server.stop_all, clear_stop=server.clear_stop,
@@ -377,7 +400,8 @@ class _Connection:
             pending_confirmation=confirmation.pending_for,
             resolve_confirmation=lambda rid, ok: confirmation.resolve_confirmation(rid, ok),
             pending_question=questions.pending_for,
-            resolve_question=questions.resolve_answer)
+            resolve_question=questions.resolve_answer,
+            instant=instant)
 
     async def _ready(self, brain: Brain, dests: list[Destination]) -> None:
         async with self._sending:

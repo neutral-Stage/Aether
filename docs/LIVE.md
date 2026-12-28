@@ -230,7 +230,7 @@ other endpoints. Audio is base64 PCM16, 24 kHz, mono, both ways.
 | Sidecar sends | |
 |---|---|
 | `session.ready` `{brain, model, sends_to}` | `sends_to` is empty when everything stays on this Mac. |
-| `live.state` `{state}` | `listening`, `hearing`, `thinking`, `speaking` or `working`. |
+| `live.state` `{state, detail?}` | `listening`, `hearing`, `thinking`, `speaking` or `working`. `detail` says what an [instant command](SPEED.md#instant-commands-in-live) just did; the state can be the same as before. |
 | `live.transcript` `{role, text, final}` | |
 | `response.output_audio.delta` `{delta, item_id}` | Reply audio. |
 | `live.interrupt` | Stop playback now. |

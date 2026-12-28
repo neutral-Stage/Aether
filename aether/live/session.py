@@ -20,6 +20,7 @@ from . import phrases
 from .approval import PendingConfirm
 from .brain import Brain, Turn
 from .confirm import ConfirmGate, Open
+from .instant import STOPPED, InstantCommands, told
 from .reply import ReplyTracker
 from .screen_source import ScreenSource
 
@@ -55,6 +56,8 @@ class LiveDeps:
     pending_question: Callable[[set[str]], str | None]          # request_id
     resolve_question: Callable[[str, str], bool]
     clock: Callable[[], float] = time.monotonic
+    # Runs an instant command and returns its HUD label or `instant.STOPPED`; None: it is not one
+    instant: Callable[[str], Awaitable[str | None]] | None = None
 
 
 @dataclass
@@ -74,6 +77,7 @@ class LiveSession:
         self.ended = False
         self.run_ids: set[str] = set()
         self.confirms = ConfirmGate(deps, settings, self.run_ids)
+        self._instants = InstantCommands(deps)
 
         self._turn_lock = asyncio.Lock()
         self._helpers: set[asyncio.Task[None]] = set()
@@ -321,7 +325,8 @@ class LiveSession:
             if await self._answered(turn, open_) or self.ended:
                 return
         late = not turn.ready
-        if not late and await self._needs_no_reply(turn, speech):
+        if not late and (await self._needs_no_reply(turn, speech)
+                         or await self._was_instant(turn, speech)):
             return
         png, note, number = None, "", None
         if not self._talked_over(speech):
@@ -390,6 +395,22 @@ class LiveSession:
             await self.end("user")
             return True
         return False
+
+    async def _was_instant(self, turn: Turn, speech: int) -> bool:
+        """Whether nothing is left to do for this turn, whose text is ready, because it was an
+        instant command, now carried out. An earlier turn that still waits for its reply needs
+        the brain, and then the brain gets this one as well."""
+        if (self._task or self._task_starting or self._stops or self._reply.unanswered
+                or self._talked_over(speech)):
+            return False
+        text = await turn.text(0) or ""
+        label = await self._instants.run(text)
+        if label is None:
+            return self.ended
+        if label != STOPPED:
+            self._updates.append((told(text, label), False))
+            await self._show_state(label)
+        return True
 
     async def _watch_late_text(self, turn: Turn, number: int | None) -> None:
         """Carry out a command whose text comes late. ``number`` is the reply to that turn: a
@@ -487,9 +508,12 @@ class LiveSession:
         self._task_starting = True
         self._task_stopped = False
         try:
+            label = None if self._stops else await self._instants.run(goal)
+            if label:
+                return "Stopped." if label == STOPPED else f"Done: {label}."
             handle = await self.deps.start_task(goal, self.session_id)
-        except LiveBusy:
-            return "Aether is busy with another task right now, so this one was not started."
+        except LiveBusy as exc:
+            return f"Aether is busy, so the task was not started: {exc}"
         finally:
             self._task_starting = False
         self.run_ids.add(handle.run_id)
@@ -561,10 +585,12 @@ class LiveSession:
         self._helpers.add(helper)
         helper.add_done_callback(self._helpers.discard)
 
-    async def _show_state(self) -> None:
-        if self.state != self._shown_state:
+    async def _show_state(self, detail: str = "") -> None:
+        """Tell the app the state if it changed, or if there is a ``detail`` to show with it."""
+        if detail or self.state != self._shown_state:
             self._shown_state = self.state
-            await self._emit({"type": "live.state", "state": self.state})
+            event = {"type": "live.state", "state": self.state}
+            await self._emit({**event, "detail": detail} if detail else event)
 
     async def _report(self, what: str, exc: Exception) -> None:
         log.warning("%s: %s", what, exc)

@@ -355,6 +355,15 @@ def test_aether_in_front_and_live_source_rules(world: World) -> None:
     assert world.tools == ["scroll", "open_app"]
 
 
+@pytest.mark.parametrize("text", ["what app is this", "open Safari", "volume 30", "mute",
+                                  "open my Downloads", "press return", "type hello"])
+def test_live_leaves_questions_and_one_step_requests_to_the_brain(world: World, text) -> None:
+    assert world.run(text) is not None          # instant anywhere else
+    world.registry.calls.clear()
+    assert world.run(text, source="live") is None
+    assert world.registry.calls == []
+
+
 def test_empty_and_long_text_never_match(world: World) -> None:
     assert world.run("") is None and world.run("   ") is None
     assert world.run("scroll down " * 100) is None

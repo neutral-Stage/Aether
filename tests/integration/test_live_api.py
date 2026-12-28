@@ -15,12 +15,15 @@ from aether.core import stop as stop_ctl
 from aether.core.config import Config
 from aether.core.llm import LLMResponse
 from aether.core.metrics import MetricsCollector
+from aether.core.policy import Policy, PolicyConfig
 from aether.live.audio import pcm_to_wav
 from aether.live.brain import Turn
 from aether.live.session import LiveBusy, TaskHandle
 from aether.screen_memory.privacy import WindowState
 from sidecar import confirmation, live_api, live_frames, live_speech, questions, server, session_store
+from sidecar.instant_api import InstantRunner
 
+from tests.unit.test_instant_runner import FakeAudit, FakeRegistry
 from tests.unit.test_live_session import FakeBrain
 
 MAKE_BRAIN = live_api._make_brain     # the real one
@@ -360,6 +363,80 @@ def test_do_task_runs_through_run_gate(world) -> None:
         output = world.run(world.brains[0].sink.on_tool_call, "do_task", {"goal": "open Notes"})
         assert "started" in output
         assert world.calls("start_task") == [("open Notes", live_api._active.session.session_id)]
+
+
+# ---- instant commands --------------------------------------------------------------------------
+
+@pytest.fixture
+def instant_tools(use_instant_runner) -> FakeRegistry:  # noqa: ANN001
+    """The runner on fake tools, with Safari in front."""
+    tools = FakeRegistry()
+    use_instant_runner(InstantRunner(
+        registry=tools, policy=Policy(PolicyConfig()), ctx=object(), audit=FakeAudit(),
+        metrics=MetricsCollector.get(), front_bundle=lambda: "com.apple.Safari",
+        front_app=lambda: "Safari", pointer=lambda: (1, 2), busy=lambda: False,
+        clear_stop=stop_ctl.reset))
+    return tools
+
+
+def test_a_live_turn_runs_an_instant_command(world, instant_tools) -> None:
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        ws.send_json({"type": "input_text", "text": "scroll down"})
+        assert ws.receive_json() == {
+            "type": "live.state", "state": "listening", "detail": "Scrolled down"}
+        assert [name for name, _, _ in instant_tools.calls] == ["scroll"]
+        until(lambda: world.calls("add_context"))
+        assert world.calls("add_context") == [
+            ("The user said: scroll down. Done without you: Scrolled down.", False)]
+        assert not world.calls("respond") and not world.handles
+
+
+@pytest.mark.parametrize("text", ["click", "press return", "type hello", "what app is this",
+                                  "volume 30"])
+def test_what_is_not_instant_in_live_goes_to_the_brain(world, instant_tools, text) -> None:
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        ws.send_json({"type": "input_text", "text": text})
+        until(lambda: world.calls("respond"))
+        assert instant_tools.calls == [] and not world.calls("add_context")
+
+
+def test_do_task_runs_an_instant_command_without_a_task(world, instant_tools) -> None:
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        do_task = world.brains[0].sink.on_tool_call
+        assert world.run(do_task, "do_task", {"goal": "next tab"}) == "Done: Switched to the next tab."
+        instant_tools.on_dispatch = lambda: stop_ctl.trigger("test")
+        assert world.run(do_task, "do_task", {"goal": "scroll down 3 pages"}) == "Stopped."
+        assert not world.handles and len(instant_tools.calls) == 2
+
+
+def test_a_command_that_breaks_after_acting_is_not_done_again(
+        world, instant_tools, monkeypatch) -> None:
+    def broken(*_a, **_kw) -> None:
+        raise OSError("disk full")
+    monkeypatch.setattr(FakeAudit, "record", broken)
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        world.run(world.brains[0].user_text, "scroll down")
+        assert len(instant_tools.calls) == 1 and not world.calls("respond")
+
+
+def test_no_instant_command_once_live_is_over(world, instant_tools) -> None:
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        instant = live_api._active.session.deps.instant
+        assert world.run(instant, "scroll down") == "Scrolled down"
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "live.ended"
+        assert world.run(instant, "scroll down") is None
+    assert len(instant_tools.calls) == 1
 
 
 async def ask(run_id: str, meta: dict) -> dict:
