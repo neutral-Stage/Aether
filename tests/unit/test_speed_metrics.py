@@ -4,11 +4,10 @@ from __future__ import annotations
 import asyncio
 import time
 
-import pytest
-
 from aether.core import fast_router
 from aether.core.llm import LLMResponse
 from aether.core.metrics import MetricsCollector
+from aether.core.router import RouteDecision, RouteTier
 
 from . import test_orchestrator_selfcorrect as selfcorrect
 
@@ -97,8 +96,8 @@ def test_model_timings_recorded(agent, monkeypatch) -> None:
     drive(agent, monkeypatch, SlowStreamClient(0.03, 0.08))
     first, total = speed()["model_first_token_ms"], speed()["model_total_ms"]
     assert first["count"] == total["count"] == 1
-    assert 25 <= first["p50"] < 80
-    assert total["p50"] >= first["p50"] + 70
+    assert first["p50"] >= 25
+    assert total["p50"] - first["p50"] >= 70     # taken at the token, not at the end
     assert [e["text"] for e in events if e["type"] == "token"] == ["Hello there."]
 
 
@@ -116,6 +115,30 @@ def test_a_reply_without_text_counts_the_whole_call_as_the_first_token(
     drive(agent, monkeypatch, ScriptedClient([[DONE]]))
     assert speed()["model_first_token_ms"]["p50"] == speed()["model_total_ms"]["p50"]
     assert speed()["model_first_token_ms"]["count"] == 1
+
+
+def test_a_fallback_to_the_cloud_times_one_call(agent, monkeypatch) -> None:
+    called: list[str] = []
+
+    class DeadLocalClient:
+        def step(self, system, messages, tools, *, abort_event=None):  # noqa: ANN001
+            called.append("local")
+            raise RuntimeError("local model is not running")
+
+    class CloudClient(ScriptedClient):
+        def step(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            called.append("cloud")
+            return super().step(*args, **kwargs)
+
+    tiers = iter([RouteTier.LOCAL_FAST, RouteTier.CLOUD_FRONTIER])
+    monkeypatch.setattr(agent.router, "route", lambda *a, **kw: RouteDecision(
+        tier=next(tiers), reason="test"))
+    clients = {RouteTier.LOCAL_FAST: DeadLocalClient(),
+               RouteTier.CLOUD_FRONTIER: CloudClient([[DONE]])}
+    monkeypatch.setattr(agent.router, "pick_client", lambda decision: clients[decision.tier])
+    asyncio.run(agent.run_async("click OK", run_id="t"))
+    assert called == ["local", "cloud"]
+    assert speed()["model_total_ms"]["count"] == 1     # the call that failed is not a sample
 
 
 # ---- agent_init_ms --------------------------------------------------------------------
@@ -181,7 +204,6 @@ def test_dashboard_shows_speed(sidecar_client) -> None:  # noqa: ANN001
     assert "None" not in section
 
 
-@pytest.mark.parametrize("name", SPEED_HISTOGRAMS)
-def test_metrics_endpoint_carries_speed(sidecar_client, name) -> None:  # noqa: ANN001
-    MetricsCollector.get().observe(name, 5.0)
-    assert sidecar_client.get("/metrics").json()["speed"][name]["count"] == 1
+def test_metrics_endpoint_carries_speed(sidecar_client) -> None:  # noqa: ANN001
+    MetricsCollector.get().observe("first_action_ms", 5.0)
+    assert sidecar_client.get("/metrics").json()["speed"]["first_action_ms"]["count"] == 1

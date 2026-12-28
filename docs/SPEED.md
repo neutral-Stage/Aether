@@ -6,7 +6,7 @@ to try on your Mac.
 ## What got faster
 
 - **Instant commands.** Simple things like "scroll down" or "next tab" run with
-  no model at all, and with no pause after them. The HUD shows what was done and
+  no model at all, and with no settle pause after them. The HUD shows what was done and
   nothing is spoken.
 - **One-step requests.** Opening or quitting an app, opening a folder, volume,
   mute and "what app is this" now run the same way, without building an agent
@@ -137,9 +137,12 @@ curl -s -H "Authorization: Bearer $AETHER_SIDECAR_TOKEN" http://127.0.0.1:8765/m
 | `instant_ms` | From the text of an instant command to its last action sent. |
 | `agent_init_ms` | Setting up the agent before a task starts. |
 | `model_first_token_ms` | From asking the model to its first piece of text. A reply with no text (only tool calls), or from a model that does not stream, counts the whole call. |
-| `model_total_ms` | One whole model call. |
+| `model_total_ms` | One whole model call. A call that fails or is stopped is not counted. |
 | `early_actions` | Tool calls started before the reply ended. Stays 0 until that change arrives. |
 | `stable_prompt_steps` | Model steps that used the stable prompt. Stays 0 until that change arrives. |
+
+`model_first_token_ms` is recorded only when something is listening for tokens
+(the app, Live), so command-line runs add no samples to it.
 
 How to read them:
 
@@ -153,10 +156,14 @@ How to read them:
 
 ## Pauses that remain
 
+There are two kinds of waiting. Read them apart before you tune anything.
+
+### Settle pauses, after an action
+
 After some actions the agent waits a moment so the screen can settle before it
-looks again. Instant commands skip these pauses. They are left as they were
-because checking the result depends on them; tune them once you have numbers
-from a real Mac.
+looks again. Instant commands skip these. They are left as they were because
+checking the result depends on them; tune them once you have numbers from a
+real Mac.
 
 | Tool | Pause | Why |
 |---|---|---|
@@ -168,12 +175,37 @@ from a real Mac.
 | `drag` | 0.3 s | the drop lands |
 | `menu_item` | 0.4 s | the menu closes and the command runs |
 | `focus_window` | 0.4 s | the window comes forward |
-| `open_app` | until the window is there, 1 s at most | the next look must see the new app |
-| `hover` | what was asked (0.2 to 5 s) | the hover lasts that long |
-| `wait` | what was asked | it is the wait tool |
 
-There is no pause after a failed action, or after `click` by element index or
-in a background app.
+There is no settle pause after a failed action. `click` also has none when it
+names a background app, or when it names an element by index and accessibility
+can press it with a single left click. A double click, a right click or an
+element that can't be pressed that way is clicked at its point, with the 0.3 s.
+
+### Waits inside a tool
+
+These are part of doing the action, so instant commands wait for them too. An
+instant "open Safari" still waits for the window, and that time counts in
+`instant_ms`. An instant "type" with an emoji in it still pastes.
+
+| Tool | Wait | Why |
+|---|---|---|
+| `open_app` | until the app is in front with a window (held 0.2 s), 1 s at most | the next look must see the new app |
+| `open_url`, `open_path` | 0.5 s | the app that opens gets a moment |
+| `type_text` by paste (over 200 characters, or emoji) | about 0.65 s | 0.05 s before ⌘V, then 0.6 s before your clipboard is put back |
+| `type_text` typed key by key | 0.005 s a character | apps keep up with the keys |
+| `click` in a background app, by x and y | 0.4 s | the app comes forward before the click |
+| any click at a point | 0.02 s a click | the click registers |
+| `scroll` | 0.02 s, then 0.01 s for every 10 lines | the pointer arrives and apps keep up |
+| `drag` | 0.03 s, then the drag itself (0.5 s, or 0.1 to 3 s as asked) | the app sees a real drag |
+| `get_selected_text` | 0.25 s, only when it has to copy with ⌘C | the clipboard fills |
+| `safari_open_url` | checks every 0.2 s for a page title, about 5 s at most | the page loads |
+| `browser_attach` | 1.5 s, then checks every 0.5 s for about 8 s | Chrome quits and starts again |
+| `hover` | what was asked (0.2 to 5 s) | the hover lasts that long |
+| `wait` | what was asked, 30 s at most | it is the wait tool |
+| `computer_use_step` (beta) | what the model asks, 5 s at most | only when its step is a wait |
+
+The `browser_*` tools also wait for the page or the element they need, as long
+as that takes, up to their own time limits.
 
 ## Offline benchmark
 
