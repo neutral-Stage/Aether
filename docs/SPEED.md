@@ -1,0 +1,196 @@
+# Speed
+
+This guide covers what makes Aether quick, how to see how quick it is, and what
+to try on your Mac.
+
+## What got faster
+
+- **Instant commands.** Simple things like "scroll down" or "next tab" run with
+  no model at all, and with no pause after them. The HUD shows what was done and
+  nothing is spoken.
+- **One-step requests.** Opening or quitting an app, opening a folder, volume,
+  mute and "what app is this" now run the same way, without building an agent
+  first.
+- **Opening apps.** `open_app` used to wait a full second. Now it goes on once
+  the app is in front and has a window (held for 0.2 s), and waits at most 1 s.
+- **Numbers.** `/dashboard` has a Speed section, and there is an offline
+  benchmark.
+
+Two more things arrive with later changes in this release: acting while the
+model is still writing (`agent.early_actions`), and a faster local brain
+(`agent.stable_prompt` and `agent.warm_local`). Instant commands inside Live
+also arrive with a later change.
+
+## Instant commands
+
+Say one of these with push to talk or after the wake word, or send it to `/run`.
+
+| Say | What happens |
+|---|---|
+| scroll up, scroll down | scrolls 10 lines at the pointer |
+| scroll down a bit (or a little) | 3 lines |
+| scroll down half a page | 15 lines |
+| scroll down a page, page down, page up | 30 lines |
+| scroll down 3 pages | 30 lines, 3 times (5 pages at most) |
+| scroll down 4 | 20 lines (5 for each step, 50 at most) |
+| scroll to the top, scroll to the bottom | ⌘↑, ⌘↓ |
+| again, a little more | the last instant scroll again, or half of it, within 15 s |
+| next tab, previous tab | ⌃Tab, ⌃⇧Tab |
+| new tab | ⌘T (browsers only) |
+| go back, go forward | ⌘[, ⌘] (browsers only) |
+| reload, refresh | ⌘R (browsers only) |
+| find | ⌘F (browsers only) |
+| zoom in, zoom out | ⌘=, ⌘- |
+| undo, redo | ⌘Z, ⌘⇧Z |
+| copy, paste, select all | ⌘C, ⌘V, ⌘A |
+| press command T, press escape | that key or chord |
+| click, double click, right click | at the pointer |
+| type hello | types "hello" |
+
+And the one-step requests:
+
+| Say | What happens |
+|---|---|
+| open Safari, switch to Mail | opens or switches to an installed app |
+| quit Safari, close Notes | quits it |
+| open my Downloads, go to the desktop | shows the folder in Finder |
+| volume 30, louder, turn the volume down | changes the volume |
+| mute, unmute | mutes or unmutes |
+| what app is this | tells you the front app |
+
+"Browsers only" means the front app has to be a browser Aether knows, such as
+Safari, Chrome, Edge, Brave, Firefox or Arc.
+
+### The rules
+
+- **The whole sentence has to be the command.** "Please", "can you", "Hey
+  Aether" and "thanks" are fine around it. "Scroll down and click the first
+  link" goes to the model.
+- **Short only.** A command can be up to 60 characters. For "type", the text can
+  be up to 80.
+- **The first table is for voice.** Those commands act on the app in front.
+  When Aether itself is in front (you typed into the command bar or the chat),
+  they go to the model. The one-step requests work from anywhere.
+- **Not while a task runs.** While any task is running, or a stopped one is
+  still winding down, nothing is instant, so keystrokes never mix with the
+  agent's.
+- **"type" is for plain dictation.** If it reads like a task, it goes to the
+  model: text that starts with words like "a", "an", "the" or "my", text with
+  "and", "then", "to", "for", "with", "into" or "about", a comma or a question
+  mark, more than one sentence, or words like "press", "click" or "send". Put
+  the text in quotes to type it exactly. Without quotes, a final full stop is
+  dropped.
+- **Some chords are never instant:** ⌘Q, ⌘W, ⌘Return and ⌘Enter (with or
+  without more modifiers), ⌘⇧D, ⌘⌥Esc, and Delete or Backspace with any
+  modifier. They go to the model, where the usual policy decides.
+- **Refused in Live.** Live's microphone is open, so a stray voice must not act:
+  "click" in any form, "press return", "press enter", "press space", "type", a
+  single letter or digit without ⌘, ⌃ or ⌥, and ⌃M and ⌃J. The one-step
+  requests also go to Live's brain.
+- **Same safety.** An instant command uses the same tools, policy check, audit
+  log and STOP as a task. If the policy would ask you first (careful mode, for
+  example), or the tool fails, the request goes to the model as usual.
+
+## Switches
+
+In `config.yaml`, under `agent`:
+
+| Switch | Default | What it does |
+|---|---|---|
+| `fast_router` | `true` | Instant commands and one-step requests. Off sends everything to the model. |
+| `early_actions` | `true` | Start tool calls while the reply is still streaming. Arrives with a later change in this release; it does nothing yet. |
+| `stable_prompt` | `auto` | Keep the prompt's fixed part the same through a run so a local model reuses its cache (`auto`, `on`, `off`). Arrives with a later change in this release; it does nothing yet. |
+| `warm_local` | `true` | Load a local model before your first request. Arrives with a later change in this release; it does nothing yet. |
+
+## The numbers
+
+Open `/dashboard` on the sidecar (normally `http://127.0.0.1:8765/dashboard`)
+and look at **Speed**. The same values are in `/metrics` under `speed`. If you
+set `AETHER_SIDECAR_TOKEN`, both need it:
+
+```bash
+curl -s -H "Authorization: Bearer $AETHER_SIDECAR_TOKEN" http://127.0.0.1:8765/metrics
+```
+
+| Name | What it measures |
+|---|---|
+| `first_action_ms` | From the start of a task to its first tool. Includes reading the screen, the model, and any time you took to confirm. One per task; a task that uses no tool has none. |
+| `instant_ms` | From the text of an instant command to its last action sent. |
+| `agent_init_ms` | Setting up the agent before a task starts. |
+| `model_first_token_ms` | From asking the model to its first piece of text. A reply with no text (only tool calls), or from a model that does not stream, counts the whole call. |
+| `model_total_ms` | One whole model call. |
+| `early_actions` | Tool calls started before the reply ended. Stays 0 until that change arrives. |
+| `stable_prompt_steps` | Model steps that used the stable prompt. Stays 0 until that change arrives. |
+
+How to read them:
+
+- **p50** is the typical case: half were faster. **p95** is the slow end.
+- The times cover the last 200 samples since the sidecar started. Restarting
+  clears them.
+- Instant commands are not in `first_action_ms`. Compare it with `instant_ms`
+  to see what skipping the model saves.
+- A first task that is much slower than the rest is usually a cold start: a
+  local model loading, or files read for the first time.
+
+## Pauses that remain
+
+After some actions the agent waits a moment so the screen can settle before it
+looks again. Instant commands skip these pauses. They are left as they were
+because checking the result depends on them; tune them once you have numbers
+from a real Mac.
+
+| Tool | Pause | Why |
+|---|---|---|
+| `press_key` | 0.2 s | the app reacts to the key |
+| `scroll` | 0.25 s | the view moves |
+| `click` (at a point) | 0.3 s | the app reacts to the click |
+| `click` (native effector, beta) | 0.2 s | same, on the newer path |
+| `click_element`, `click_text`, `click_mark`, `click_described` | 0.3 s | same |
+| `drag` | 0.3 s | the drop lands |
+| `menu_item` | 0.4 s | the menu closes and the command runs |
+| `focus_window` | 0.4 s | the window comes forward |
+| `open_app` | until the window is there, 1 s at most | the next look must see the new app |
+| `hover` | what was asked (0.2 to 5 s) | the hover lasts that long |
+| `wait` | what was asked | it is the wait tool |
+
+There is no pause after a failed action, or after `click` by element index or
+in a background app.
+
+## Offline benchmark
+
+```bash
+make bench-speed
+# or: python scripts/bench_speed.py --runs 5 --token-delay-ms 20 --tool-delay-ms 20
+```
+
+It uses a fake model that writes at a set speed and fake tools that take a set
+time, so it needs no network and no Mac. It shows the typical time to the first
+action and to the end for:
+
+- `instant`: "scroll down"
+- `one_action`: a task with one tool call
+- `batch_of_three_off` and `batch_of_three_on`: three actions in one reply, with
+  early actions off and on (the two match until early actions arrive)
+
+Use it to compare the scenarios and to catch regressions. It does not tell you
+what your Mac will do. It leaves out reading the screen, the settle pauses and
+building the agent.
+
+## Check it on a real Mac
+
+1. Restart the sidecar, open `/dashboard` and note the Speed section.
+2. With push to talk, with a browser in front, say: scroll down, again, a little
+   more, page up, scroll to the top, scroll to the bottom, new tab, next tab,
+   previous tab, go back, go forward, reload, find, zoom in, zoom out.
+3. In a text editor, say: type hello, select all, copy, paste, undo, redo,
+   press command T, press escape, click, double click, right click.
+4. Say: open Safari, quit Safari, open my Downloads, volume 30, mute, unmute,
+   what app is this. After "open Notes", check that Notes has a window before
+   Aether goes on.
+5. Say "type a reply to Anna". It should go to the model, not be typed.
+6. In Live, say the same commands. Once instant commands reach Live, check that
+   "click", "press return" and "type hello" still go to the brain.
+7. Run a three-step task with a cloud model, for example "open Notes, make a new
+   note and write milk and eggs". Then run it with the local model.
+8. Read the Speed section again and compare `first_action_ms`,
+   `model_first_token_ms`, `model_total_ms` and `instant_ms` for the two models.
