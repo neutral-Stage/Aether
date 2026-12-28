@@ -246,6 +246,25 @@ def test_global_stop_and_timeout_pause() -> None:
     assert asyncio.run(paused()) == ("paused", "done")
 
 
+def test_a_stop_from_before_does_not_end_a_guide() -> None:
+    FakeDetector.plan = [2, 1, 1]
+    stop_ctl.set_flag()
+    try:
+        assert asyncio.run(_session([]).run()) == "done"
+        # But one that comes now does, although the flag was on already.
+        FakeDetector.plan = [10_000]
+
+        async def stop_again() -> str:
+            task = asyncio.ensure_future(_session([]).run())
+            await asyncio.sleep(0.05)
+            stop_ctl.set_flag()
+            return await asyncio.wait_for(task, 2)
+
+        assert asyncio.run(stop_again()) == "stopped"
+    finally:
+        stop_ctl.reset()
+
+
 def test_guide_endpoints(sidecar_client, monkeypatch) -> None:  # noqa: ANN001
     from aether.core.config import Config
     from sidecar import guide_api

@@ -152,6 +152,8 @@ DRY_NOTE = ("Mode: Dry-run. Nothing you do is carried out. Plan as if each step 
             "is added for you.")
 GUIDE_NOTE = ("Mode: Guide. You may not act. Answer, point with point_at, or start a guide with "
               "start_guide.")
+# Where no guide can be started (the command line).
+GUIDE_NOTE_NO_START = "Mode: Guide. You may not act. Answer, or point with point_at."
 _MODE_NOTES = {"dry_run": DRY_NOTE, "guide": GUIDE_NOTE}
 REPEATED_ID = ("This did not run: its call id repeats that of an earlier call in the same reply. "
                "Make the call again if it is still needed.")
@@ -235,6 +237,8 @@ class Agent:
     _over: threading.Event | None = None
     # Whether the latest call got as far as its tool.
     _tool_began = False
+    # What this run ends with, once it has started a guide.
+    _guiding: str | None = None
     # Completes the trace of a batch that began while the reply streamed (_early_executor).
     _batch_record: Callable[[dict, str], None] | None = None
 
@@ -266,6 +270,9 @@ class Agent:
         # ask_user hook: (question, options) -> answer, or None on timeout/skip.
         # The sidecar sets it (question event + POST /answer); CLI uses stdin.
         self.ask_async: Callable[[str, list[str]], Awaitable[str | None]] | None = None
+        # start_guide hook: goal -> the state of the guide session it started, which goes on by
+        # itself. Raises when it cannot. The sidecar sets it; without it there is no such tool.
+        self.start_guide_async: Callable[[str], Awaitable[dict]] | None = None
         # Structured run events (tool_call, tool_result, screenshot, text, plan,
         # question) for the app's step log; no-op unless the sidecar sets it.
         self.emit: Callable[[dict], None] | None = None
@@ -409,9 +416,21 @@ class Agent:
         return TokenGate(lambda text: self._emit({"type": "token", "step": step,
                                                   "text": text}))
 
+    def _can_start_guide(self) -> bool:
+        return self.mode == "guide" and self.start_guide_async is not None
+
+    def _mode_note(self) -> str | None:
+        """What the model is told about the mode at every step."""
+        if self.mode == "guide" and not self._can_start_guide():
+            return GUIDE_NOTE_NO_START
+        return _MODE_NOTES.get(self.mode)
+
     def _schemas(self) -> list[dict]:
-        """Tool schemas offered to the model (make_tool only when the toolsmith is on)."""
+        """Tool schemas offered to the model (make_tool only when the toolsmith is on,
+        start_guide only when it can start one)."""
         schemas = self.registry.schemas()
+        if not self._can_start_guide():
+            schemas = [s for s in schemas if s.get("name") != "start_guide"]
         if not self.toolsmith.enabled:
             schemas = [s for s in schemas if s.get("name") != "make_tool"]
         return schemas
@@ -587,6 +606,8 @@ class Agent:
             return await self._ask_user(args, rid=rid)
         if name == "point_at":
             return await self._point_at(args, step=step)
+        if name == "start_guide":
+            return await self._start_guide(args, step=step)
         if name == "make_tool" and spec:
             gated = self._mode_gate(name, spec, args, desc, step=step, rid=rid)
             if gated is not None:
@@ -688,7 +709,8 @@ class Agent:
         self.focus.observe(name, args, self.world)
 
         if name == "finish":
-            return CallOutcome(str(args.get("message", "Done.")), finished=True)
+            return CallOutcome(self._guiding or str(args.get("message", "Done.")),
+                               finished=True)
 
         # Verify-after-act: snapshot before actions that should change the screen.
         # Shell, file, network, agent and self-written tools leave the UI alone, so
@@ -862,6 +884,35 @@ class Agent:
                     "targets": [target.as_dict()]})
         return CallOutcome(f"Pointing at '{label or 'that spot'}' for the user at "
                            f"({int(x)}, {int(y)}).")
+
+    async def _start_guide(self, args: dict, *, step: int) -> CallOutcome:
+        """Start a guide session for a goal, which ends this run and goes on without it."""
+        from ..tools.desktop_tools import START_GUIDE_REFUSED
+
+        if not self._can_start_guide():
+            return CallOutcome(START_GUIDE_REFUSED, error=True)
+        goal = " ".join(str(args.get("goal") or "").split())
+        if not goal:
+            return CallOutcome("ERROR: start_guide needs a goal.", error=True)
+        if self._guiding:
+            return CallOutcome("A guide is already running. Nothing new was started.")
+        # Planning the steps can take a while. A run that ends in it starts no guide.
+        starting = asyncio.ensure_future(self.start_guide_async(goal))
+        try:
+            while not starting.done():
+                self._check_stop()
+                await asyncio.wait({starting}, timeout=0.1)
+            state = starting.result()
+        except stop_ctl.StopRequested:
+            raise
+        except Exception as e:  # noqa: BLE001 - the model can still answer or point
+            log.info("step %s: could not start the guide", step, exc_info=True)
+            return CallOutcome("ERROR: could not start the guide: "
+                               f"{self.policy.redact_text(str(e))}", error=True)
+        finally:
+            starting.cancel()     # does nothing once it is done
+        self._guiding = f"Guiding you: {state['total']} steps."
+        return CallOutcome(self._guiding, finished=True)
 
     async def _ask_user(self, args: dict, *, rid: str) -> CallOutcome:
         """Ask the user a question and wait (STOP-aware) for the answer."""
@@ -1210,7 +1261,7 @@ class Agent:
     async def _request(self, goal: str, messages: list[dict], decision, *,  # noqa: ANN001
                        correction: str | None, budget_note: str | None) -> tuple[str, list[dict]]:
         """The system prompt and the messages to send for this step."""
-        notes = {"mode_note": _MODE_NOTES.get(self.mode), "correction": correction,
+        notes = {"mode_note": self._mode_note(), "correction": correction,
                  "budget_note": budget_note,
                  "replan_note": REPLAN_NOTE if self.world.needs_replan else None}
         if self._stable_system is None:
@@ -1598,6 +1649,7 @@ class Agent:
         # next goal — neither reset nor seed was called anywhere before now.
         self._ro2_grants.clear()
         self.would_steps = []
+        self._guiding = None
         self.redacted_count = 0
         self._tool_repairs.clear()
         self.focus.reset()

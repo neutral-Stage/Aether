@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "tool_count": 80,
+  "tool_count": 81,
   "tools": [
     {
       "name": "get_screen_context",
@@ -201,6 +201,10 @@
     {
       "name": "ask_user",
       "file": "ask_user.json"
+    },
+    {
+      "name": "start_guide",
+      "file": "start_guide.json"
     },
     {
       "name": "click_element",

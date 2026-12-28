@@ -555,6 +555,7 @@ async def _run_agent_task(
     if stream_summary:
         agent.world.set_screen_stream(stream_summary)
     patch_agent_for_sidecar(agent, hud, event_queue, loop, run_id=run_id)
+    agent.start_guide_async = guide_api.begin_guide
     if session_id:
         agent.session_grants = session_grants.for_session(session_id)
     history: list[dict[str, str]] = []

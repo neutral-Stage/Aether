@@ -25,6 +25,8 @@ DRY_NOTE = ("Mode: Dry-run. Nothing you do is carried out. Plan as if each step 
             "is added for you.")
 GUIDE_NOTE = ("Mode: Guide. You may not act. Answer, point with point_at, or start a guide with "
               "start_guide.")
+# Without the hook that starts one (the command line).
+GUIDE_NOTE_NO_START = "Mode: Guide. You may not act. Answer, or point with point_at."
 WIPE = ("run_shell", {"command": "rm -rf ~/x"})
 LOOK = ("list_windows", {})
 
@@ -335,6 +337,10 @@ def test_acting_runs_still_learn(gated, monkeypatch, in_mode) -> None:  # noqa: 
 
 # ---- what the model is told -----------------------------------------------------------------
 
+async def start_guide(_goal: str) -> dict:
+    raise AssertionError("a guide was started")
+
+
 def requests_in(a: Agent, monkeypatch, in_mode: str, placement: str) -> list:  # noqa: ANN001
     """The exact requests of a run of three steps. The world is put back, so that another run
     starts from the same one."""
@@ -354,11 +360,13 @@ CONTEXT = [f"{CONTEXT_START}\nPACK for Notes", "RECIPE tidy", OPERATOR, "FLEET 1
 
 
 @pytest.mark.parametrize("in_mode,note", [
-    ("dry_run", DRY_NOTE), ("guide", GUIDE_NOTE), ("drive", ""), ("background", "")])
+    ("dry_run", DRY_NOTE), ("guide", GUIDE_NOTE), ("guide", GUIDE_NOTE_NO_START), ("drive", ""),
+    ("background", "")])
 def test_the_model_is_told_the_mode(agent, monkeypatch, in_mode, note) -> None:  # noqa: ANN001, F811
     """The whole of the first request, in both placements. In an acting mode it is what it was
     before there were modes."""
     line = f"\n\n{note}" if note else ""
+    agent.start_guide_async = None if note == GUIDE_NOTE_NO_START else start_guide
     first = requests_in(agent, monkeypatch, in_mode, "off")[0]
     assert first == (_today(WORLD) + line, [{"role": "user", "content": GOAL}])
     first = requests_in(agent, monkeypatch, in_mode, "on")[0]
@@ -367,9 +375,11 @@ def test_the_model_is_told_the_mode(agent, monkeypatch, in_mode, note) -> None: 
 
 
 @pytest.mark.parametrize("placement", ["off", "on"])
-@pytest.mark.parametrize("in_mode,note", [("dry_run", DRY_NOTE), ("guide", GUIDE_NOTE)])
+@pytest.mark.parametrize("in_mode,note", [
+    ("dry_run", DRY_NOTE), ("guide", GUIDE_NOTE)])
 def test_every_step_has_the_note_once_and_nothing_else_changes(
         agent, monkeypatch, in_mode, note, placement) -> None:  # noqa: ANN001, F811
+    agent.start_guide_async = start_guide
     in_drive = requests_in(agent, monkeypatch, "drive", placement)
     told = requests_in(agent, monkeypatch, in_mode, placement)
     for (system, messages), (drive_system, drive_messages) in zip(told, in_drive, strict=True):

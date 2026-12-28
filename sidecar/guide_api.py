@@ -17,6 +17,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from aether.core import stop as stop_ctl
 from aether.core.audit_log import AuditLog
 from aether.core.config import load_config
 from aether.core.policy import Policy, PolicyConfig
@@ -83,6 +84,7 @@ def _screen_summary(redact) -> tuple[str, str]:  # noqa: ANN001
 async def begin_guide(goal: str) -> dict[str, Any]:
     """Plan the steps for ``goal`` and start guiding, in place of any other guide. Raises
     GuideError. For the event loop, where the guide then goes on by itself."""
+    stop_generation = stop_ctl.generation()       # a STOP from here on is meant for this guide
     goal = plan.guide_goal(" ".join((goal or "").split()))
     if not goal:
         raise GuideError(400, "goal is required")
@@ -109,8 +111,14 @@ async def begin_guide(goal: str) -> dict[str, Any]:
     if not steps:
         raise GuideError(422, "Couldn't work out the steps for that. Try asking Aether to do it.")
     clicks = ClickWatcher()
-    await asyncio.to_thread(clicks.start)
-    session = GuideSession(goal, steps, emit=_emit, clicks=clicks)
+    starting = asyncio.ensure_future(asyncio.to_thread(clicks.start))
+    try:
+        await asyncio.shield(starting)
+    except asyncio.CancelledError:                # its thread goes on: stop it once it is up
+        starting.add_done_callback(lambda _: clicks.stop())
+        raise
+    session = GuideSession(goal, steps, emit=_emit, clicks=clicks,
+                           stop_generation=stop_generation)
     _GUIDES[session.id] = session
     _TASKS[session.id] = asyncio.create_task(session.run())
     try:

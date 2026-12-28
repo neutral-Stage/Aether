@@ -225,6 +225,14 @@ def _h_agent_only(_args: dict, _ctx: "AgentContext") -> str:
     return "ERROR: this tool is only available inside an agent run."
 
 
+START_GUIDE_REFUSED = "ERROR: start_guide only works inside a Guide mode task."
+
+
+def _h_start_guide(_args: dict, _ctx: "AgentContext") -> str:
+    # Run by the agent loop, which has the sidecar's way to start a guide.
+    return START_GUIDE_REFUSED
+
+
 def needs_paste(text: str) -> bool:
     """Long or non-BMP text goes in by paste: faster and exact."""
     return len(text) > 200 or any(ord(c) > 0xFFFF for c in text)
@@ -283,6 +291,8 @@ def describe(name: str, args: dict) -> str | None:
         return f"{len(items)} actions in a row"
     if name == "ask_user":
         return f"ask: {str(args.get('question', ''))[:60]}"
+    if name == "start_guide":
+        return f"start a guide: {str(args.get('goal') or '')[:60]}"
     if name == "quit_app":
         return f"quit {args.get('name', '')}"
     if name == "set_volume":
@@ -478,4 +488,13 @@ def specs() -> list["ToolSpec"]:
                 "options": {"type": "array", "items": {"type": "string"}, "maxItems": 6}},
                 "required": ["question"]},
             permission="none", impact="read", handler=_h_agent_only),
+        ToolSpec(
+            name="start_guide",
+            description=("Guide the user through a task on their own screen: Aether points at "
+                         "each step and waits for the user to do it. Use when the user wants "
+                         "something done; answer questions yourself. This ends your turn."),
+            # The loop checks the goal itself, so that a missing and a blank one get one answer.
+            json_schema={"type": "object", "properties": {
+                "goal": {"type": "string", "description": "what the user wants done"}}},
+            permission="none", impact="read", handler=_h_start_guide),
     ]

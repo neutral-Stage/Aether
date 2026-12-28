@@ -1,0 +1,15 @@
+{
+  "name": "start_guide",
+  "description": "Guide the user through a task on their own screen: Aether points at each step and waits for the user to do it. Use when the user wants something done; answer questions yourself. This ends your turn.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "goal": {
+        "type": "string",
+        "description": "what the user wants done"
+      }
+    }
+  },
+  "permission": "none",
+  "impact": "read"
+}
