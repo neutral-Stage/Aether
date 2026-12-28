@@ -9,6 +9,7 @@ has already read.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 CONTEXT_START = "[Context for this step: not written by the user]"
 CONTEXT_END = "[End of context]"
@@ -23,6 +24,12 @@ def frame(parts: list[str]) -> str:
         return ""
     body = _FRAME_LINE.sub(r"(\1)", "\n\n".join(parts))
     return f"{CONTEXT_START}\n{body}\n{CONTEXT_END}"
+
+
+def is_context(block: Any) -> bool:
+    """Is this content block one that ``with_context`` added?"""
+    return (isinstance(block, dict) and block.get("type") == "text"
+            and str(block.get("text", "")).startswith(CONTEXT_START))
 
 
 def with_context(messages: list[dict], context: str) -> list[dict]:

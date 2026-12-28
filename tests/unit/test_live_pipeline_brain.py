@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from aether.core import stop
-from aether.core.llm import LLMResponse
+from aether.core.llm import LLMResponse, _anthropic_messages_to_openai
 from aether.live import LiveSession, pipeline_brain
 from aether.live.brain import INSTRUCTIONS, TOOLS, Destination
 from aether.live.pipeline_brain import PipelineBrain
@@ -677,6 +677,40 @@ def test_look_at_screen_image_goes_with_its_result(png) -> None:
     assert [b["type"] for b in result["content"]] == ["text", "image"]
     assert result["content"][0]["text"] == "look_at_screen ok"
     assert images(rig.client.requests[1]) == 1     # it replaces the one sent with the turn
+
+
+@pytest.mark.parametrize("sees", [True, False])
+def test_words_after_a_reply_cut_at_its_screenshot_keep_their_place(png, sees) -> None:
+    """The tool's result and the user's next words are one turn then. What an OpenAI-compatible
+    server gets for it: the result, the words, and the screenshot last."""
+    release = threading.Event()
+
+    def writing() -> LLMResponse:
+        release.wait(5)
+        return says("Too late.")
+
+    async def scenario(rig: Rig) -> None:
+        rig.sink.images = [png]
+        await rig.ask("what is this")
+        await until(lambda: len(rig.client.requests) == 2)     # the look is over, no answer yet
+        try:
+            messages = await rig.next_request()
+        finally:
+            release.set()
+        assert_valid(messages)
+        assert [b["type"] for b in messages[-1]["content"]] == ["tool_result", "text"]
+        result, words, screenshot = _anthropic_messages_to_openai("", messages, images=sees)[-3:]
+        assert result == {"role": "tool", "tool_call_id": "t-look_at_screen-0",
+                          "content": "look_at_screen ok"}
+        assert words == {"role": "user", "content": "next"}
+        assert screenshot["role"] == "user"
+        if sees:
+            assert [p["type"] for p in screenshot["content"]] == ["text", "image_url"]
+            assert screenshot["content"][0]["text"] == "Images returned by the tool calls above:"
+        else:
+            assert screenshot["content"].startswith("[1 screenshot(s) omitted:")
+
+    play(scenario, FakeClient(calls("look_at_screen"), writing))
 
 
 def test_look_at_screen_without_an_image() -> None:

@@ -972,12 +972,20 @@ class Agent:
         brain = self.router.brain_config(only_local=self.cfg.only_local_brain)
         return brain is not None and is_loopback_url(endpoint_url(brain))
 
-    def _request(self, goal: str, messages: list[dict],
-                 **notes: str | None) -> tuple[str, list[dict]]:
+    async def _request(self, goal: str, messages: list[dict], decision, *,  # noqa: ANN001
+                       correction: str | None, budget_note: str | None) -> tuple[str, list[dict]]:
         """The system prompt and the messages to send for this step."""
+        notes = {"correction": correction, "budget_note": budget_note,
+                 "replan_note": REPLAN_NOTE if self.world.needs_replan else None}
         if self._stable_system is None:
-            return "\n\n".join([self._system_prompt(goal), *self._step_notes(**notes)]), messages
-        return self._stable_system, with_context(messages, self._step_context(goal, **notes))
+            # Before the screenshot is read, which can take seconds: the world as of this step.
+            parts = [self._system_prompt(goal), *self._step_notes(**notes)]
+            vision_context = await self._maybe_vision_context(decision)
+            parts += self._step_notes(vision_context=vision_context)
+            return "\n\n".join(parts), messages
+        vision_context = await self._maybe_vision_context(decision)
+        context = self._step_context(goal, **notes, vision_context=vision_context)
+        return self._stable_system, with_context(messages, context)
 
     def _app_parts(self, goal: str) -> list[str]:
         """How to work the front app, which can change between steps."""
@@ -1169,11 +1177,8 @@ class Agent:
         print(f"⟳ router: {loop_label} ({decision.reason})")
         self._hud_update(step=f"Step {step}: {loop_label}…")
 
-        vision_context = await self._maybe_vision_context(decision)
-        system, request = self._request(
-            goal, messages, correction=correction, budget_note=budget_note,
-            replan_note=REPLAN_NOTE if self.world.needs_replan else None,
-            vision_context=vision_context)
+        system, request = await self._request(goal, messages, decision, correction=correction,
+                                              budget_note=budget_note)
 
         self._check_stop()
         client = self.router.pick_client(decision)

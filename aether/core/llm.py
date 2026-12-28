@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from .prompt_context import is_context
+
 log = logging.getLogger(__name__)
 
 # Anthropic fallback model (failover + computer-use); see configs/router.yaml.
@@ -652,6 +654,8 @@ class LocalHTTPClient:
     from JSON blocks in the model text when native tool_use is unavailable.
     """
 
+    failure_log_level = logging.WARNING
+
     def __init__(
         self,
         endpoint: str = "http://localhost:11434/api/chat",
@@ -737,7 +741,7 @@ class LocalHTTPClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except Exception as e:
-            log.warning("Local model call failed: %s", e)
+            log.log(self.failure_log_level, "Local model call failed: %s", e)
             raise RuntimeError(f"Local model unavailable: {e}") from e
 
         text = ""
@@ -1101,10 +1105,22 @@ def _anthropic_messages_to_openai(system: str, messages: list[dict], *,
                     else:
                         user_parts.append({"type": "text", "text": "[image omitted: this "
                                                                    "model cannot see images]"})
+            # Other text goes before the screenshots of the tool results. The step's context
+            # goes after them: it is new every time, and a local model reads again whatever
+            # comes after it. In their message, as some chat templates want roles to alternate.
+            context = user_parts.pop()["text"] if pending_images and is_context(content[-1]) \
+                else ""
+            if user_parts:
+                if all(p["type"] == "text" for p in user_parts):
+                    oai.append({"role": "user",
+                                "content": "\n".join(p["text"] for p in user_parts)})
+                else:
+                    oai.append({"role": "user", "content": user_parts})
             if pending_images and not images:
-                oai.append({"role": "user", "content": (
-                    f"[{len(pending_images)} screenshot(s) omitted: this model cannot see "
-                    "images. Use get_screen_context or analyze_screen for text.]")})
+                note = (f"[{len(pending_images)} screenshot(s) omitted: this model cannot see "
+                        "images. Use get_screen_context or analyze_screen for text.]")
+                oai.append({"role": "user",
+                            "content": f"{note}\n\n{context}" if context else note})
                 pending_images = []
             if pending_images:
                 # Tool messages are text-only on OpenAI-compatible APIs, so the
@@ -1116,17 +1132,10 @@ def _anthropic_messages_to_openai(system: str, messages: list[dict], *,
                     parts.append({"type": "image_url", "image_url": {
                         "url": f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}",
                     }})
+                if context:
+                    parts.append({"type": "text", "text": context})
                 oai.append({"role": "user", "content": parts})
                 pending_images = []
-            # After the screenshots: text in a tool-results turn is the step's context
-            # (prompt_context), and what changes has to come last to leave a local
-            # model's cache of the rest intact.
-            if user_parts:
-                if all(p["type"] == "text" for p in user_parts):
-                    oai.append({"role": "user",
-                                "content": "\n".join(p["text"] for p in user_parts)})
-                else:
-                    oai.append({"role": "user", "content": user_parts})
             continue
         oai.append({"role": role, "content": str(content)})
     return oai

@@ -303,5 +303,9 @@ building the agent.
    down" while it runs: that should go to the brain too.
 7. Run a three-step task with a cloud model, for example "open Notes, make a new
    note and write milk and eggs". Then run it with the local model.
-8. Read the Speed section again and compare `first_action_ms`,
+8. With the local model, run a task in an app that shows little to accessibility
+   (a canvas or a game), so that screenshots are sent. Watch the sidecar log and the
+   model server's log for a chat template error, such as "roles must alternate". If
+   there is one, set `agent.stable_prompt: "off"` and report it.
+9. Read the Speed section again and compare `first_action_ms`,
    `model_first_token_ms`, `model_total_ms` and `instant_ms` for the two models.

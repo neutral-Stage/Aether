@@ -142,6 +142,22 @@ def test_off_places_every_note_as_before(agent, monkeypatch) -> None:
         "\n\nVision/OCR context:\na button, password: [REDACTED]")
 
 
+def test_off_reads_the_world_before_the_screenshot(agent, monkeypatch) -> None:
+    """Reading a screenshot can take seconds. What happens meanwhile is for the next step."""
+    agent.cfg.raw["agent"]["stable_prompt"] = "off"
+    agent.world.needs_replan = True
+
+    async def vision(decision) -> str:  # noqa: ANN001
+        agent.world.screen_stream_summary = "changed meanwhile"
+        agent.world.needs_replan = False
+        return "a button"
+    before = _today(_world_text(agent))
+    monkeypatch.setattr(agent, "_maybe_vision_context", vision)
+    client = _reason(agent, monkeypatch, [{"role": "user", "content": GOAL}])
+    assert client.requests[0][0] == (
+        f"{before}\n\n{REPLAN_NOTE}\n\nVision/OCR context:\na button")
+
+
 def test_off_sends_the_stored_history_itself(agent, monkeypatch) -> None:
     agent.cfg.raw["agent"]["stable_prompt"] = "off"
     client = _run(agent, monkeypatch, [[CLICK], [CLICK], [DONE]])
@@ -189,22 +205,46 @@ def _tool_turn(tmp_path) -> dict:  # noqa: ANN001
                                   {"tool_use_id": "c2", "content": "typed"}])
 
 
-def test_context_comes_last_for_an_openai_server(tmp_path) -> None:  # noqa: ANN001
-    """After the tool results, as the API demands, and after their screenshots, so that the
-    next request, which has no context there, still starts with the same images."""
+CONTEXT = frame(["PACK for Notes"])
+
+
+def test_context_ends_the_screenshots_message_for_an_openai_server(tmp_path) -> None:  # noqa: ANN001
+    """After the images, so that the next request, which has no context there, still starts with
+    the same ones. In their message, as some chat templates insist on alternating roles."""
     messages = [{"role": "user", "content": GOAL}, _tool_turn(tmp_path)]
     plain = _anthropic_messages_to_openai("sys", messages)
-    sent = _anthropic_messages_to_openai("sys", with_context(messages, "CONTEXT"))
-    assert [m["role"] for m in plain] == ["system", "user", "tool", "tool", "user"]
-    assert any(p["type"] == "image_url" for p in plain[-1]["content"])
-    assert sent == [*plain, {"role": "user", "content": "CONTEXT"}]
+    sent = _anthropic_messages_to_openai("sys", with_context(messages, CONTEXT))
+    assert [m["role"] for m in sent] == ["system", "user", "tool", "tool", "user"]
+    assert [p["type"] for p in sent[-1]["content"]] == ["text", "image_url", "text"]
+    assert sent == [*plain[:-1], {"role": "user", "content": [
+        *plain[-1]["content"], {"type": "text", "text": CONTEXT}]}]
 
 
-def test_context_comes_last_for_an_openai_server_without_images(tmp_path) -> None:  # noqa: ANN001
+def test_context_ends_the_note_for_a_server_without_images(tmp_path) -> None:  # noqa: ANN001
     messages = [_tool_turn(tmp_path)]
     plain = _anthropic_messages_to_openai("sys", messages, images=False)
-    sent = _anthropic_messages_to_openai("sys", with_context(messages, "CONTEXT"), images=False)
-    assert sent == [*plain, {"role": "user", "content": "CONTEXT"}]
+    sent = _anthropic_messages_to_openai("sys", with_context(messages, CONTEXT), images=False)
+    assert [m["role"] for m in sent] == ["system", "tool", "tool", "user"]
+    assert sent == [*plain[:-1], {"role": "user", "content":
+                                  f"{plain[-1]['content']}\n\n{CONTEXT}"}]
+
+
+def test_context_follows_tool_results_without_a_screenshot() -> None:
+    messages = [LLM.tool_results_turn([{"tool_use_id": "c1", "content": "typed"}])]
+    assert _anthropic_messages_to_openai("", with_context(messages, CONTEXT)) == [
+        {"role": "tool", "tool_call_id": "c1", "content": "typed"},
+        {"role": "user", "content": CONTEXT}]
+
+
+@pytest.mark.parametrize("images", [True, False])
+def test_only_the_context_moves_behind_the_screenshots(tmp_path, images) -> None:  # noqa: ANN001
+    turn = _tool_turn(tmp_path)
+    turn["content"].append({"type": "text", "text": "and then?"})
+    plain = _anthropic_messages_to_openai("", [turn], images=images)
+    sent = _anthropic_messages_to_openai("", with_context([turn], CONTEXT), images=images)
+    assert plain[2] == {"role": "user", "content": "and then?"}
+    assert sent[:-1] == plain[:-1] and str(sent).count(CONTEXT_START) == 1
+    assert CONTEXT_START in str(sent[-1])
 
 
 def test_tool_results_stay_first_for_the_native_api(tmp_path) -> None:  # noqa: ANN001

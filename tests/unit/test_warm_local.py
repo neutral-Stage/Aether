@@ -2,10 +2,12 @@
 model never is."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
 import threading
+from types import SimpleNamespace
 
 import jsonschema
 import pytest
@@ -96,6 +98,33 @@ def test_warm_local_never_raises(ask, _no_warm_up, monkeypatch, caplog) -> None:
     assert _no_warm_up(Config(raw={})) is False
     ours = [r for r in caplog.records if r.name.startswith(("sidecar", "aether"))]
     assert len(ours) == 2 and all(r.levelno == logging.DEBUG for r in ours)
+
+
+def test_a_slow_load_gets_two_minutes_and_fails_quietly(  # noqa: ANN001
+        _no_warm_up, monkeypatch, caplog, tmp_path) -> None:
+    """The small local model's own client gives up after 30 s, with a warning."""
+    waited: list[float] = []
+
+    def urlopen(req, timeout):  # noqa: ANN001, ANN202
+        if req.full_url.endswith("/api/tags"):
+            return contextlib.nullcontext(SimpleNamespace(status=200))
+        waited.append(timeout)
+        raise TimeoutError("still loading")
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    caplog.set_level(logging.DEBUG)
+    router = tmp_path / "router.yaml"
+    for seconds in (30, 300):
+        router.write_text(yaml.safe_dump({"roles": {"local_fast": {
+            "backend": "http", "endpoint": "http://localhost:11434/api/chat", "model": "m",
+            "timeout_seconds": seconds}}}))
+        assert _no_warm_up(Config(raw={"agent": {"local_only": True},
+                                       "router": {"config_path": str(router)}}, api_keys={}))
+        for thread in threading.enumerate():
+            if thread.name == "warm-local":
+                thread.join(5)
+    assert waited == [120, 300]
+    assert {r.levelno for r in caplog.records if "still loading" in r.getMessage()
+            or r.exc_info} == {logging.DEBUG}
 
 
 def test_the_sidecar_warms_the_model_as_it_starts(monkeypatch, request) -> None:  # noqa: ANN001

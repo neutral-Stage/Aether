@@ -11,11 +11,14 @@ import threading
 from typing import Any
 
 from aether.core.config import Config
+from aether.core.llm import LocalHTTPClient
 from aether.core.providers import create_client, endpoint_url, is_loopback_url
 
 from . import talk_api
 
 log = logging.getLogger(__name__)
+
+LOAD_SECONDS = 120.0     # what a model gets to load; the other clients wait this long anyway
 
 
 def warm_local(cfg: Config) -> bool:
@@ -28,10 +31,13 @@ def warm_local(cfg: Config) -> bool:
         if brain is None or not is_loopback_url(endpoint_url(brain)):
             return False
         # A client of its own, without the failovers: those are cloud models.
-        client = create_client({**brain, "max_tokens": 1}, api_keys=cfg.api_keys,
-                               role_name="warm_local")
+        timeout = max(LOAD_SECONDS, float(brain.get("timeout_seconds") or 0))
+        client = create_client({**brain, "max_tokens": 1, "timeout_seconds": timeout},
+                               api_keys=cfg.api_keys, role_name="warm_local")
         if client is None:
             return False
+        if isinstance(client, LocalHTTPClient):
+            client.failure_log_level = logging.DEBUG
         threading.Thread(target=_ask, args=(client,), name="warm-local", daemon=True).start()
         return True
     except Exception:  # noqa: BLE001 - only a head start
