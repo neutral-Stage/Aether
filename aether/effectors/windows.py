@@ -5,6 +5,8 @@ Events AppleScript as the fallback.
 """
 from __future__ import annotations
 
+from typing import Any
+
 from ..perception import accessibility as ax
 
 try:
@@ -35,8 +37,12 @@ def _pick(windows: list, title_contains: str | None):  # noqa: ANN202
     return None
 
 
-def focus_window(app: str, title_contains: str | None = None) -> str:
-    """Activate the app and raise the matching window."""
+def focus_window(app: str, title_contains: str | None = None, *, ctx: Any = None) -> str:
+    """Activate the app and raise the matching window. In a Background run (``ctx``) the window
+    is raised without activating the app, and where only the script is left it borrows."""
+    from . import executor
+
+    quiet = executor.borrower_of(ctx) is not None
     info = ax.resolve_app(app)
     if info is None:
         from .apps import open_app
@@ -47,9 +53,11 @@ def focus_window(app: str, title_contains: str | None = None) -> str:
         try:
             from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
 
-            running = NSRunningApplication.runningApplicationWithProcessIdentifier_(info["pid"])
-            if running is not None:
-                running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+            if not quiet:
+                running = NSRunningApplication.runningApplicationWithProcessIdentifier_(
+                    info["pid"])
+                if running is not None:
+                    running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
             win = _pick(_windows(info["pid"]), title_contains)
             if title_contains and win is None:
                 return f"ERROR: {name} has no window containing '{title_contains}'."
@@ -57,8 +65,10 @@ def focus_window(app: str, title_contains: str | None = None) -> str:
                 AX.AXUIElementPerformAction(win, "AXRaise")
                 AX.AXUIElementSetAttributeValue(win, "AXMain", True)
                 title = ax._to_str(ax._copy(win, "AXTitle"))  # noqa: SLF001
+                if quiet:
+                    return "Raised the window" + (f" '{title}'" if title else "") + f" of {name}."
                 return f"Focused {name}" + (f" — '{title}'" if title else "") + "."
-            return f"Activated {name} (no windows)."
+            return f"{name} has no windows." if quiet else f"Activated {name} (no windows)."
         except Exception:  # noqa: BLE001 — fall through to AppleScript
             pass
     from .applescript import run_applescript
@@ -68,7 +78,8 @@ def focus_window(app: str, title_contains: str | None = None) -> str:
         script += (f'\ntell application "System Events" to tell process {_as_quote(name)} to '
                    f"perform action \"AXRaise\" of (first window whose name contains "
                    f"{_as_quote(title_contains)})")
-    res = run_applescript(script)
+    res = executor.borrow_unlocked(ctx, lambda: run_applescript(script), needs_app=False,
+                                   restore_pointer=False)
     return (f"Focused {name}." if res.returncode == 0
             else f"ERROR: could not focus {name}: {res.summary(200)}")
 

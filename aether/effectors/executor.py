@@ -239,7 +239,7 @@ class Borrower:
             pid = front.get("pid", -1)
             if pid > 0 and ax.frontmost_app().get("pid") != pid:
                 _activate(pid)
-        except Exception:  # noqa: BLE001 — the action is done, and its result counts
+        except Exception:  # noqa: BLE001 (the action is done, and its result counts)
             log.warning("could not give the front app back", exc_info=True)
 
     def _give_pointer_back(self, before: tuple[float, float] | None, acted_at: float,
@@ -249,9 +249,9 @@ class Borrower:
 
         try:
             if before is not None:
-                here, left = screen.cursor_position(), kbd.pointer_put or before
-                if here is not None and max(abs(here[0] - left[0]),
-                                            abs(here[1] - left[1])) > POINTER_TOLERANCE_PT:
+                here = screen.cursor_position()
+                ours = [before] if kbd.pointer_put is None else [before, kbd.pointer_put]
+                if here is not None and not any(_near(here, point) for point in ours):
                     self._own_input_at = None       # the user has moved it: it is theirs
                     return
                 kbd.move(*before)
@@ -262,11 +262,20 @@ class Borrower:
             log.warning("could not put the pointer back", exc_info=True)
 
 
+def _near(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1])) <= POINTER_TOLERANCE_PT
+
+
+def borrower_of(ctx: Any) -> Borrower | None:
+    """The borrower of the Background run that ``ctx`` belongs to, else None."""
+    return getattr(ctx, "borrower", None)
+
+
 def borrow(ctx: Any, fn: Callable[[], T], *, needs_app: bool = True,
            restore_pointer: bool = True) -> T:
     """Run ``fn``, which posts real input or brings an app forward. In a Background run through
     its borrower, otherwise under the lock."""
-    borrower = getattr(ctx, "borrower", None)
+    borrower = borrower_of(ctx)
     if borrower is not None:
         return borrower.run(fn, needs_app=needs_app, restore_pointer=restore_pointer)
     with HID_LOCK:
@@ -277,7 +286,7 @@ def borrow_unlocked(ctx: Any, fn: Callable[[], T], *, needs_app: bool = True,
                     restore_pointer: bool = True) -> T:
     """``borrow`` for what takes no lock outside Background: AppleScript, the Swift effector and
     others that can take long."""
-    if getattr(ctx, "borrower", None) is None:
+    if borrower_of(ctx) is None:
         return fn()
     return borrow(ctx, fn, needs_app=needs_app, restore_pointer=restore_pointer)
 

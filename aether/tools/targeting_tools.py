@@ -57,22 +57,25 @@ def attach_image(ctx: "AgentContext", path: str) -> str:
     return model_path
 
 
-def _click_point(x: float, y: float, args: dict) -> None:
-    with executor.HID_LOCK:
-        kbd.click(x, y, button=str(args.get("button") or "left"),
-                  count=2 if args.get("double") else 1)
+def _click_point(x: float, y: float, args: dict, ctx: "AgentContext") -> None:
+    executor.borrow(ctx, lambda: kbd.click(x, y, button=str(args.get("button") or "left"),
+                                           count=2 if args.get("double") else 1))
 
 
 # ---- click_element -------------------------------------------------------------
 
-def _h_click_element(args: dict, _ctx: "AgentContext") -> str:
+def _h_click_element(args: dict, ctx: "AgentContext") -> str:
+    from .registry import app_for
+
     name = str(args.get("name") or "").strip()
     if not name:
         return "ERROR: name is required."
     try:
         return targeting.click_element(
-            name, role=(args.get("role") or None), app=(args.get("app") or None),
-            double=bool(args.get("double")), button=str(args.get("button") or "left"))
+            name, role=(args.get("role") or None), app=app_for(args, ctx),
+            double=bool(args.get("double")), button=str(args.get("button") or "left"), ctx=ctx)
+    except executor.REFUSED:
+        raise
     except RuntimeError as e:
         return f"ERROR: {e}"
 
@@ -95,7 +98,7 @@ def control_segment(line: str, start: int) -> str:
     return line.strip()
 
 
-def _h_click_text(args: dict, _ctx: "AgentContext") -> str:
+def _h_click_text(args: dict, ctx: "AgentContext") -> str:
     text = str(args.get("text") or "").strip()
     if not text:
         return "ERROR: text is required."
@@ -122,7 +125,7 @@ def _h_click_text(args: dict, _ctx: "AgentContext") -> str:
         return "ERROR: could not map the OCR box to screen points."
     r = pts[0]
     cx, cy = r.x + r.w / 2.0, r.y + r.h / 2.0
-    _click_point(cx, cy, args)
+    _click_point(cx, cy, args, ctx)
     more = (f" {len(hits)} matches on screen; pass occurrence=2… for the others."
             if len(hits) > 1 else "")
     return f"Clicked '{hit.match}' in \"{hit.line[:60]}\" at ({int(cx)}, {int(cy)}).{more}"
@@ -274,7 +277,7 @@ def _h_click_mark(args: dict, ctx: "AgentContext") -> str:
     m = (ctx.marks or {}).get(n)
     if m is None:
         return f"ERROR: no mark {n}. Call mark_screen first."
-    _click_point(float(m["x"]), float(m["y"]), args)
+    _click_point(float(m["x"]), float(m["y"]), args, ctx)
     return f"Clicked mark {n} '{str(m.get('label', ''))[:60]}' at ({int(m['x'])}, {int(m['y'])})."
 
 
@@ -296,7 +299,7 @@ def _h_click_described(args: dict, ctx: "AgentContext") -> str:
         refusal = targeting.sensitivity_guard(desc, label, "click_described", "description")
         if refusal:
             return refusal
-    _click_point(found.x, found.y, args)
+    _click_point(found.x, found.y, args, ctx)
     by = "the local grounder" if found.source == "grounder" else "the vision model"
     on = f" on '{label[:60]}'" if label else ""
     return f"Clicked{on} at ({int(found.x)}, {int(found.y)}), found by {by}."

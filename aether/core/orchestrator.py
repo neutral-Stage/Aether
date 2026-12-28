@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from .batch_stream import BATCH_TOOL, leading_items
@@ -25,7 +25,7 @@ from .llm import (INVALID_ARGS_KEY, LLM, LLMResponse, TokenGate, collapse_tool_r
                   prune_images, step_with_tokens)
 from .router import Router, RouteTier, RouterConfig
 from .world_model import VerificationExpectation, WorldModel
-from .focus import FocusState, FocusTracker
+from .focus import FocusState, FocusTracker, is_command_surface_app
 from .policy import Policy
 from .prompt_context import frame, with_context
 from .providers import endpoint_url, is_loopback_url
@@ -35,6 +35,7 @@ from . import mode as mode_ctl
 from . import session_grants
 from . import stop as stop_ctl
 from .audit_log import AuditLog
+from ..effectors import executor as executor_fx
 from ..knowledge import loader as knowledge
 from ..memory.store import MemoryStore
 from ..memory.skills import SkillStore
@@ -460,6 +461,22 @@ class Agent:
         self._check_stop(over)
         return self.registry.dispatch(name, args, self.ctx)
 
+    async def _new_borrower(self) -> executor_fx.Borrower | None:
+        """What a Background run reaches the pointer, keyboard and front app through. It starts
+        in the app that is in front now. None in every other mode."""
+        if self.mode != "background":
+            return None
+        borrower = await asyncio.to_thread(executor_fx.new_borrower, float(
+            self.cfg.get("agent", "background_wait_s", default=20)))
+        over = self._over
+        borrower.check_stop = lambda: self._check_stop(over)
+        return borrower
+
+    def _working_app(self) -> str | None:
+        """The app a Background run works in. None in the other modes and when it has none."""
+        borrower = self.ctx.borrower
+        return borrower.working_app["name"] if borrower and borrower.working_app else None
+
     def _mark_first_action(self) -> None:
         """Record how long this run took to act. Only its first dispatch counts."""
         if self._first_action_from is not None:
@@ -470,6 +487,9 @@ class Agent:
     def _focus_for(self, name: str, args: dict) -> FocusState:
         """Where this call's input would land, as the policy wants it."""
         focus = self.focus.state()
+        # In Background input goes to the working app, whatever is in front of the user.
+        if is_command_surface_app(self._working_app() or ""):
+            focus = replace(focus, surface="command")
         if name in ("click", "click_mark"):
             focus = focus.with_label(self._click_label(args, name))
         return focus
@@ -716,7 +736,11 @@ class Agent:
         # Shell, file, network, agent and self-written tools leave the UI alone, so
         # an unchanged screen after them is not a failure.
         expectation = self._verification_for_tool(name, args)
-        if spec and spec.impact != "read" and (
+        # The check looks at the front app. In Background that can be another one than the tool
+        # worked in, and no tool brings an app there.
+        visible = self.ctx.borrower is None or (
+            expectation is None and self._working_app() == self.world.frontmost_app)
+        if visible and spec and spec.impact != "read" and (
                 expectation is not None
                 or (spec.permission == "input" and name not in _NO_SCREEN_CHECK)):
             self.world.begin_action_verification(expectation)
@@ -1654,6 +1678,7 @@ class Agent:
         self._tool_repairs.clear()
         self.focus.reset()
         self.policy.set_run_goal(goal)
+        self.ctx.borrower = await self._new_borrower()
         self._hud_update(goal=goal, status="working", step="Starting…")
 
         rid = run_id or f"run-{int(time.time() * 1000)}"

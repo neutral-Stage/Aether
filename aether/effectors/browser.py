@@ -70,11 +70,15 @@ class BrowserSession:
         else:
             self._browser = self._pw.chromium.launch(headless=self.headless)
 
+    @property
+    def shown(self) -> bool:
+        """Whether the user can see this browser, so that working in it can bring it forward."""
+        return self.attach_mode == "cdp" or not self.headless
+
     def ensure_page_quietly(self) -> Any:
         """``ensure_page`` for a caller that must not change what the user sees: None where
         that would open a tab in the user's Chrome or a browser window."""
-        shown = self.attach_mode == "cdp" or not self.headless
-        if shown and not self.pages():
+        if self.shown and not self.pages():
             if self.attach_mode != "cdp":
                 return None
             if self._browser is None:
@@ -179,22 +183,23 @@ def _page_for(tab_id: int | None = None, *, quiet: bool = False):
     return s._page
 
 
-def navigate(url: str, headless: bool = True, tab_id: int | None = None) -> str:
+def navigate(url: str, headless: bool = True, tab_id: int | None = None, *,
+             quiet: bool = False) -> str:
     get_session(headless=headless)
-    page = _page_for(tab_id)
+    page = _page_for(tab_id, quiet=quiet)
     page.goto(url, wait_until="domcontentloaded", timeout=30000)
     title = page.title()
     return f"Navigated to {url} (title: {title})"
 
 
-def click(selector: str, tab_id: int | None = None) -> str:
-    page = _page_for(tab_id)
+def click(selector: str, tab_id: int | None = None, *, quiet: bool = False) -> str:
+    page = _page_for(tab_id, quiet=quiet)
     page.click(selector, timeout=10000)
     return f"Clicked {selector}"
 
 
-def fill(selector: str, text: str, tab_id: int | None = None) -> str:
-    page = _page_for(tab_id)
+def fill(selector: str, text: str, tab_id: int | None = None, *, quiet: bool = False) -> str:
+    page = _page_for(tab_id, quiet=quiet)
     page.fill(selector, text, timeout=10000)
     return f"Filled {selector} with {len(text)} chars"
 

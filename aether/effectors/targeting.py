@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from ..perception import accessibility as ax
 
@@ -150,7 +151,8 @@ def label_of(el: ax.Element) -> str:
 
 
 def click_element(query: str, role: str | None = None, app: str | None = None,
-                  double: bool = False, button: str = "left") -> str:
+                  double: bool = False, button: str = "left", *, ctx: Any = None) -> str:
+    """``ctx``: that of the run, whose borrower does the real click in Background."""
     from . import ax_actions, executor
     from . import input as kbd
 
@@ -178,13 +180,16 @@ def click_element(query: str, role: str | None = None, app: str | None = None,
             pass
     cx, cy = el.center
     count = 2 if double else 1
-    front = ax.frontmost_app().get("name", "")
-    if app and app_name and app_name != front:
+    borrower = executor.borrower_of(ctx)
+    if borrower is not None:
+        # The click is for the app that the element was found in.
+        borrower.set_working_app(ax.resolve_app(app_name) or borrower.working_app)
+        executor.borrow(ctx, lambda: kbd.click(cx, cy, button=button, count=count))
+    elif app and app_name and app_name != ax.frontmost_app().get("name", ""):
         info = ax.resolve_app(app_name)
         executor.focused_action(info["pid"], lambda: kbd.click(cx, cy, button=button, count=count))
     else:
-        with executor.HID_LOCK:
-            kbd.click(cx, cy, button=button, count=count)
+        executor.borrow(ctx, lambda: kbd.click(cx, cy, button=button, count=count))
     return f"Clicked {what} at ({int(cx)}, {int(cy)}).{note}"
 
 

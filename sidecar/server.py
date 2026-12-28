@@ -738,7 +738,8 @@ async def replay_skill(
                 "result": done.result if done else None,
             }
 
-        from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
+        from aether.effectors.executor import new_borrower
+        from aether.tools.registry import DEFAULT_REGISTRY, AgentContext, mode_of
         from aether.core.world_model import WorldModel
         from aether.core.policy import Policy, PolicyConfig, normalize_file_roots
 
@@ -765,10 +766,19 @@ async def replay_skill(
                 tool=tool,
             )
 
+        def _dispatch(tool: str, args: dict[str, Any], step_ctx: AgentContext) -> str:
+            # On the event loop, so in Background it never waits: a step borrows from a user who
+            # is idle right now, or is refused. The mode can change while a step is confirmed.
+            if mode_of(step_ctx) != "background":
+                step_ctx.borrower = None
+            elif step_ctx.borrower is None:
+                step_ctx.borrower = new_borrower(0)
+            return DEFAULT_REGISTRY.dispatch(tool, args, step_ctx)
+
         result = await store.replay_async(
             skill_id,
             body.args,
-            dispatch=DEFAULT_REGISTRY.dispatch,
+            dispatch=_dispatch,
             ctx=ctx,
             policy=policy,
             registry=DEFAULT_REGISTRY,

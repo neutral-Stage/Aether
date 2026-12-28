@@ -20,6 +20,7 @@ from aether.core import mode as mode_ctl
 from aether.core.config import load_config
 from aether.core.audit_log import AuditLog
 from aether.core.policy import Policy, PolicyConfig, normalize_file_roots
+from aether.effectors.executor import new_borrower
 from aether.tools.registry import BACKSTOP, DEFAULT_REGISTRY, AgentContext, mode_of
 
 from .auth import require_auth
@@ -116,7 +117,13 @@ def _tool_call(cfg: dict, params: dict) -> dict:
                              "text": "blocked: destructive action not allowed via MCP"}],
                 "isError": True}
     with _dispatch_lock:
-        result = _registry().dispatch(name, args, _ctx)
+        # This is the event loop, so a call in Background never waits: it borrows from a user who
+        # is idle right now, or is refused.
+        _ctx.borrower = new_borrower(0) if mode == "background" else None
+        try:
+            result = _registry().dispatch(name, args, _ctx)
+        finally:
+            _ctx.borrower = None
     AuditLog.get().record("mcp_tool_call", tool=name, tool_args=args, summary=result[:200])
     is_error = result.startswith("ERROR") or result.startswith("blocked:")
     return {"content": [{"type": "text", "text": result}], "isError": is_error}

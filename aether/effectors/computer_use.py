@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import logging
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -88,8 +89,17 @@ def locate(label: str, api_key: str, model: str = DEFAULT_MODEL,
 
 
 def computer_use_step(instruction: str, api_key: str,
-                      model: str = DEFAULT_MODEL) -> str:
-    """Screenshot → one model-proposed action → execute. Returns description."""
+                      model: str = DEFAULT_MODEL, *, ctx: Any = None) -> str:
+    """Screenshot → one model-proposed action → execute. Returns description.
+
+    In a Background run (``ctx``) all of it is one borrow: the model has to see the working app
+    where the click will land."""
+    from . import executor
+
+    return executor.borrow_unlocked(ctx, lambda: _step(instruction, api_key, model, ctx))
+
+
+def _step(instruction: str, api_key: str, model: str, ctx: Any) -> str:
     from . import executor
     from . import input as kbd
 
@@ -105,7 +115,10 @@ def computer_use_step(instruction: str, api_key: str,
         cx, cy = inp.get(key) or (0, 0)
         return cap.to_points(float(cx), float(cy))
 
-    with executor.HID_LOCK:
+    borrower = executor.borrower_of(ctx)
+    if borrower is not None:
+        borrower.check_still_idle()     # the model took its time
+    with executor.HID_LOCK:     # a borrower holds it already
         if action in ("left_click", "right_click", "double_click", "triple_click",
                       "middle_click"):
             x, y = pt()

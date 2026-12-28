@@ -5,6 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 import time
+from typing import Any
 
 from ..perception import accessibility as ax
 
@@ -19,14 +20,19 @@ def _as_quote(s: str) -> str:
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def open_path(path: str, app: str | None = None) -> str:
-    """Open a file or folder with its default app (or a named one)."""
+def _open_command(activate: bool) -> list[str]:
+    return ["open"] if activate else ["open", "-g"]
+
+
+def open_path(path: str, app: str | None = None, *, activate: bool = True) -> str:
+    """Open a file or folder with its default app (or a named one). ``activate=False``: behind
+    the app that is in front."""
     p = os.path.expanduser(str(path or ""))
     if not p:
         return "ERROR: path is required."
     if not os.path.exists(p):
         return f"ERROR: no such file or folder: {p}"
-    cmd = ["open", p] if not app else ["open", "-a", str(app), p]
+    cmd = [*_open_command(activate), *(["-a", str(app)] if app else []), p]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)  # noqa: S603
     if res.returncode != 0:
         return f"ERROR: could not open {p}: {res.stderr.strip()}"
@@ -34,12 +40,14 @@ def open_path(path: str, app: str | None = None) -> str:
     return f"Opened {p}" + (f" in {app}" if app else "") + "."
 
 
-def open_url(url: str) -> str:
-    """Open a URL in the default browser (or its registered handler)."""
+def open_url(url: str, *, activate: bool = True) -> str:
+    """Open a URL in the default browser (or its registered handler). ``activate=False``: behind
+    the app that is in front."""
     u = str(url or "").strip()
     if not u:
         return "ERROR: url is required."
-    res = subprocess.run(["open", u], capture_output=True, text=True, timeout=15)  # noqa: S603
+    res = subprocess.run([*_open_command(activate), u],  # noqa: S603
+                         capture_output=True, text=True, timeout=15)
     if res.returncode != 0:
         return f"ERROR: could not open {u}: {res.stderr.strip()}"
     time.sleep(0.5)
@@ -135,8 +143,9 @@ def notify(title: str, body: str) -> str:
     return "Notification shown." if res.returncode == 0 else f"ERROR: {res.stderr.strip()}"
 
 
-def get_selected_text(copy_fallback: bool = True) -> str:
-    """The text selected in the focused app (AX), else via ⌘C with restore."""
+def get_selected_text(copy_fallback: bool = True, *, ctx: Any = None) -> str:
+    """The text selected in the focused app (AX), else via ⌘C with restore. ``ctx``: that of
+    the run, whose borrower presses the keys in Background."""
     if _OK:
         try:
             system = AX.AXUIElementCreateSystemWide()
@@ -153,6 +162,12 @@ def get_selected_text(copy_fallback: bool = True) -> str:
             pass
     if not copy_fallback:
         return ""
+    from . import executor
+
+    return executor.borrow_unlocked(ctx, _copy_selected_text)
+
+
+def _copy_selected_text() -> str:
     from . import clipboard
     from . import input as kbd
 
