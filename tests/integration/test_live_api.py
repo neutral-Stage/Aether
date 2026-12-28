@@ -1022,3 +1022,19 @@ def test_stop_releases_a_run_that_waits_for_the_user(monkeypatch, runs) -> None:
         await asyncio.wait_for(handle.done, 2)
         assert runs.get(handle.run_id).result == "None False"
     asyncio.run(scenario())
+
+
+def test_live_warms_the_local_model_once_it_may_start(world, monkeypatch) -> None:
+    from sidecar import warm
+
+    warmed: list = []
+    monkeypatch.setattr(warm, "warm_local", lambda cfg: warmed.append(cfg) or True)
+    with world.connect() as ws:
+        ws.send_json({"type": "start", "source": "menu"})
+        assert ws.receive_json()["reason"] == "consent"
+    assert not warmed
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        until(lambda: warmed)
+    assert len(warmed) == 1

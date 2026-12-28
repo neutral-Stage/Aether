@@ -16,9 +16,12 @@ to try on your Mac.
 - **Numbers.** `/dashboard` has a Speed section, and there is an offline
   benchmark.
 
-Two more things arrive with later changes in this release: acting while the
-model is still writing (`agent.early_actions`), and a faster local brain
-(`agent.stable_prompt` and `agent.warm_local`).
+- **A faster local brain.** A model on your Mac no longer reads the whole
+  conversation again at every step, and it is loaded before your first request.
+  See [A local brain](#a-local-brain).
+
+One more thing arrives with a later change in this release: acting while the
+model is still writing (`agent.early_actions`).
 
 ## Instant commands
 
@@ -122,8 +125,57 @@ In `config.yaml`, under `agent`:
 |---|---|---|
 | `fast_router` | `true` | Instant commands and one-step requests. Off sends everything to the model. |
 | `early_actions` | `true` | Start tool calls while the reply is still streaming. Arrives with a later change in this release; it does nothing yet. |
-| `stable_prompt` | `auto` | Keep the prompt's fixed part the same through a run so a local model reuses its cache (`auto`, `on`, `off`). Arrives with a later change in this release; it does nothing yet. |
-| `warm_local` | `true` | Load a local model before your first request. Arrives with a later change in this release; it does nothing yet. |
+| `stable_prompt` | `"auto"` | Keep the system prompt the same through a run so a local model reuses its cache: `"auto"` (only when the brain runs on this Mac), `"on"` or `"off"`. |
+| `warm_local` | `true` | Load a local model when the sidecar starts and when Live starts. Does nothing for a cloud model. |
+
+## A local brain
+
+### The stable prompt
+
+A local model server such as Ollama keeps what it has read. On the next request
+it reads again only from the first word that differs. The system prompt comes
+first, and it used to end with what is on the screen right now, so the model read
+everything again at every step.
+
+With the stable prompt, the system prompt is built once per run from what cannot
+change: the base prompt, your profile, your memories and the learned skills. What
+can change goes into one block at the very end of each request: the front app and
+how to work it, the screen summary, running agents, and notes about the budget or a
+failed action. The block is never saved in the conversation, so each step reads
+only that block and what is new since the last step. Secrets are hidden and screen
+text is marked as untrusted as before.
+
+`"auto"` looks at the main brain once, when a run starts. That is the first
+provider of the `cloud_frontier` role in `configs/router.yaml` that has a key or
+runs on this Mac (or the small local model, with `local_only` and no other brain
+set up). If its address is `localhost` or another address of this Mac, the stable
+prompt is on for the whole run, whichever model takes a single step. With a cloud
+brain the requests are what they were.
+
+It covers the steps of a task. The optional planner (`explicit_planner`), talk mode
+and Live's own replies build their prompts as before.
+
+The model still reads part of the conversation again when older messages are
+rewritten: when old tool output is shortened (`context_budget_chars`), and when a
+new screenshot replaces an old one, because only the newest two are kept. The cache
+is good up to the first message that changed. A tool added during a run also
+changes the start of the prompt.
+
+To check that it helps, run the same task of a few steps twice with the local
+model, once as it is and once with `agent.stable_prompt: "off"`. Restart the sidecar
+in between, so the numbers start fresh. On `/dashboard`, `stable_prompt_steps`
+should go up by one per step in the first run and stay 0 in the second. Then compare
+`model_first_token_ms` and `model_total_ms`. The gain grows with the number of steps.
+
+### The warm-up
+
+The first request to a local model waits for the model to load. With `warm_local`,
+the sidecar asks for a single word at startup and when a Live session starts, in the
+background, so the loading happens before you ask for something. It is only sent
+when the main brain runs on this Mac, and never to the cloud models that stand in
+for it. If the model server is not running, nothing happens. Ollama unloads a model
+that has not been used for a while (5 minutes unless you changed it), so a request
+after a long break can still be slow.
 
 ## The numbers
 
@@ -143,7 +195,7 @@ curl -s -H "Authorization: Bearer $AETHER_SIDECAR_TOKEN" http://127.0.0.1:8765/m
 | `model_first_token_ms` | From asking the model to its first piece of text. A reply with no text (only tool calls), or from a model that does not stream, counts the whole call. |
 | `model_total_ms` | One whole model call. A call that fails or is stopped is not counted. |
 | `early_actions` | Tool calls started before the reply ended. Stays 0 until that change arrives. |
-| `stable_prompt_steps` | Model steps that used the stable prompt. Stays 0 until that change arrives. |
+| `stable_prompt_steps` | Model steps that used the stable prompt. Stays 0 with a cloud brain. A call that fails or is stopped is not counted. |
 
 `model_first_token_ms` is recorded only when something is listening for tokens
 (the app, Live), so command-line runs add no samples to it.

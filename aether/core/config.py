@@ -141,6 +141,11 @@ class Config:
     def local_only(self) -> bool:
         return bool(self.get("agent", "local_only", default=False))
 
+    @property
+    def only_local_brain(self) -> bool:
+        """Only the fast local model can answer: ``local_only``, and nothing else is set up."""
+        return self.local_only and not self.has_cloud_llm()
+
     def has_cloud_llm(self) -> bool:
         """True if any configured cloud provider has an API key."""
         if self.anthropic_api_key:

@@ -36,7 +36,7 @@ from aether.live.session import LiveBusy, LiveDeps, LiveSession, LiveSettings, T
 from aether.screen_memory import recorder
 from aether.voice.realtime import RealtimeConfig
 
-from . import confirmation, instant_api, questions, talk_api
+from . import confirmation, instant_api, questions, talk_api, warm
 from .auth import cors_origins, require_auth, ws_auth_ok
 from .errors import redact_error_message
 from .live_frames import Frames
@@ -365,6 +365,7 @@ class _Connection:
         if not consented(dests):
             await self._finish("consent")
             return
+        asyncio.get_running_loop().run_in_executor(None, warm.warm_local, self._cfg)
         brain = await asyncio.to_thread(_make_brain, self._cfg, name, dests)
         if not self.active:
             return

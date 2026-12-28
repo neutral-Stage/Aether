@@ -128,6 +128,7 @@ def _no_audit_log() -> Iterator[None]:
 def _config(*, early_actions: bool) -> Config:
     return Config(raw={
         "agent": {"max_steps": 4, "early_actions": early_actions, "fast_router": False,
+                  "stable_prompt": "off",     # not the choice of this Mac's own brain
                   "verify_screenshots": "off", "narrate": False, "local_only": False},
         "router": {"config_path": "configs/router.yaml"},
         "mcp": {"enabled": False, "servers": []},

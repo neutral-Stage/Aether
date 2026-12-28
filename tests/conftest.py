@@ -102,6 +102,17 @@ def use_instant_runner(monkeypatch: pytest.MonkeyPatch,
 
 
 @pytest.fixture(autouse=True)
+def _no_warm_up(monkeypatch: pytest.MonkeyPatch) -> Callable[[Any], bool]:
+    """Starting the sidecar or Live must not send a request to a model server on the machine
+    under test. Returns the real ``warm_local``."""
+    from sidecar import warm
+
+    real = warm.warm_local
+    monkeypatch.setattr(warm, "warm_local", lambda cfg: False)
+    return real
+
+
+@pytest.fixture(autouse=True)
 def _reset_metrics() -> Generator[None, None, None]:
     """Reset the MetricsCollector singleton so counters don't leak across tests."""
     from aether.core.metrics import MetricsCollector
@@ -129,7 +140,10 @@ def minimal_config() -> Config:
     """Config without secrets — safe for unit tests."""
     return Config(
         raw={
-            "agent": {"max_steps": 3, "careful": False, "local_only": True},
+            # local_only without a key is a local brain, which moves the changing part of the
+            # prompt into the messages; tests look for it in the system prompt.
+            "agent": {"max_steps": 3, "careful": False, "local_only": True,
+                      "stable_prompt": "off"},
             "router": {"enabled": True, "config_path": "configs/router.yaml"},
             "mcp": {"enabled": False, "servers": []},
             "memory": {"enabled": False},

@@ -120,6 +120,7 @@ from . import live_api  # noqa: E402
 from . import instant_api  # noqa: E402
 from . import screen_memory_api  # noqa: E402
 from . import questions  # noqa: E402
+from . import warm  # noqa: E402
 from aether.core import session_grants  # noqa: E402
 from aether.live.session import LiveBusy, TaskHandle  # noqa: E402
 from aether.core import cost_history  # noqa: E402
@@ -154,6 +155,14 @@ async def _fleet_startup() -> None:
             log.info("screen memory is recording (screen_memory.enabled)")
     except Exception:  # noqa: BLE001 — never block startup
         log.warning("screen memory did not start", exc_info=True)
+    asyncio.get_running_loop().run_in_executor(None, _warm_up)     # not waited for
+
+
+def _warm_up() -> None:
+    try:
+        warm.warm_local(load_config(validate=False))
+    except Exception:  # noqa: BLE001 — a config that cannot be read shows up elsewhere
+        log.debug("no warm-up at startup", exc_info=True)
 
 
 def _reconcile_persisted_state() -> None:

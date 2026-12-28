@@ -1101,12 +1101,6 @@ def _anthropic_messages_to_openai(system: str, messages: list[dict], *,
                     else:
                         user_parts.append({"type": "text", "text": "[image omitted: this "
                                                                    "model cannot see images]"})
-            if user_parts:
-                if all(p["type"] == "text" for p in user_parts):
-                    oai.append({"role": "user",
-                                "content": "\n".join(p["text"] for p in user_parts)})
-                else:
-                    oai.append({"role": "user", "content": user_parts})
             if pending_images and not images:
                 oai.append({"role": "user", "content": (
                     f"[{len(pending_images)} screenshot(s) omitted: this model cannot see "
@@ -1124,6 +1118,15 @@ def _anthropic_messages_to_openai(system: str, messages: list[dict], *,
                     }})
                 oai.append({"role": "user", "content": parts})
                 pending_images = []
+            # After the screenshots: text in a tool-results turn is the step's context
+            # (prompt_context), and what changes has to come last to leave a local
+            # model's cache of the rest intact.
+            if user_parts:
+                if all(p["type"] == "text" for p in user_parts):
+                    oai.append({"role": "user",
+                                "content": "\n".join(p["text"] for p in user_parts)})
+                else:
+                    oai.append({"role": "user", "content": user_parts})
             continue
         oai.append({"role": role, "content": str(content)})
     return oai

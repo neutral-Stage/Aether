@@ -68,11 +68,14 @@ class TalkRequest(BaseModel):
     speculative: bool = False       # fired before push-to-talk was released; may be wasted
 
 
-def _client(cfg: Any) -> Any:
+def _router(cfg: Any) -> Router:
     router_path = cfg.get("router", "config_path")
-    r = Router(router_cfg=RouterConfig.load(ROOT / router_path if router_path else None),
-               anthropic_api_key=cfg.anthropic_api_key, api_keys=cfg.api_keys)
-    return r.pick_client_with_failover(RouteTier.CLOUD_FRONTIER)
+    return Router(router_cfg=RouterConfig.load(ROOT / router_path if router_path else None),
+                  anthropic_api_key=cfg.anthropic_api_key, api_keys=cfg.api_keys)
+
+
+def _client(cfg: Any) -> Any:
+    return _router(cfg).pick_client_with_failover(RouteTier.CLOUD_FRONTIER)
 
 
 @router.post("/talk")

@@ -25,6 +25,8 @@ from .router import Router, RouteTier, RouterConfig
 from .world_model import VerificationExpectation, WorldModel
 from .focus import FocusState, FocusTracker
 from .policy import Policy
+from .prompt_context import frame, with_context
+from .providers import endpoint_url, is_loopback_url
 from .planner import plan_goal, replan
 from . import drafts
 from . import session_grants
@@ -166,6 +168,8 @@ class Agent:
     _stop_generation: int | None = None
     # When this run began, until its first tool is dispatched (first_action_ms).
     _first_action_from: float | None = None
+    # The system prompt of a run that keeps it the same (_stable_prompt_on), else None.
+    _stable_system: str | None = None
 
     def __init__(
         self,
@@ -948,6 +952,33 @@ class Agent:
         return "\n\n".join([BASE_SYSTEM_PROMPT, *self._app_parts(goal),
                             *self._user_parts(goal), *self._world_parts()])
 
+    def _stable_system_prompt(self, goal: str) -> str:
+        """The parts that cannot change during a run. The others go into ``_step_context``."""
+        return "\n\n".join([BASE_SYSTEM_PROMPT, *self._user_parts(goal)])
+
+    def _step_context(self, goal: str, **notes: str | None) -> str:
+        """The parts that can change between steps, as one block (prompt_context). ``notes``
+        are those of ``_step_notes``."""
+        return frame([*self._app_parts(goal), *self._world_parts(), *self._step_notes(**notes)])
+
+    def _stable_prompt_on(self) -> bool:
+        """agent.stable_prompt: on, off, or auto (default; on when the brain runs on this Mac,
+        where a prompt that stays the same is not read again at every step)."""
+        mode = self.cfg.get("agent", "stable_prompt", default="auto")
+        if isinstance(mode, bool):     # YAML reads on and off without quotes as booleans
+            return mode
+        if mode in ("on", "off"):
+            return mode == "on"
+        brain = self.router.brain_config(only_local=self.cfg.only_local_brain)
+        return brain is not None and is_loopback_url(endpoint_url(brain))
+
+    def _request(self, goal: str, messages: list[dict],
+                 **notes: str | None) -> tuple[str, list[dict]]:
+        """The system prompt and the messages to send for this step."""
+        if self._stable_system is None:
+            return "\n\n".join([self._system_prompt(goal), *self._step_notes(**notes)]), messages
+        return self._stable_system, with_context(messages, self._step_context(goal, **notes))
+
     def _app_parts(self, goal: str) -> list[str]:
         """How to work the front app, which can change between steps."""
         parts = []
@@ -1126,7 +1157,7 @@ class Agent:
         budget_note: str | None = None,
     ):
         """Route and call the appropriate LLM backend (dual-loop entry)."""
-        force_local = self.cfg.local_only and not self.cfg.has_cloud_llm()
+        force_local = self.cfg.only_local_brain
         decision = self.router.route(
             self.world,
             careful=self.cfg.careful or force_local,
@@ -1139,17 +1170,17 @@ class Agent:
         self._hud_update(step=f"Step {step}: {loop_label}…")
 
         vision_context = await self._maybe_vision_context(decision)
-        system = "\n\n".join([self._system_prompt(goal), *self._step_notes(
-            correction=correction, budget_note=budget_note,
+        system, request = self._request(
+            goal, messages, correction=correction, budget_note=budget_note,
             replan_note=REPLAN_NOTE if self.world.needs_replan else None,
-            vision_context=vision_context)])
+            vision_context=vision_context)
 
         self._check_stop()
         client = self.router.pick_client(decision)
         abort = stop_ctl.abort_event()
         gate = self._token_gate(step)
         try:
-            resp = await self._call_model(client, system, messages, abort, gate)
+            resp = await self._call_model(client, system, request, abort, gate)
         except stop_ctl.StopRequested:
             raise
         except RuntimeError as e:
@@ -1162,7 +1193,7 @@ class Agent:
                 )
                 client = self.router.pick_client(decision)
                 gate = self._token_gate(step)
-                resp = await self._call_model(client, system, messages, abort, gate)
+                resp = await self._call_model(client, system, request, abort, gate)
             else:
                 raise
         self._check_stop()     # its flag may be gone again
@@ -1170,6 +1201,8 @@ class Agent:
             gate.flush()
             if not resp.tool_calls:
                 self._emit({"type": "token_end", "step": step})
+        if self._stable_system is not None:
+            self.metrics.inc("stable_prompt_steps")
         record_usage_for_response(self.metrics, resp)
         return resp, decision.tier.value
 
@@ -1333,6 +1366,9 @@ class Agent:
                 self._emit({"type": "plan", "steps": list(plan_result.steps)[:12]})
                 self._hud_update(step=f"Plan: {plan_preview}")
 
+        # Decided once: a run whose steps go to different models must not switch halfway.
+        self._stable_system = self._stable_system_prompt(goal) if self._stable_prompt_on() \
+            else None
         messages: list[dict] = [*clean_history(history), {"role": "user", "content": goal}]
         final = ""
         task_success = False
