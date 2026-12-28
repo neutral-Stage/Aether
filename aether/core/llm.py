@@ -10,10 +10,11 @@ import logging
 import re
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from .batch_stream import BATCH_TOOL, MAX_BATCH, BatchItems, leading_items
 from .prompt_context import is_context
 
 log = logging.getLogger(__name__)
@@ -80,32 +81,186 @@ class LLMBackend(Protocol):
 
 
 TokenCallback = Callable[[str], None]
+ToolCallCallback = Callable[[dict], None]              # {"id", "name", "input"}
+BatchItemCallback = Callable[[str, int, dict], None]   # (call id, index, {"tool", "args"})
 
 
-def accepts_on_token(step_fn: Any) -> bool:
-    """Does this step() take on_token= (a streaming backend)?"""
+def _names_parameter(step_fn: Any, name: str) -> bool:
     try:
         params = inspect.signature(step_fn).parameters
     except (TypeError, ValueError):
         return False
     # Only an explicit parameter counts: a wrapper taking **kwargs may forward to a
     # step() that doesn't stream.
-    return "on_token" in params
+    return name in params
+
+
+def accepts_on_token(step_fn: Any) -> bool:
+    """Does this step() take on_token= (a streaming backend)?"""
+    return _names_parameter(step_fn, "on_token")
+
+
+def stream_callbacks(step_fn: Any, *, on_token: TokenCallback | None = None,
+                     on_tool_call: ToolCallCallback | None = None,
+                     on_batch_item: BatchItemCallback | None = None) -> dict[str, Any]:
+    """The given callbacks that this step() takes, as keyword arguments for it."""
+    given = {"on_token": on_token, "on_tool_call": on_tool_call, "on_batch_item": on_batch_item}
+    return {name: callback for name, callback in given.items()
+            if callback is not None and _names_parameter(step_fn, name)}
 
 
 def step_with_tokens(client: Any, system: str, messages: list[dict], tools: list[dict], *,
                      abort_event: threading.Event | None = None,
-                     on_token: TokenCallback | None = None) -> Any:
-    """client.step(), streaming text to ``on_token`` when the backend can.
+                     on_token: TokenCallback | None = None,
+                     on_tool_call: ToolCallCallback | None = None,
+                     on_batch_item: BatchItemCallback | None = None) -> Any:
+    """client.step(), streaming to the callbacks when the backend can.
 
-    Backends that can't stream deliver their text as one chunk at the end.
+    Backends that can't stream deliver their text as one chunk at the end, and never
+    call ``on_tool_call`` or ``on_batch_item``. Giving either of those turns streaming
+    on by itself.
+
+    ``on_tool_call(call)`` gets each tool call once it is completely written, and
+    ``on_batch_item(call_id, index, item)`` each item of a ``batch_actions`` call that
+    ``leading_items`` would run. The calls are a prefix of the response's tool calls, in
+    order, each once, with the same id, name and input. A call with invalid JSON is left
+    to the response, and so is everything after it.
+
+    All callbacks run on the thread that reads the stream (the one that called step), so
+    a slow one holds up the reply. If ``on_tool_call`` or ``on_batch_item`` raises, that
+    is logged and neither is called again for this step. Nothing is handed over once
+    ``abort_event`` is set. After a hand-over the request is never sent again: a stream
+    that then fails raises.
     """
-    if on_token is not None and accepts_on_token(client.step):
-        return client.step(system, messages, tools, abort_event=abort_event, on_token=on_token)
-    resp = client.step(system, messages, tools, abort_event=abort_event)
-    if on_token is not None and getattr(resp, "text", ""):
+    callbacks = stream_callbacks(client.step, on_token=on_token, on_tool_call=on_tool_call,
+                                 on_batch_item=on_batch_item)
+    resp = client.step(system, messages, tools, abort_event=abort_event, **callbacks)
+    if on_token is not None and "on_token" not in callbacks and getattr(resp, "text", ""):
         on_token(resp.text)
     return resp
+
+
+@dataclass
+class _StreamedCall:
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+    ended: bool = False          # no more of it can come
+    handed_over: bool = False
+    reader: BatchItems = field(default_factory=BatchItems)   # for a batch_actions call
+    read: int = 0                # how much of the arguments the reader has seen
+    items_sent: int = 0
+
+    def input(self) -> dict | None:
+        """The arguments as the response will carry them; None unless they are a
+        complete JSON object."""
+        try:
+            if self.arguments.strip() and not isinstance(json.loads(self.arguments), dict):
+                return None
+        except (ValueError, RecursionError):
+            return None
+        args = _call_input(self.name, self.arguments)
+        return None if INVALID_ARGS_KEY in args else args
+
+
+class _StreamedCalls:
+    """Puts the tool calls of one streamed reply together and hands each over as soon as
+    it is complete (see ``step_with_tokens`` for what that promises)."""
+
+    def __init__(self, on_tool_call: ToolCallCallback | None,
+                 on_batch_item: BatchItemCallback | None,
+                 abort_event: threading.Event | None) -> None:
+        self._on_tool_call = on_tool_call
+        self._on_batch_item = on_batch_item
+        self._abort = abort_event
+        self._off = on_tool_call is None and on_batch_item is None
+        self._calls: dict[int, _StreamedCall] = {}
+        # Calls that were (partly) handed over, in that order. They stay in front, and
+        # their id no longer changes.
+        self._started: list[int] = []
+
+    def __bool__(self) -> bool:
+        return bool(self._calls)
+
+    def add(self, index: int, *, id: str = "", name: str = "",  # noqa: A002
+            arguments: str = "") -> None:
+        """One fragment of the call at ``index``."""
+        call = self._calls.setdefault(index, _StreamedCall())
+        if call.handed_over:
+            return               # what was handed over is what the response says
+        if id and index not in self._started:
+            call.id = id
+        call.name = call.name or name
+        call.arguments += arguments
+        self._advance()
+
+    def end(self, index: int) -> None:
+        """The call at ``index`` is complete."""
+        if index in self._calls:
+            self._calls[index].ended = True
+            self._advance()
+
+    def finish(self) -> list[_StreamedCall]:
+        """The stream ended well: hand over what is left; all calls, in their order."""
+        for call in self._calls.values():
+            call.ended = True
+        self._advance()
+        return [self._calls[i] for i in self._order()]
+
+    def _order(self) -> list[int]:
+        return self._started + sorted(i for i in self._calls if i not in self._started)
+
+    def _advance(self) -> None:
+        """Hand over from the front, up to the first call that is not complete."""
+        if self._off:
+            return
+        newest = next(reversed(self._calls), None)
+        for index in self._order():
+            call = self._calls[index]
+            if call.handed_over:
+                continue
+            if call.name == BATCH_TOOL and self._on_batch_item is not None:
+                self._send_items(index, call)
+            # A later call has started, so this one is complete. With no arguments yet
+            # they may still follow: some servers name all calls first.
+            passed = index != newest and bool(call.arguments.strip())
+            if not call.name or not (call.ended or passed):
+                return
+            args = call.input()
+            if args is None or not self._start(index, call):
+                return
+            call.handed_over = True
+            self._send(self._on_tool_call, {"id": call.id, "name": call.name, "input": args})
+
+    def _send_items(self, index: int, call: _StreamedCall) -> None:
+        items = call.reader.feed(call.arguments[call.read:])
+        call.read = len(call.arguments)
+        for item in items:
+            if call.items_sent == MAX_BATCH or not self._start(index, call):
+                return
+            self._send(self._on_batch_item, call.id, call.items_sent, item)
+            call.items_sent += 1
+
+    def _start(self, index: int, call: _StreamedCall) -> bool:
+        """Fix the call's place and id; False when nothing may be handed over any more."""
+        if self._abort is not None and self._abort.is_set():
+            self._off = True
+        if self._off:
+            return False
+        if index not in self._started:
+            call.id = call.id or _made_up_id(len(self._started))
+            self._started.append(index)
+        return True
+
+    def _send(self, callback: Callable[..., None] | None, *args: Any) -> None:
+        if callback is None:
+            return
+        try:
+            callback(*args)
+        except Exception:  # noqa: BLE001 - a listener must not cost the user the reply
+            log.warning("A tool call listener failed; no more calls are handed over for "
+                        "this reply.", exc_info=True)
+            self._off = True
 
 
 class TokenGate:
@@ -179,8 +334,10 @@ class LLM:
         return {}
 
     def _create(self, abort_event: threading.Event | None, *,  # noqa: ANN202
-                on_token: TokenCallback | None = None, **params: Any):
-        """One messages call on a STOP-cancellable client (streamed with on_token)."""
+                on_token: TokenCallback | None = None,
+                on_tool_call: ToolCallCallback | None = None,
+                on_batch_item: BatchItemCallback | None = None, **params: Any):
+        """One messages call on a STOP-cancellable client (streamed with a callback)."""
         _check_abort(abort_event)
         import anthropic
         from . import stop as stop_ctl
@@ -193,7 +350,8 @@ class LLM:
         try:
             client = anthropic.Anthropic(api_key=self._api_key, http_client=http_client)
             _check_abort(abort_event)
-            if on_token is None:
+            hand_over = on_tool_call is not None or on_batch_item is not None
+            if on_token is None and not hand_over:
                 try:
                     return client.messages.create(model=self.model, max_tokens=self.max_tokens,
                                                   **self._sampling(), **params)
@@ -204,6 +362,10 @@ class LLM:
             try:
                 with client.messages.stream(model=self.model, max_tokens=self.max_tokens,
                                             **self._sampling(), **params) as stream:
+                    if hand_over:
+                        return _read_anthropic_stream(
+                            stream, on_token,
+                            _StreamedCalls(on_tool_call, on_batch_item, abort_event), abort_event)
                     for text in stream.text_stream:
                         _check_abort(abort_event)
                         on_token(text)
@@ -227,9 +389,12 @@ class LLM:
         *,
         abort_event: threading.Event | None = None,
         on_token: TokenCallback | None = None,
+        on_tool_call: ToolCallCallback | None = None,
+        on_batch_item: BatchItemCallback | None = None,
     ) -> LLMResponse:
         """One model turn. `messages` is the running Anthropic message list."""
-        resp = self._create(abort_event, on_token=on_token, system=system, tools=tools,
+        resp = self._create(abort_event, on_token=on_token, on_tool_call=on_tool_call,
+                            on_batch_item=on_batch_item, system=system, tools=tools,
                             messages=messages)
         text_parts: list[str] = []
         tool_calls: list[dict] = []
@@ -281,6 +446,37 @@ class LLM:
     def tool_results_turn(results: list[dict]) -> dict:
         """results: [{tool_use_id, content}] -> a user turn with tool_result blocks."""
         return assistant_tool_results_turn(results)
+
+
+def _read_anthropic_stream(stream: Any, on_token: TokenCallback | None, calls: _StreamedCalls,
+                           abort_event: threading.Event | None) -> Any:
+    """Read the events of a messages stream to its final message, feeding ``calls``."""
+    indexes: list[int] = []      # content blocks that are tool calls
+    written: set[int] = set()    # those whose arguments came as text
+    for event in stream:
+        _check_abort(abort_event)
+        if event.type == "content_block_start" and event.content_block.type == "tool_use":
+            indexes.append(event.index)
+            calls.add(event.index, id=event.content_block.id, name=event.content_block.name)
+        elif event.type == "content_block_delta" and event.delta.type == "input_json_delta":
+            if event.index in indexes and event.delta.partial_json:
+                written.add(event.index)
+                calls.add(event.index, arguments=event.delta.partial_json)
+        elif event.type == "content_block_delta" and event.delta.type == "text_delta":
+            if on_token is not None:
+                on_token(event.delta.text)
+        elif event.type == "content_block_stop" and event.index in indexes:
+            whole = event.content_block.input
+            if whole and event.index not in written:     # sent in one piece with the start
+                calls.add(event.index, arguments=json.dumps(whole))
+            calls.end(event.index)
+    message = stream.get_final_message()
+    # The SDK fills the end of cut-off arguments in by guessing. A batch must run what the
+    # reader found in the text, so its input comes from the text here too.
+    for index, call in zip(sorted(indexes), calls.finish()):
+        if call.arguments.strip() and (call.handed_over or call.name == BATCH_TOOL):
+            message.content[index].input = _call_input(call.name, call.arguments)
+    return message
 
 
 def _block_dict(block: Any) -> Any:
@@ -421,8 +617,11 @@ def prune_images(messages: list[dict], keep: int = 2) -> int:
 
 
 def _stream_chat(client: Any, kwargs: dict[str, Any],
-                 on_token: TokenCallback,
-                 abort_event: threading.Event | None = None) -> tuple[str, list[dict], str | None, Any]:
+                 on_token: TokenCallback | None,
+                 abort_event: threading.Event | None = None,
+                 on_tool_call: ToolCallCallback | None = None,
+                 on_batch_item: BatchItemCallback | None = None,
+                 ) -> tuple[str, list[dict], str | None, Any]:
     """Stream a chat completion: (text, tool calls, finish reason, usage holder)."""
     try:
         stream = client.chat.completions.create(**kwargs, stream=True,
@@ -432,7 +631,7 @@ def _stream_chat(client: Any, kwargs: dict[str, Any],
             raise
         stream = client.chat.completions.create(**kwargs, stream=True)
     text: list[str] = []
-    calls: dict[int, dict[str, str]] = {}
+    calls = _StreamedCalls(on_tool_call, on_batch_item, abort_event)
     finish: str | None = None
     usage = None
     for chunk in stream:
@@ -450,22 +649,17 @@ def _stream_chat(client: Any, kwargs: dict[str, Any],
             delta = ch.delta
             if getattr(delta, "content", None):
                 text.append(delta.content)
-                if not calls:
+                if on_token is not None and not calls:
                     on_token(delta.content)
             for tc in getattr(delta, "tool_calls", None) or []:
-                slot = calls.setdefault(int(getattr(tc, "index", 0) or 0),
-                                        {"id": "", "name": "", "arguments": ""})
-                if getattr(tc, "id", None):
-                    slot["id"] = tc.id
                 fn = getattr(tc, "function", None)
-                if fn is not None:
-                    if getattr(fn, "name", None):
-                        slot["name"] = slot["name"] or fn.name
-                    if getattr(fn, "arguments", None):
-                        slot["arguments"] += fn.arguments
+                calls.add(int(getattr(tc, "index", 0) or 0), id=getattr(tc, "id", None) or "",
+                          name=getattr(fn, "name", None) or "",
+                          arguments=getattr(fn, "arguments", None) or "")
             if getattr(ch, "finish_reason", None):
                 finish = ch.finish_reason
-    return "".join(text), [calls[i] for i in sorted(calls)], finish, usage
+    done = [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in calls.finish()]
+    return "".join(text), done, finish, usage
 
 
 class OpenAICompatibleClient:
@@ -508,9 +702,11 @@ class OpenAICompatibleClient:
         *,
         abort_event: threading.Event | None = None,
         on_token: TokenCallback | None = None,
+        on_tool_call: ToolCallCallback | None = None,
+        on_batch_item: BatchItemCallback | None = None,
     ) -> LLMResponse:
-        """One model turn. With ``on_token`` the reply streams: text is passed on as it
-        arrives, and STOP closes the stream."""
+        """One model turn. With a callback the reply streams: text and finished tool calls
+        are passed on as they arrive, and STOP closes the stream."""
         _check_abort(abort_event)
         from openai import OpenAI
         from . import stop as stop_ctl
@@ -536,10 +732,11 @@ class OpenAICompatibleClient:
                 kwargs["tools"] = oai_tools
                 kwargs["tool_choice"] = "auto"
             _check_abort(abort_event)
-            if on_token is not None:
+            if on_token is not None or on_tool_call is not None or on_batch_item is not None:
                 try:
                     text, calls, finish, usage = _stream_chat(
-                        client, kwargs, on_token, abort_event=abort_event)
+                        client, kwargs, on_token, abort_event=abort_event,
+                        on_tool_call=on_tool_call, on_batch_item=on_batch_item)
                 except Exception as e:  # noqa: BLE001
                     if stop_ctl.is_set() or (abort_event is not None and abort_event.is_set()):
                         raise stop_ctl.StopRequested() from e
@@ -573,9 +770,9 @@ class OpenAICompatibleClient:
         if text:
             raw_blocks.append({"type": "text", "text": text})
         for i, tc in enumerate(calls):
-            args = _args_or_marker(tc.get("arguments") or "")
-            call = {"id": tc.get("id") or f"call_{i}", "name": tc.get("name") or "",
-                    "input": args}
+            name = tc.get("name") or ""
+            call = {"id": tc.get("id") or _made_up_id(i), "name": name,
+                    "input": _call_input(name, tc.get("arguments") or "")}
             tool_calls.append(call)
             raw_blocks.append({"type": "tool_use", **call})
         if not tool_calls and text and tools:
@@ -819,10 +1016,13 @@ class VisionLLM:
         *,
         abort_event: threading.Event | None = None,
         on_token: TokenCallback | None = None,
+        on_tool_call: ToolCallCallback | None = None,
+        on_batch_item: BatchItemCallback | None = None,
     ) -> LLMResponse:
         # Vision tier still uses cloud for reasoning; OCR context is injected upstream
         return step_with_tokens(self.cloud, system, messages, tools, abort_event=abort_event,
-                                on_token=on_token)
+                                on_token=on_token, on_tool_call=on_tool_call,
+                                on_batch_item=on_batch_item)
 
     def analyze_screenshot(self, image_path: str, prompt: str | None = None) -> str:
         from ..perception import ocr as ocr_mod
@@ -962,7 +1162,7 @@ def _parse_ollama_tool_calls(body: dict) -> list[dict]:
         calls.append({
             "id": f"local_{uuid.uuid4().hex[:12]}",
             "name": fn.get("name", ""),
-            "input": _args_or_marker(fn.get("arguments")),
+            "input": _call_input(fn.get("name", ""), fn.get("arguments")),
         })
     return calls
 
@@ -1008,6 +1208,27 @@ def repair_json_args(raw: Any) -> dict | None:
 def _args_or_marker(raw: Any) -> dict:
     args = repair_json_args(raw)
     return args if args is not None else {INVALID_ARGS_KEY: str(raw)[:500]}
+
+
+def _call_input(name: str, raw: Any) -> dict:
+    """The input of the call ``name`` from its argument text.
+
+    A batch runs its good leading items even when the rest is broken, and may have
+    started them while the text streamed. So where repairing the text does not give
+    those same items first, the marker keeps the whole text for ``leading_items``.
+    """
+    if name != BATCH_TOOL or not isinstance(raw, str):
+        return _args_or_marker(raw)
+    args = repair_json_args(raw)
+    items, _ = leading_items(raw)
+    if args is None or leading_items(args)[0][:len(items)] != items:
+        return {INVALID_ARGS_KEY: raw}
+    return args
+
+
+def _made_up_id(position: int) -> str:
+    """For the call at ``position`` in the reply, when the server sent no id."""
+    return f"call_{position}"
 
 
 def _json_to_tool_call(raw: str) -> dict | None:

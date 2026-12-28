@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .batch_stream import leading_items
 from .config import Config, ROOT
 from .llm import (INVALID_ARGS_KEY, LLM, TokenGate, collapse_tool_results, prune_images,
                   step_with_tokens)
@@ -97,7 +98,6 @@ class CallOutcome:
 _NO_SCREEN_CHECK = frozenset({
     "clipboard_set", "set_volume", "hover", "run_applescript", "mail_compose",
 })
-MAX_BATCH = 5
 # Reversible UI actions that may be chained without a model turn in between.
 BATCHABLE_TOOLS = frozenset({
     "click", "click_element", "click_text", "click_mark", "type_text", "press_key",
@@ -396,14 +396,17 @@ class Agent:
             await self.say_async(desc)
 
         spec = self.registry.get(name)
-        if INVALID_ARGS_KEY in args:
+        # A batch with a broken tail still runs its good leading items.
+        broken_batch = (name == "batch_actions" and INVALID_ARGS_KEY in args
+                        and bool(leading_items(str(args[INVALID_ARGS_KEY]))[0]))
+        if INVALID_ARGS_KEY in args and not broken_batch:
             return CallOutcome(
                 f"ERROR: the arguments for {name} were not valid JSON "
                 f"({str(args[INVALID_ARGS_KEY])[:120]!r}). Call {name} again with a "
                 "JSON object that matches its schema.", error=True)
         missing = [k for k in ((spec.json_schema.get("required") or []) if spec else [])
                    if k not in args]
-        if missing:
+        if missing and not broken_batch:
             return CallOutcome(f"ERROR: {name} needs {', '.join(missing)}. Call it again "
                                "with every required argument.", error=True)
         if spec and not self.policy.allows_tool(spec):
@@ -578,22 +581,19 @@ class Agent:
         return clean
 
     async def _execute_batch(self, args: dict, *, step: int, rid: str) -> CallOutcome:
-        """Run up to 5 reversible UI actions in a row, each through the full gate;
-        stop at the first one that fails, is blocked or is declined."""
-        actions = args.get("actions")
-        if not isinstance(actions, list) or not actions:
-            return CallOutcome("ERROR: actions must be a non-empty list of "
-                               "{tool, args} objects.", error=True)
-        if len(actions) > MAX_BATCH:
-            return CallOutcome(f"ERROR: at most {MAX_BATCH} actions per batch.", error=True)
+        """Run the well-formed leading actions (at most 5, reversible UI actions) in a
+        row, each through the full gate; stop at the first one that fails, is blocked or
+        is declined. The result says what was not run."""
+        broken_text = args.get(INVALID_ARGS_KEY)
+        actions, note = leading_items(args if broken_text is None else str(broken_text))
+        if not actions:
+            return CallOutcome(f"ERROR: {note}", error=True)
         lines: list[str] = []
         images: list[str] = []
         gui = False
         correction = None
         for n, action in enumerate(actions, 1):
-            tool = str(action.get("tool") or "") if isinstance(action, dict) else ""
-            sub_args = action.get("args") if isinstance(action, dict) else None
-            sub_args = sub_args if isinstance(sub_args, dict) else {}
+            tool, sub_args = action["tool"], action.get("args", {})
             if tool not in BATCHABLE_TOOLS:
                 lines.append(f"{n}. {tool or '?'}: ERROR not allowed in a batch "
                              f"(allowed: {', '.join(sorted(BATCHABLE_TOOLS))}). Stopped.")
@@ -608,6 +608,9 @@ class Agent:
                 lines.append(f"Stopped after action {n}; the rest did not run.")
                 return CallOutcome("\n".join(lines), images=images, correction=correction,
                                    gui_changed=gui, error=True)
+        else:
+            if note:
+                lines.append(note)
         return CallOutcome("\n".join(lines), images=images, correction=correction,
                            gui_changed=gui)
 

@@ -74,21 +74,32 @@ class FailoverLLMClient:
         *,
         abort_event: threading.Event | None = None,
         on_token: Any = None,
+        on_tool_call: Any = None,
+        on_batch_item: Any = None,
     ) -> Any:
-        from .llm import accepts_on_token
+        from .llm import stream_callbacks
 
         last_err: BaseException | None = None
-        streamed = [False]
+        passed_on = [False]
 
-        def relay(chunk: str) -> None:
-            streamed[0] = True
-            on_token(chunk)
+        def relay(callback: Any) -> Any:
+            if callback is None:
+                return None
+
+            def call(*args: Any) -> None:
+                passed_on[0] = True
+                callback(*args)
+            return call
+
+        relays = {"on_token": relay(on_token), "on_tool_call": relay(on_tool_call),
+                  "on_batch_item": relay(on_batch_item)}
 
         for name, client in self._clients:
             try:
-                if on_token is not None and accepts_on_token(client.step):
+                callbacks = stream_callbacks(client.step, **relays)
+                if callbacks:
                     resp = client.step(system, messages, tools, abort_event=abort_event,
-                                       on_token=relay)
+                                       **callbacks)
                 else:
                     try:
                         resp = client.step(
@@ -96,16 +107,18 @@ class FailoverLLMClient:
                         )
                     except TypeError:
                         resp = client.step(system, messages, tools)
-                    if on_token is not None and getattr(resp, "text", ""):
-                        relay(resp.text)
+                if on_token is not None and "on_token" not in callbacks \
+                        and getattr(resp, "text", ""):
+                    relays["on_token"](resp.text)
                 resp.backend = getattr(resp, "backend", name)
                 return resp
             except Exception as exc:  # noqa: BLE001
                 from .stop import StopRequested
                 if isinstance(exc, StopRequested):
                     raise
-                # Once text has reached the user, another provider would repeat it.
-                if is_transient_llm_error(exc) and not streamed[0]:
+                # Once text has reached the user or a tool call was handed over (it may
+                # be running), another provider would repeat it.
+                if is_transient_llm_error(exc) and not passed_on[0]:
                     last_err = exc
                     continue
                 raise
