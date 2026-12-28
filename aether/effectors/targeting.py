@@ -180,16 +180,18 @@ def click_element(query: str, role: str | None = None, app: str | None = None,
             pass
     cx, cy = el.center
     count = 2 if double else 1
-    borrower = executor.borrower_of(ctx)
-    if borrower is not None:
+    if executor.acting_borrower(ctx) is not None:
         # The click is for the app that the element was found in.
-        borrower.set_working_app(ax.resolve_app(app_name) or borrower.working_app)
-        executor.borrow(ctx, lambda: kbd.click(cx, cy, button=button, count=count))
-    elif app and app_name and app_name != ax.frontmost_app().get("name", ""):
+        executor.borrow(ctx, lambda: kbd.click(cx, cy, button=button, count=count),
+                        app=ax.resolve_app(app_name))
+        return f"Clicked {what} at ({int(cx)}, {int(cy)}).{note}"
+    front = ax.frontmost_app().get("name", "")
+    if app and app_name and app_name != front:
         info = ax.resolve_app(app_name)
         executor.focused_action(info["pid"], lambda: kbd.click(cx, cy, button=button, count=count))
     else:
-        executor.borrow(ctx, lambda: kbd.click(cx, cy, button=button, count=count))
+        with executor.HID_LOCK:
+            kbd.click(cx, cy, button=button, count=count)
     return f"Clicked {what} at ({int(cx)}, {int(cy)}).{note}"
 
 

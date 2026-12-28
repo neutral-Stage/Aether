@@ -17,6 +17,7 @@ from ..core import mode as mode_ctl
 from ..effectors import clipboard, executor, files, menus, system, windows
 from ..effectors import input as kbd
 from ..perception import accessibility as ax
+from . import background
 
 if TYPE_CHECKING:
     from .registry import AgentContext, ToolSpec
@@ -38,11 +39,6 @@ def _point(args: dict, ctx: "AgentContext", prefix: str = "") -> tuple[float, fl
     return None
 
 
-def _window_middle() -> tuple[float, float] | None:
-    frame = ax.focused_window_frame()
-    return (frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0) if frame else None
-
-
 def _h_scroll(args: dict, ctx: "AgentContext") -> str:
     direction = str(args.get("direction", "down")).lower()
     amount = max(1, min(int(args.get("amount") or 5), 50))
@@ -50,23 +46,32 @@ def _h_scroll(args: dict, ctx: "AgentContext") -> str:
     dx = {"left": amount, "right": -amount}.get(direction, 0)
     if not (dx or dy):
         return "ERROR: direction must be up, down, left or right."
+    in_background = executor.acting_borrower(ctx) is not None
+    if in_background:
+        background.check_aim(args, ctx)
     pt = _point(args, ctx)
-    in_middle = pt is None
-    if in_middle and executor.borrower_of(ctx) is None:
-        pt = _window_middle()
+
+    def aim_at_window() -> None:
+        nonlocal pt
+        frame = ax.focused_window_frame() if pt is None else None
+        if frame:
+            pt = (frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0)
 
     def scroll() -> None:
-        nonlocal pt
-        if in_middle and pt is None:        # Background: only now is the right window in front
-            pt = _window_middle()
+        if in_background:       # only now is the right window in front
+            aim_at_window()
         kbd.scroll(dx=dx, dy=dy, x=pt[0] if pt else None, y=pt[1] if pt else None)
 
+    if not in_background:
+        aim_at_window()
     executor.borrow(ctx, scroll)
     where = f" at ({int(pt[0])},{int(pt[1])})" if pt else ""
     return f"Scrolled {direction} {amount} lines{where}. Call get_screen_context to see the result."
 
 
 def _h_drag(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is not None:
+        background.check_aim(args, ctx, "from_", "to_")
     start = _point(args, ctx, "from_")
     end = _point(args, ctx, "to_")
     if start is None or end is None:
@@ -78,6 +83,8 @@ def _h_drag(args: dict, ctx: "AgentContext") -> str:
 
 
 def _h_hover(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is not None:
+        background.check_aim(args, ctx)
     pt = _point(args, ctx)
     if pt is None:
         return "ERROR: hover needs element_index or x, y."
@@ -135,21 +142,15 @@ def _h_list_dir(args: dict, _ctx: "AgentContext") -> str:
 
 
 def _h_open_path(args: dict, ctx: "AgentContext") -> str:
-    app = args.get("app")
-    if executor.borrower_of(ctx) is None:
-        return system.open_path(args["path"], app=app)
-    from .registry import work_in_opened
-
-    res = system.open_path(args["path"], app=app, activate=False)
-    if app and not res.startswith("ERROR"):
-        work_in_opened(str(app), ctx)
-    return res
+    if executor.acting_borrower(ctx) is not None:
+        return background.open_path(args["path"], args.get("app"), ctx)
+    return system.open_path(args["path"], app=args.get("app"))
 
 
 def _h_open_url(args: dict, ctx: "AgentContext") -> str:
-    if executor.borrower_of(ctx) is None:
-        return system.open_url(args["url"])
-    return system.open_url(args["url"], activate=False)
+    if executor.acting_borrower(ctx) is not None:
+        return background.open_url(args["url"], ctx)
+    return system.open_url(args["url"])
 
 
 def _h_clipboard_get(_args: dict, _ctx: "AgentContext") -> str:
@@ -166,28 +167,27 @@ def _h_clipboard_set(args: dict, _ctx: "AgentContext") -> str:
 
 
 def _h_menu_item(args: dict, ctx: "AgentContext") -> str:
-    from .registry import app_for
-
-    if executor.borrower_of(ctx) is None:
-        return menus.press_menu_item(args["path"], app=args.get("app"))
-    return menus.press_menu_item(args["path"], app=app_for(args, ctx), ctx=ctx)
+    if executor.acting_borrower(ctx) is not None:
+        return menus.press_menu_item(args["path"], app=background.target_app(args, ctx)["name"],
+                                     ctx=ctx)
+    return menus.press_menu_item(args["path"], app=args.get("app"))
 
 
 def _h_list_menus(args: dict, ctx: "AgentContext") -> str:
-    from .registry import app_for
-
-    return menus.list_menus(app=app_for(args, ctx), menu=args.get("menu"),
+    app, borrower = args.get("app"), executor.borrower_of(ctx)
+    if not app and borrower is not None and borrower.working_app is not None:
+        app = borrower.working_app["name"]
+    return menus.list_menus(app=app, menu=args.get("menu"),
                             depth=2 if args.get("menu") else 1)
 
 
 def _h_focus_window(args: dict, ctx: "AgentContext") -> str:
-    if executor.borrower_of(ctx) is None:
+    if executor.acting_borrower(ctx) is None:
         return windows.focus_window(args["app"], title_contains=args.get("title_contains"))
-    if ax.resolve_app(args["app"]) is None:
-        from .registry import open_in_background
-
-        return open_in_background(args["app"], ctx)
-    return windows.focus_window(args["app"], title_contains=args.get("title_contains"), ctx=ctx)
+    app = background.running_app(args["app"])
+    if app is None:
+        return background.open_app(args["app"], ctx)
+    return windows.focus_window(app["name"], title_contains=args.get("title_contains"), ctx=ctx)
 
 
 def _h_set_window_frame(args: dict, _ctx: "AgentContext") -> str:
@@ -200,10 +200,10 @@ def _h_get_selected_text(_args: dict, ctx: "AgentContext") -> str:
     from .registry import mode_of
 
     # The fallback presses ⌘C, which is acting.
-    if executor.borrower_of(ctx) is None:
+    if executor.acting_borrower(ctx) is None:
         text = system.get_selected_text(copy_fallback=mode_ctl.acts(mode_of(ctx)))
     else:
-        text = system.get_selected_text(ctx=ctx)
+        text = system.get_selected_text(ctx=ctx, pid=background.target_app({}, ctx)["pid"])
     if not text:
         return "Nothing is selected (or the focused field does not expose a selection)."
     shown = text if len(text) <= 4000 else text[:4000] + "\n…(truncated)"

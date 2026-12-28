@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import aether.effectors.executor as ex
+from aether.core import mode
 from aether.core import stop as stop_ctl
 from aether.effectors import input as kbd
 from aether.perception import accessibility as ax
@@ -49,14 +50,32 @@ class FakeMac:
         self.front = dict(APPS[pid])
         return True
 
+    def post(self) -> None:
+        """Aether posts input. The system counts it like the user's."""
+        kbd.note_post()
+        self.last_input = self.now
+
     def move(self, x: float, y: float) -> None:
         self.log.append(("move", x, y))
         self.pointer = (x, y)
-        self.last_input = self.now      # the system counts Aether's input too
+        self.post()
 
     def act(self) -> str:
+        """A click."""
         self.log.append("act")
+        if self.pointer is not None:
+            self.pointer = (300.0, 400.0)
+        self.post()
         return "did it"
+
+    def key(self) -> None:
+        """A key press: the pointer stays."""
+        self.log.append("key")
+        self.post()
+
+    def types_every(self, seconds: float) -> None:
+        """The user types from shortly after now on."""
+        self.activity = [self.now + 0.1 + i * seconds for i in range(1000)]
 
     def borrower(self, wait_s: float = 20.0, app: dict | None = NOTES) -> ex.Borrower:
         b = ex.Borrower(wait_s=wait_s, clock=self.clock, sleep=self.sleep,
@@ -73,7 +92,9 @@ def mac(monkeypatch) -> FakeMac:  # noqa: ANN001
     monkeypatch.setattr(ax, "frontmost_app", lambda: dict(m.front))
     monkeypatch.setattr(screen, "cursor_position", lambda: m.pointer)
     monkeypatch.setattr(kbd, "move", m.move)
-    monkeypatch.setattr(kbd, "pointer_put", None)
+    monkeypatch.setattr(kbd, "_clock", m.clock)
+    monkeypatch.setattr(kbd, "last_post_at", None)
+    monkeypatch.setattr(ex, "_idle_through", None)
     return m
 
 
@@ -130,6 +151,10 @@ def test_idle_user_is_borrowed_at_once_and_everything_is_put_back(mac) -> None: 
 def test_nothing_is_activated_when_the_working_app_is_in_front(mac) -> None:  # noqa: ANN001
     mac.borrower(app=SAFARI).run(mac.act)
     assert mac.log == ["act", ("move", 5.0, 6.0)]
+    mac.last_input = 0.0
+    mac.log.clear()
+    mac.borrower(app=SAFARI).run(mac.key)       # and no pointer move when it did not move
+    assert mac.log == ["key"]
 
 
 def test_an_app_that_the_action_brought_forward_goes_back(mac) -> None:  # noqa: ANN001
@@ -168,7 +193,7 @@ def test_a_user_who_comes_back_while_the_app_comes_forward(mac) -> None:  # noqa
     assert mac.said == [WORKING, PAUSED, WORKING]
 
     mac.log.clear()
-    mac.last_input = 0.0
+    mac.last_input, kbd.last_post_at = 0.0, None
     mac.activity = [mac.now + 0.2]
     with pytest.raises(ex.Busy):
         mac.borrower(wait_s=0).run(mac.act)
@@ -248,28 +273,6 @@ def test_an_app_that_does_not_come_forward_gets_no_input(mac, monkeypatch) -> No
     assert mac.log == []
 
 
-def test_own_input_does_not_count_as_the_user(mac) -> None:  # noqa: ANN001
-    b = mac.borrower()
-    b.run(mac.act)
-    mac.now += 0.5
-    assert mac.idle() == pytest.approx(0.5)     # the pointer move of the first one
-    started = mac.now
-    mac.said.clear()
-    b.run(lambda: mac.log.append(mac.now))
-    assert mac.log[-3] == pytest.approx(started + ex.SETTLE_SEC)
-    assert mac.said == [WORKING]
-
-
-def test_real_activity_after_own_input_still_waits(mac) -> None:  # noqa: ANN001
-    b = mac.borrower()
-    b.run(mac.act)
-    mac.now += 1.0
-    mac.last_input = mac.now - 0.2
-    mac.said.clear()
-    b.run(mac.act)
-    assert mac.said == [PAUSED, WORKING]
-
-
 def test_restore_runs_when_fn_raises(mac) -> None:  # noqa: ANN001
     def boom() -> None:
         mac.act()
@@ -296,55 +299,11 @@ def test_hover_leaves_the_pointer(mac) -> None:  # noqa: ANN001
     assert mac.log == PUT_BACK[:-1]
 
 
-def test_the_pointer_goes_back_from_where_the_action_put_it(mac) -> None:  # noqa: ANN001
-    def click() -> None:
-        mac.pointer = kbd.pointer_put = (300.0, 400.0)
-
-    mac.borrower(app=SAFARI).run(click)
-    assert mac.log == [("move", 5.0, 6.0)]
-
-
-def test_a_pointer_that_the_user_moved_stays(mac) -> None:  # noqa: ANN001
-    def slow() -> None:
-        mac.pointer = kbd.pointer_put = (300.0, 400.0)
-        mac.pointer = (350.0, 400.0)        # the user took it
-        mac.last_input = mac.now
-
-    b = mac.borrower(app=SAFARI)
-    b.run(slow)
-    assert mac.log == [] and mac.pointer == (350.0, 400.0)
-    mac.now += 0.1                          # and that was no input of Aether's
-    mac.said.clear()
-    b.run(mac.act)
-    assert mac.said == [PAUSED, WORKING]
-
-
 def test_wait_zero_refuses_at_once(mac) -> None:  # noqa: ANN001
     mac.last_input = mac.now
     with pytest.raises(ex.Busy):
         mac.borrower(wait_s=0).run(mac.act)
     assert mac.now == 100.0 and mac.log == [] and mac.said == []
-
-
-def test_wait_zero_does_not_wait_for_another_borrow_either(mac) -> None:  # noqa: ANN001
-    """The sidecar's event loop calls it, and a run can hold the lock for 20 seconds."""
-    held, done = threading.Event(), threading.Event()
-
-    def hold() -> None:
-        with ex.HID_LOCK:
-            held.set()
-            done.wait(5)
-
-    t = threading.Thread(target=hold)
-    t.start()
-    held.wait(5)
-    try:
-        with pytest.raises(ex.Busy):
-            mac.borrower(wait_s=0).run(mac.act)
-    finally:
-        done.set()
-        t.join()
-    assert mac.log == []
 
 
 def test_a_broken_notify_does_not_matter(mac) -> None:  # noqa: ANN001
@@ -358,17 +317,316 @@ def test_a_broken_notify_does_not_matter(mac) -> None:  # noqa: ANN001
     assert b.run(mac.act) == "did it"
 
 
-def test_check_still_idle(mac) -> None:  # noqa: ANN001
-    b = mac.borrower()
-    b.check_still_idle()
-    mac.last_input = mac.now
-    with pytest.raises(ex.Busy):
-        b.check_still_idle()
-
-
 def test_new_borrower_works_in_the_front_app_unless_it_is_aether(mac) -> None:  # noqa: ANN001
     assert ex.new_borrower(3).working_app == SAFARI
     for front in ({"name": "Aether", "pid": 9, "bundle": "dev.aether.macos"},
                   {"name": "", "pid": -1, "bundle": ""}):
         mac.front = front
         assert ex.new_borrower(3).working_app is None
+
+
+# ---- whose input was it ------------------------------------------------------------------------
+
+def chain(mac: FakeMac, b: ex.Borrower, action, times: int = 20, pause: float = 0.0) -> int:  # noqa: ANN001
+    """How many of ``times`` borrows in a row were not refused."""
+    done = 0
+    for _ in range(times):
+        try:
+            b.run(action)
+            done += 1
+        except ex.Busy:
+            pass
+        if pause:
+            mac.sleep(pause)
+    return done
+
+
+@pytest.mark.parametrize("pause", [0.0, 0.2, 0.3])
+@pytest.mark.parametrize("every", [0.1, 0.2, 0.3, 0.45])
+@pytest.mark.parametrize("app", [SAFARI, NOTES])
+def test_a_typing_user_stops_a_chain_after_the_first_action(mac, every, pause, app) -> None:  # noqa: ANN001
+    """The first may get through: until it, the user was still."""
+    mac.types_every(every)
+    assert chain(mac, mac.borrower(wait_s=0, app=app), mac.key, pause=pause) <= 1
+    assert mac.log.count("key") <= 1
+    assert mac.front == SAFARI
+    assert sum(1 for entry in mac.log if entry == ("activate", "Notes")) <= 1      # no flicker
+
+
+def test_a_waiting_chain_posts_nothing_more_while_the_user_types(mac) -> None:  # noqa: ANN001
+    mac.types_every(0.2)
+    assert chain(mac, mac.borrower(wait_s=3, app=SAFARI), mac.key, times=5) == 1
+    assert mac.log == ["key"]
+
+
+@pytest.mark.parametrize("action", ["key", "act"])
+def test_a_still_user_does_not_hold_up_a_chain(mac, action) -> None:  # noqa: ANN001
+    b = mac.borrower(app=SAFARI)
+    assert chain(mac, b, getattr(mac, action), times=10) == 10
+    assert mac.now - 100.0 < 10 * 0.9
+    assert "paused" not in {state for state, _text in mac.said}
+    # Another borrower of this process knows it too.
+    started = mac.now
+    mac.borrower(wait_s=0, app=SAFARI).run(mac.key)
+    assert mac.now - started < 1
+
+
+def test_own_input_from_outside_a_borrow_proves_nothing(mac) -> None:  # noqa: ANN001
+    """Drive does not look whether the user is idle, so what it posts can hide their input."""
+    b = mac.borrower(wait_s=0, app=SAFARI)
+    b.run(mac.key)
+    mac.sleep(0.5)
+    mac.post()
+    mac.sleep(0.5)
+    with pytest.raises(ex.Busy):
+        b.run(mac.key)
+
+
+def test_a_broken_chain_needs_the_full_pause_again(mac) -> None:  # noqa: ANN001
+    b = mac.borrower(app=SAFARI)
+    b.run(mac.key)
+    mac.sleep(0.5)
+    mac.last_input = mac.now
+    came_back = mac.now
+    b.run(lambda: mac.log.append(mac.now))
+    assert mac.log[-1] >= came_back + ex.IDLE_THRESHOLD_SEC - 1e-6
+
+
+@pytest.mark.parametrize("after", [0.06, 0.1, 0.2, 0.29])
+def test_a_key_right_after_own_input_is_noticed(mac, after) -> None:  # noqa: ANN001
+    mac.activity = [100.0 + after]
+    b = mac.borrower(wait_s=0, app=SAFARI)
+    b.run(mac.act)
+    assert mac.log == ["act"]       # the pointer is theirs now
+    with pytest.raises(ex.Busy):
+        b.run(mac.key)
+    mac.last_input, mac.activity = 0.0, [mac.now + after]
+    mac.log.clear()
+    b.run(mac.key)
+    with pytest.raises(ex.Busy):
+        b.run(mac.key)
+    assert mac.log == ["key"]
+
+
+def test_a_key_at_the_end_of_a_long_action_breaks_the_chain(mac) -> None:  # noqa: ANN001
+    def slow() -> None:
+        mac.key()
+        mac.sleep(3)
+        mac.last_input = mac.now        # the pointer stays where it is
+
+    b = mac.borrower(wait_s=0, app=SAFARI)
+    b.run(slow)
+    assert mac.log == ["key"]
+    mac.sleep(0.5)
+    with pytest.raises(ex.Busy):
+        b.run(mac.key)
+    assert mac.log == ["key"]
+
+
+def test_nothing_is_posted_after_a_busy(mac) -> None:  # noqa: ANN001
+    b = mac.borrower(wait_s=0, app=SAFARI)
+
+    def long_look() -> None:
+        mac.sleep(3)
+        mac.last_input = mac.now
+        b.check_still_idle()
+        mac.act()
+
+    with pytest.raises(ex.Busy):
+        b.run(long_look)
+    assert mac.log == []
+    mac.sleep(0.5)
+    with pytest.raises(ex.Busy):
+        b.run(mac.act)
+    assert mac.log == []
+
+
+def test_an_unreadable_pointer_is_left_alone(mac) -> None:  # noqa: ANN001
+    mac.pointer = None
+    b = mac.borrower(app=SAFARI)
+    b.run(mac.act)
+
+    def loses_it() -> None:
+        mac.pointer = None
+
+    mac.sleep(5)
+    mac.pointer = (1.0, 1.0)
+    b.run(loses_it)
+    assert mac.log == ["act"]
+
+
+# ---- the front app is the user's ----------------------------------------------------------------
+
+def _user_goes_to_mail(mac: FakeMac) -> None:
+    mac.front = dict(MAIL)
+    mac.last_input = mac.now
+
+
+@pytest.mark.parametrize("options", [{}, {"needs_app": False, "restore_pointer": False},
+                                     {"needs_app": False, "brings": NOTES["bundle"]}])
+def test_a_user_who_went_to_a_third_app_stays_there(mac, options) -> None:  # noqa: ANN001
+    def slow() -> None:
+        mac.front = dict(NOTES)
+        mac.sleep(2)
+        _user_goes_to_mail(mac)
+
+    mac.borrower().run(slow, **options)
+    assert mac.front == MAIL
+    assert ("activate", "Safari") not in mac.log
+
+
+def test_a_user_who_goes_to_a_third_app_while_the_app_comes_forward(mac) -> None:  # noqa: ANN001
+    def user() -> None:
+        if mac.front == NOTES:
+            _user_goes_to_mail(mac)
+
+    mac.on_sleep = user
+    with pytest.raises(ex.Busy):
+        mac.borrower(wait_s=0).run(mac.act)
+    assert mac.log == [("activate", "Notes")] and mac.front == MAIL
+
+
+def test_an_app_that_a_script_brought_up_goes_back_though_the_user_is_active(mac) -> None:  # noqa: ANN001
+    def script() -> None:
+        mac.front = dict(NOTES)
+        mac.sleep(1)
+        mac.last_input = mac.now
+
+    mac.borrower().run(script, needs_app=False, restore_pointer=False, brings=NOTES["bundle"])
+    assert mac.log == [("activate", "Safari")]
+
+
+def test_an_unreadable_front_app_gets_no_input(mac, monkeypatch) -> None:  # noqa: ANN001
+    def unreadable(pid: int) -> bool:
+        mac.activate(pid)
+        monkeypatch.setattr(ax, "frontmost_app", lambda: {"name": "", "pid": -1, "bundle": ""})
+        return True
+
+    monkeypatch.setattr(ex, "_activate", unreadable)
+    with pytest.raises(RuntimeError, match="could not bring Notes to the front"):
+        mac.borrower().run(mac.act)
+    assert "act" not in mac.log
+
+
+# ---- the lock -----------------------------------------------------------------------------------
+
+def _lock_is_free() -> bool:
+    got: list[bool] = []
+
+    def take() -> None:
+        got.append(ex.HID_LOCK.acquire(blocking=False))
+        if got[0]:
+            ex.HID_LOCK.release()
+
+    t = threading.Thread(target=take)
+    t.start()
+    t.join()
+    return got[0]
+
+
+@pytest.fixture
+def lock_held():  # noqa: ANN201
+    """Another thread has the lock until ``let_go()``."""
+    held, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with ex.HID_LOCK:
+            held.set()
+            done.wait(5)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    assert held.wait(5)
+
+    def let_go() -> None:
+        done.set()
+        t.join()
+
+    yield let_go
+    let_go()
+
+
+def test_a_wait_does_not_hold_the_lock(mac) -> None:  # noqa: ANN001
+    mac.last_input = mac.now
+    free: list[bool] = []
+    mac.on_sleep = lambda: free.append(_lock_is_free()) if not mac.log else None
+    mac.borrower(app=SAFARI).run(lambda: mac.log.append(_lock_is_free()))
+    assert len(free) >= 19 and all(free)
+    assert mac.log == [False]
+
+
+@pytest.mark.parametrize("wait_s", [0, 3])
+def test_a_lock_that_stays_taken_is_its_own_refusal(mac, lock_held, wait_s) -> None:  # noqa: ANN001
+    with pytest.raises(ex.Busy) as e:
+        mac.borrower(wait_s=wait_s).run(mac.act)
+    assert str(e.value) == ex.LOCKED_TEXT \
+        == "ERROR: not done. Aether is busy with another action."
+    assert mac.now == pytest.approx(100.0 + wait_s, abs=0.11)
+    assert mac.log == [] and mac.said == []
+
+
+def test_waiting_for_the_lock_looks_at_stop_and_shares_the_deadline(mac, lock_held) -> None:  # noqa: ANN001
+    mac.on_sleep = lambda: stop_ctl.set_flag() if mac.now > 101 else None
+    with pytest.raises(stop_ctl.StopRequested):
+        mac.borrower().run(mac.act)
+    assert mac.now == pytest.approx(101.0, abs=0.21) and mac.log == []
+
+    stop_ctl.reset()
+    mac.on_sleep = lambda: None
+    started = mac.last_input = mac.now      # 2 s for the user, and the rest for the lock
+    with pytest.raises(ex.Busy) as e:
+        mac.borrower(wait_s=5).run(mac.act)
+    assert str(e.value) == ex.LOCKED_TEXT
+    assert mac.now == pytest.approx(started + 5, abs=0.11)
+
+
+def test_a_user_who_comes_back_while_the_lock_is_taken(mac, lock_held) -> None:  # noqa: ANN001
+    def later() -> None:
+        if mac.now > 101 and mac.last_input < 100:
+            mac.last_input = mac.now
+            lock_held()
+
+    mac.on_sleep = later
+    mac.borrower(app=SAFARI).run(lambda: mac.log.append(mac.now))
+    assert mac.log[0] >= 103.0
+
+
+def test_a_borrow_inside_a_borrow_is_part_of_it(mac) -> None:  # noqa: ANN001
+    b = mac.borrower()
+    b.run(lambda: b.run(mac.act))
+    assert mac.log == PUT_BACK
+
+    def look_then_click() -> None:
+        mac.sleep(1)
+        mac.last_input = mac.now
+        b.run(mac.act)
+
+    mac.sleep(5)
+    mac.log.clear()
+    with pytest.raises(ex.Busy):
+        b.run(look_then_click)
+    assert "act" not in mac.log
+
+
+def test_background_without_a_borrower_is_refused(mac) -> None:  # noqa: ANN001
+    for borrow in (ex.borrow, ex.borrow_unlocked):
+        with pytest.raises(ex.Refused) as e:
+            borrow(SimpleNamespace(mode="background", borrower=None), mac.act)
+        assert str(e.value) == ex.NO_BORROWER_TEXT and str(e.value).startswith("ERROR")
+        mode.store("background")        # a context without a mode has the stored one
+        with pytest.raises(ex.Refused):
+            borrow(SimpleNamespace(mode=None), mac.act)
+        assert borrow(SimpleNamespace(mode="drive"), mac.act) == "did it"
+        assert mac.log.pop() == "act" and mac.log == []
+
+
+def test_a_post_is_noted_where_it_is_posted(monkeypatch) -> None:  # noqa: ANN001
+    posted: list[object] = []
+    monkeypatch.setattr(kbd, "CGEventPost", lambda _tap, ev: posted.append(ev), raising=False)
+    monkeypatch.setattr(kbd, "kCGHIDEventTap", 0, raising=False)
+    monkeypatch.setattr(kbd, "_clock", lambda: 42.0)
+    monkeypatch.setattr(kbd, "last_post_at", None)
+    kbd._post(None)
+    assert kbd.last_post_at is None
+    kbd._post("event")
+    assert posted == ["event"] and kbd.last_post_at == 42.0

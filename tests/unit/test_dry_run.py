@@ -26,6 +26,9 @@ DRY_NOTE = ("Mode: Dry-run. Nothing you do is carried out. Plan as if each step 
 GUIDE_NOTE = ("Mode: Guide. You may not act. Answer, point with point_at, or start a guide with "
               "start_guide.")
 # Without the hook that starts one (the command line).
+BACKGROUND_NOTE = ("Mode: Background. The user may be using another app. You are working in no app "
+                   "yet; open or focus one first. Targets taken from a screenshot may belong to the "
+                   "user's app.")
 GUIDE_NOTE_NO_START = "Mode: Guide. You may not act. Answer, or point with point_at."
 WIPE = ("run_shell", {"command": "rm -rf ~/x"})
 LOOK = ("list_windows", {})
@@ -361,10 +364,10 @@ CONTEXT = [f"{CONTEXT_START}\nPACK for Notes", "RECIPE tidy", OPERATOR, "FLEET 1
 
 @pytest.mark.parametrize("in_mode,note", [
     ("dry_run", DRY_NOTE), ("guide", GUIDE_NOTE), ("guide", GUIDE_NOTE_NO_START), ("drive", ""),
-    ("background", "")])
+    ("background", BACKGROUND_NOTE)])
 def test_the_model_is_told_the_mode(agent, monkeypatch, in_mode, note) -> None:  # noqa: ANN001, F811
-    """The whole of the first request, in both placements. In an acting mode it is what it was
-    before there were modes."""
+    """The whole of the first request, in both placements. In Drive it is what it was before
+    there were modes."""
     line = f"\n\n{note}" if note else ""
     agent.start_guide_async = None if note == GUIDE_NOTE_NO_START else start_guide
     first = requests_in(agent, monkeypatch, in_mode, "off")[0]

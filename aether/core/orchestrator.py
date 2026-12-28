@@ -146,8 +146,7 @@ TYPED_MAX_CHARS = 120       # of the text it would type
 _TYPING_TOOLS = frozenset({"type_text", "browser_fill", "clipboard_set"})
 GUIDE_RESULT = ("Guide mode: nothing was done. Point at it with point_at and tell the user "
                 "what to do.")
-# What the model is told about its mode at every step (Agent._request). The acting modes add
-# nothing.
+# What the model is told about its mode at every step (Agent._request). Drive adds nothing.
 DRY_NOTE = ("Mode: Dry-run. Nothing you do is carried out. Plan as if each step worked. When "
             "you finish, say in a sentence or two what the plan would achieve; the list of steps "
             "is added for you.")
@@ -155,6 +154,8 @@ GUIDE_NOTE = ("Mode: Guide. You may not act. Answer, point with point_at, or sta
               "start_guide.")
 # Where no guide can be started (the command line).
 GUIDE_NOTE_NO_START = "Mode: Guide. You may not act. Answer, or point with point_at."
+BACKGROUND_NOTE = ("Mode: Background. The user may be using another app. You are working in "
+                   "{where}. Targets taken from a screenshot may belong to the user's app.")
 _MODE_NOTES = {"dry_run": DRY_NOTE, "guide": GUIDE_NOTE}
 REPEATED_ID = ("This did not run: its call id repeats that of an earlier call in the same reply. "
                "Make the call again if it is still needed.")
@@ -425,6 +426,11 @@ class Agent:
         """What the model is told about the mode at every step."""
         if self.mode == "guide" and not self._can_start_guide():
             return GUIDE_NOTE_NO_START
+        if self.mode == "background":
+            app = " ".join((self._working_app() or "").split())
+            return BACKGROUND_NOTE.format(where=(
+                f"{app}; read it with get_app_context and act by element name or index" if app
+                else "no app yet; open or focus one first"))
         return _MODE_NOTES.get(self.mode)
 
     def _schemas(self) -> list[dict]:

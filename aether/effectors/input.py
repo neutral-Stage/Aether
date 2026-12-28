@@ -118,24 +118,25 @@ def available() -> bool:
     return _OK
 
 
+# When Aether last posted input (monotonic). Background tells the user's input from Aether's own
+# by it (executor._judge_idle).
+last_post_at: float | None = None
+_clock = time.monotonic
+
+
+def note_post() -> None:
+    global last_post_at
+    last_post_at = _clock()
+
+
 def _post(ev):
     if ev is not None:
         CGEventPost(kCGHIDEventTap, ev)
-
-
-# Where Aether's own input last put the pointer. Background compares it with where the pointer
-# is, to see whether the user has moved it since (executor.Borrower).
-pointer_put: tuple[float, float] | None = None
-
-
-def note_pointer(x: float, y: float) -> None:
-    global pointer_put
-    pointer_put = (x, y)
+        note_post()
 
 
 def move(x: float, y: float) -> None:
     _post(CGEventCreateMouseEvent(None, kCGEventMouseMoved, (x, y), kCGMouseButtonLeft))
-    note_pointer(x, y)
 
 
 def click(x: float, y: float, button: str = "left", count: int = 1) -> None:
@@ -206,7 +207,6 @@ def drag(x0: float, y0: float, x1: float, y1: float,
                                       kCGMouseButtonLeft))
         time.sleep(max(duration, 0.0) / steps)
     _post(CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, (x1, y1), kCGMouseButtonLeft))
-    note_pointer(x1, y1)
 
 
 def key_down(key: str, modifiers: list[str] | None = None) -> None:

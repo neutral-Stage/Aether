@@ -15,6 +15,7 @@ from aether.core.llm import INVALID_ARGS_KEY
 from aether.core.orchestrator import (DRY_RESULT, DRY_WOULD_ASK, GUIDE_RESULT, Agent,
                                       CallOutcome)
 from aether.effectors import system
+from aether.effectors.executor import Borrower
 from aether.tools import integration_tools
 from aether.tools.registry import (BACKSTOP, AgentContext, Registry, ToolSpec,
                                    build_default_registry)
@@ -485,14 +486,18 @@ def test_backstop_reads_the_store_when_the_context_has_no_mode() -> None:
 def test_get_selected_text_does_not_copy_in_guide(monkeypatch) -> None:  # noqa: ANN001
     asked: list[bool] = []
 
-    def selected(copy_fallback: bool = True) -> str:
+    def selected(copy_fallback: bool = True, **_background: object) -> str:
         asked.append(copy_fallback)
         return ""
 
     monkeypatch.setattr(system, "get_selected_text", selected)
     reg = build_default_registry()
     for m in mode.MODES:
-        out = reg.dispatch("get_selected_text", {}, AgentContext(mode=m))
+        borrower = None
+        if m == "background":
+            borrower = Borrower(wait_s=0)
+            borrower.set_working_app({"name": "Notes", "pid": 1, "bundle": "x"})
+        out = reg.dispatch("get_selected_text", {}, AgentContext(mode=m, borrower=borrower))
         assert out.startswith("Nothing is selected")
     assert dict(zip(mode.MODES, asked, strict=True)) == {
         "dry_run": False, "background": True, "drive": True, "guide": False}

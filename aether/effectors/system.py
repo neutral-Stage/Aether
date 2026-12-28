@@ -143,12 +143,30 @@ def notify(title: str, body: str) -> str:
     return "Notification shown." if res.returncode == 0 else f"ERROR: {res.stderr.strip()}"
 
 
-def get_selected_text(copy_fallback: bool = True, *, ctx: Any = None) -> str:
-    """The text selected in the focused app (AX), else via ⌘C with restore. ``ctx``: that of
-    the run, whose borrower presses the keys in Background."""
+def default_app(target: str) -> str:
+    """The bundle id of the app that opens a URL or an existing path. '' when it is not known.
+    Asks the system and starts nothing."""
+    try:
+        from AppKit import NSBundle, NSWorkspace
+        from Foundation import NSURL
+
+        url = NSURL.fileURLWithPath_(target) if os.path.exists(target) \
+            else NSURL.URLWithString_(target)
+        app = NSWorkspace.sharedWorkspace().URLForApplicationToOpenURL_(url) if url else None
+        bundle = NSBundle.bundleWithURL_(app) if app else None
+        return str(bundle.bundleIdentifier() or "") if bundle is not None else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def get_selected_text(copy_fallback: bool = True, *, ctx: Any = None,
+                      pid: int | None = None) -> str:
+    """The text selected in the focused app (AX), else via ⌘C with restore. In Background
+    ``pid`` is the app to read from instead, and the borrower of ``ctx`` presses the keys."""
     if _OK:
         try:
-            system = AX.AXUIElementCreateSystemWide()
+            system = (AX.AXUIElementCreateSystemWide() if pid is None
+                      else AX.AXUIElementCreateApplication(pid))
             focused = ax._copy(system, "AXFocusedUIElement")  # noqa: SLF001
             if focused is not None:
                 role = ax._to_str(ax._copy(focused, "AXRole"))  # noqa: SLF001

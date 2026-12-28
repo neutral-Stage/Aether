@@ -31,6 +31,7 @@ from ..effectors import executor, targeting
 from ..effectors import input as kbd
 from ..perception import accessibility as ax
 from ..perception import ocr, screen
+from . import background
 
 if TYPE_CHECKING:
     from .registry import AgentContext, ToolSpec
@@ -65,16 +66,17 @@ def _click_point(x: float, y: float, args: dict, ctx: "AgentContext") -> None:
 # ---- click_element -------------------------------------------------------------
 
 def _h_click_element(args: dict, ctx: "AgentContext") -> str:
-    from .registry import app_for
-
     name = str(args.get("name") or "").strip()
     if not name:
         return "ERROR: name is required."
+    app = args.get("app") or None
+    if executor.acting_borrower(ctx) is not None:
+        app = background.target_app(args, ctx)["name"]
     try:
         return targeting.click_element(
-            name, role=(args.get("role") or None), app=app_for(args, ctx),
+            name, role=(args.get("role") or None), app=app,
             double=bool(args.get("double")), button=str(args.get("button") or "left"), ctx=ctx)
-    except executor.REFUSED:
+    except executor.Refused:
         raise
     except RuntimeError as e:
         return f"ERROR: {e}"
@@ -104,6 +106,11 @@ def _h_click_text(args: dict, ctx: "AgentContext") -> str:
         return "ERROR: text is required."
     if not ocr.available():
         return "ERROR: OCR unavailable (pyobjc-framework-Vision missing). Use mark_screen."
+    # In Background one borrow for all of it: what is found has to be where the click lands.
+    return executor.borrow_unlocked(ctx, lambda: _click_text(text, args, ctx))
+
+
+def _click_text(text: str, args: dict, ctx: "AgentContext") -> str:
     occurrence = max(1, int(args.get("occurrence") or 1))
     try:
         cap = screen.capture()
@@ -239,6 +246,7 @@ def draw_marks(cap: "screen.Capture", marks: list[Mark], max_edge: int | None) -
 
 
 def _h_mark_screen(args: dict, ctx: "AgentContext") -> str:
+    ctx.marks_app = ax.frontmost_app() if executor.borrower_of(ctx) is not None else None
     try:
         cap = screen.capture()
     except Exception as e:  # noqa: BLE001
@@ -277,6 +285,8 @@ def _h_click_mark(args: dict, ctx: "AgentContext") -> str:
     m = (ctx.marks or {}).get(n)
     if m is None:
         return f"ERROR: no mark {n}. Call mark_screen first."
+    if executor.acting_borrower(ctx) is not None:
+        background.check_source(ctx.marks_app, background.target_app({}, ctx))
     _click_point(float(m["x"]), float(m["y"]), args, ctx)
     return f"Clicked mark {n} '{str(m.get('label', ''))[:60]}' at ({int(m['x'])}, {int(m['y'])})."
 
@@ -287,6 +297,11 @@ def _h_click_described(args: dict, ctx: "AgentContext") -> str:
         return "ERROR: description is required."
     if ctx.locate is None:
         return "ERROR: click_described is only available inside an agent run."
+    # In Background one borrow for all of it, as for click_text.
+    return executor.borrow_unlocked(ctx, lambda: _click_described(desc, args, ctx))
+
+
+def _click_described(desc: str, args: dict, ctx: "AgentContext") -> str:
     try:
         found = ctx.locate(desc)
     except Exception as e:  # noqa: BLE001

@@ -23,6 +23,7 @@ from aether.effectors import input as kbd
 from aether.perception import accessibility as ax
 from aether.memory.skills import SkillStore
 from aether.perception import ocr, screen
+from aether.tools import background
 from aether.tools.registry import AgentContext, build_default_registry
 from sidecar import mcp_server, server
 
@@ -61,7 +62,7 @@ class Bench:
         self.borrower = Watched(wait_s=5, clock=mac.clock, sleep=mac.sleep)
         self.borrower.set_working_app(NOTES)
         self.ctx = AgentContext(
-            mode="background", borrower=self.borrower,
+            mode="background", borrower=self.borrower, elements_app=NOTES, marks_app=NOTES,
             elements=[{"idx": 1, "x": 0, "y": 0, "w": 20, "h": 20, "title": "OK"}],
             marks={1: {"x": 1.0, "y": 2.0, "label": "OK"}})
         self.did: list[tuple[str, bool]] = []
@@ -75,11 +76,20 @@ class Bench:
     def note(self, what: str, result: Any = None):  # noqa: ANN201
         def act(*_a: Any, **_kw: Any) -> Any:
             self.did.append((what, self.borrower.inside))
+            if what in ("click", "drag", "scroll", "hover", "native"):
+                self.mac.pointer = (300.0, 400.0)
+            if what not in ("script", "chrome", "model"):
+                self.mac.post()
             return result
         return act
 
     def call(self, tool: str, args: dict) -> str:
         return self.registry.dispatch(tool, args, self.ctx)
+
+    def still(self) -> None:
+        """The user has been still for long."""
+        self.mac.activity = []
+        self.mac.sleep(10)
 
     def busy(self) -> None:
         """The user does something every half second from now on."""
@@ -106,9 +116,9 @@ def bench(mac, monkeypatch, tmp_path) -> Bench:  # noqa: ANN001, F811
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(reg.time, "sleep", mac.sleep)     # the shared time module
-    monkeypatch.setattr(reg, "wait_until",
+    monkeypatch.setattr(background, "wait_until",
                         functools.partial(settle.wait_until, sleep=mac.sleep, clock=mac.clock))
-    monkeypatch.setattr(reg.fast_router, "installed_apps", lambda: {
+    monkeypatch.setattr(background.fast_router, "installed_apps", lambda: {
         "notes": "Notes", "visual studio code": "Visual Studio Code"})
     monkeypatch.setattr(ax, "list_running_apps", lambda: [dict(a) for a in APPS.values()])
     monkeypatch.setattr(ax, "focused_window_frame", lambda: (0.0, 0.0, 100.0, 50.0))
@@ -141,7 +151,8 @@ def _site_element(_b: Bench, monkeypatch) -> None:  # noqa: ANN001
         ax.Element(idx=0, role="AXButton", title="Save", value="", enabled=True, x=0, y=0, w=10, h=10)])
 
 
-def _site_app_click(_b: Bench, monkeypatch) -> None:  # noqa: ANN001
+def _site_app_click(b: Bench, monkeypatch) -> None:  # noqa: ANN001
+    b.ctx.elements_app = MAIL
     def fails(*_a: object, **_kw: object) -> str:
         raise RuntimeError("AXPress failed")
 
@@ -161,7 +172,7 @@ SITES = [
     ("click", POINT, "click", None),
     ("click", {"element_index": 1, "double": True}, "click", None),
     ("click", POINT, "native", _site_native),
-    ("click", {"app": "Mail", "element_index": 1, **POINT}, "click", _site_app_click),
+    ("click", {"app": "Mail", "element_index": 1}, "click", _site_app_click),
     ("type_text", {"text": "hi"}, "type_text", None),
     ("type_text", {"text": "x" * 300}, "paste", None),
     ("type_text", {"text": "hi"}, "native", _site_native),
@@ -185,22 +196,28 @@ def test_every_hid_site_goes_through_borrow(
         bench, monkeypatch, tool, args, what, prepare) -> None:  # noqa: ANN001
     if prepare is not None:
         prepare(bench, monkeypatch)
+    if "x" in args or "from_x" in args:     # coordinates need the app on the screen
+        bench.mac.front = dict(NOTES)
+        front = NOTES
+    else:
+        front = SAFARI
     monkeypatch.setattr(clipboard, "snapshot", lambda: [])
     monkeypatch.setattr(clipboard, "restore", lambda _items: None)
     bench.busy()
     assert bench.call(tool, args) == ex.BUSY_TEXT
     assert bench.did == [] and bench.mac.log == []
 
-    bench.mac.activity, bench.mac.last_input = [], 0.0
+    bench.still()
     out = bench.call(tool, args)
     assert not out.startswith("ERROR"), out
     assert bench.did[0] == (what, True)
     assert all(borrowed for _what, borrowed in bench.did)
-    assert bench.mac.front == SAFARI        # the user's app is back
-    # The pointer too, except after a hover.
-    assert [e[0] for e in bench.mac.log].count("move") == (0 if tool == "hover" else 1)
+    assert bench.mac.front == front         # the user's app is back
+    # The pointer too, except after a hover, which is there to leave it.
+    moved = bench.did[-1][0] in ("click", "drag", "scroll", "native")
+    assert [e[0] for e in bench.mac.log].count("move") == (1 if moved else 0)
     app = args.get("app") or "Notes"
-    assert bench.mac.log[0] == ("activate", app)
+    assert (("activate", app) in bench.mac.log) == (app != front["name"])
 
 
 def test_scroll_finds_the_window_of_the_working_app(bench, monkeypatch) -> None:  # noqa: ANN001
@@ -218,10 +235,12 @@ def test_ax_routes_do_not_borrow(bench, monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(ax_actions, "app_handle", lambda _app, _idx: "handle")
     monkeypatch.setattr(ax_actions, "press_handle", lambda _h, label="": f"AXPress {label}")
     monkeypatch.setattr(ax_actions, "set_value_handle", lambda _h, _v, label="": f"Set {label}")
-    assert bench.call("click", {"element_index": 1}).startswith("AXPress")
-    assert bench.call("click", {"element_index": 1, "app": "Mail"}).startswith("AXPress")
-    assert bench.call("type_text", {"text": "x", "app": "Mail", "element_index": 2}) \
-        == "Set [2] in Mail"
+    assert bench.call("click", {"element_index": 1}) == "AXPress [1] in Notes"
+    assert bench.call("type_text", {"text": "x", "element_index": 1}) == "Set [1] in Notes"
+    bench.ctx.elements_app = MAIL
+    assert bench.call("click", {"element_index": 1, "app": "Mail"}) == "AXPress [1] in Mail"
+    assert bench.call("type_text", {"text": "x", "app": "Mail", "element_index": 1}) \
+        == "Set [1] in Mail"
     monkeypatch.setattr(targeting, "find", lambda name, role, app: (targeting.Match(
         ax.Element(idx=0, role="AXButton", title=name, value="", enabled=True, x=0, y=0, w=10, h=10),
         "handle", 1000), [], app))
@@ -250,17 +269,29 @@ def test_busy_text_reaches_the_model_unchanged(bench) -> None:  # noqa: ANN001
     pauses: list[float] = []
     bench.registry.settle_sleep = pauses.append
     bench.busy()
-    for tool, args in (("press_key", {"key": "a"}), ("click", POINT),
-                       ("click", {"app": "Mail", **POINT})):
+    for tool, args in (("press_key", {"key": "a"}), ("click", {"element_index": 1}),
+                       ("click", {"app": "Safari", **POINT})):
         assert bench.call(tool, args) == ex.BUSY_TEXT
     bench.borrower.set_working_app(None)
     assert bench.call("press_key", {"key": "a"}) == ex.NO_APP_TEXT
     assert pauses == []
 
 
+@pytest.mark.parametrize("every", [0.1, 0.2, 0.3, 0.45])
+def test_a_batch_does_not_type_along_with_the_user(bench, every) -> None:  # noqa: ANN001
+    bench.registry.settle_sleep = bench.mac.sleep
+    bench.ctx.borrower = Watched(wait_s=0, clock=bench.mac.clock, sleep=bench.mac.sleep)
+    bench.ctx.borrower.set_working_app(SAFARI)
+    bench.mac.types_every(every)
+    results = [bench.call(*(("type_text", {"text": "a"}) if i % 2 else ("press_key", {"key": "a"})))
+               for i in range(20)]
+    assert len(bench.did) <= 1
+    assert results[1:] == [ex.BUSY_TEXT] * 19
+
+
 def test_stop_in_a_wait_ends_the_call(bench, monkeypatch) -> None:  # noqa: ANN001
     _site_computer_use(bench, monkeypatch)
-    for tool, args in (("press_key", {"key": "a"}), ("click", {"app": "Mail", **POINT}),
+    for tool, args in (("press_key", {"key": "a"}), ("click", {"app": "Safari", **POINT}),
                        ("computer_use_step", {"instruction": "go"})):
         stop_ctl.reset()
         bench.busy()
@@ -306,7 +337,6 @@ def test_opening_files_and_addresses_does_not_activate(bench, tmp_path) -> None:
     path = str(tmp_path)
     assert bench.call("open_path", {"path": path}).startswith("Opened")
     assert bench.call("open_url", {"url": "https://example.com"}).startswith("Opened")
-    assert bench.borrower.working_app == NOTES
     assert bench.call("open_path", {"path": path, "app": "Mail"}).startswith("Opened")
     assert bench.commands == [["open", "-g", path], ["open", "-g", "https://example.com"],
                               ["open", "-g", "-a", "Mail", path]]
@@ -317,12 +347,18 @@ def test_opening_files_and_addresses_does_not_activate(bench, tmp_path) -> None:
 def test_app_argument_sets_the_working_app(bench, monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(ax_actions, "app_handle", lambda _app, _idx: "handle")
     monkeypatch.setattr(ax_actions, "press_handle", lambda _h, label="": "Pressed.")
+    monkeypatch.setattr(ex, "user_idle_seconds", lambda: 0.0)
+    assert bench.call("click", {"app": "Safari", **POINT}) == ex.BUSY_TEXT
+    assert bench.borrower.working_app == NOTES      # it did not work
+    monkeypatch.setattr(ex, "user_idle_seconds", bench.mac.idle)
+    bench.ctx.elements_app = MAIL
     bench.call("click", {"app": "mail", "element_index": 1})
     assert bench.borrower.working_app == MAIL
     bench.call("click", {"app": "Ghost", "element_index": 1})
     assert bench.borrower.working_app == MAIL
     # Looking at an app is not working in it.
-    monkeypatch.setattr(ax, "app_context", lambda _app: {"error": "x"})
+    monkeypatch.setattr(ax, "app_context", lambda _app: {
+        "app": "Safari", "pid": 20, "element_count": 0, "elements": [], "rendered": ""})
     bench.call("get_app_context", {"app": "Safari"})
     assert bench.borrower.working_app == MAIL
     bench.call("press_key", {"key": "a"})
@@ -352,12 +388,12 @@ def test_focus_window_raises_without_activating(bench, monkeypatch) -> None:  # 
     monkeypatch.setattr(windows, "_OK", False)
     assert bench.call("focus_window", {"app": "Mail"}) == ex.BUSY_TEXT
     assert bench.did == []
-    bench.mac.activity, bench.mac.last_input = [], 0.0
+    bench.still()
     assert bench.call("focus_window", {"app": "Mail"}) == "Focused Mail."
     assert bench.did == [("script", True)]
 
     # An app that is not running is opened behind the front one.
-    monkeypatch.setattr(ax, "resolve_app", lambda _name: None)
+    monkeypatch.delitem(APPS, 30)
     assert "in the background" in bench.call("focus_window", {"app": "Mail"})
     assert bench.commands == [["open", "-g", "-a", "Mail"]]
 
@@ -377,7 +413,7 @@ def test_scripts_that_activate_borrow_as_one_action(
     bench.busy()
     assert bench.call(tool, args) == ex.BUSY_TEXT
     assert bench.did == []
-    bench.mac.activity, bench.mac.last_input = [], 0.0
+    bench.still()
     assert not bench.call(tool, args).startswith("ERROR")
     assert bench.did == [(what, True)]
     assert bench.borrower.options["needs_app"] is False
@@ -467,7 +503,7 @@ def test_showing_or_opening_a_tab_borrows(bench, chrome) -> None:  # noqa: ANN00
     chrome.pages.clear()
     assert bench.call("browser_navigate", {"url": "https://example.com"}) == ex.BUSY_TEXT
     assert chrome.log == []
-    bench.mac.activity, bench.mac.last_input = [], 0.0
+    bench.still()
     bench.call("browser_navigate", {"url": "https://example.com"})
     for tool, args in calls:
         bench.call(tool, args)
@@ -675,17 +711,15 @@ def test_mcp_and_replay_never_wait(bench, doors) -> None:  # noqa: ANN001
     assert bench.did == [] and bench.mac.now == now
 
     # Idle: they work in the app that is in front at the call.
-    bench.mac.activity, bench.mac.last_input = [], 0.0
+    bench.still()
     bench.mac.front = dict(MAIL)
     assert doors.mcp(*KEY) == ("Pressed a.", False)
     assert doors.ctx.borrower is None
-    assert bench.mac.log == [("move", 5.0, 6.0)]
-    bench.mac.log.clear()
-    bench.mac.last_input = 0.0
+    assert bench.mac.log == []
     body = doors.replay(("open_app", {"name": "Notes"}), KEY)
     assert body["error"] is None
     assert bench.commands[-1] == ["open", "-g", "-a", "Notes"]
-    assert bench.mac.log == [("activate", "Notes"), ("activate", "Mail"), ("move", 5.0, 6.0)]
+    assert bench.mac.log == [("activate", "Notes"), ("activate", "Mail")]
 
 
 def test_mcp_and_replay_in_drive_do_not_borrow(bench, doors) -> None:  # noqa: ANN001
@@ -702,3 +736,291 @@ def test_an_instant_command_never_borrows() -> None:
 
     runner = instant_api._build(Config(raw={}), instant_api._Hooks(lambda: False, lambda: None))
     assert runner._ctx.borrower is None
+
+
+# ---- whose target is it -------------------------------------------------------------------------
+
+def _reads(monkeypatch, bench: Bench) -> list[str]:  # noqa: ANN001
+    """``ax.app_context`` with one element, called by the app's name. Returns what was read."""
+    read: list[str] = []
+
+    def app_context(name: str) -> dict:
+        read.append(name)
+        app = next(a for a in APPS.values() if a["name"] == name)
+        return {"app": name, "pid": app["pid"], "active": False, "element_count": 1,
+                "rendered": f"[1] {name} button",
+                "elements": [{"idx": 1, "x": 0, "y": 0, "w": 20, "h": 20, "title": f"{name} OK"}]}
+
+    monkeypatch.setattr(ax, "app_context", app_context)
+    monkeypatch.setattr(ax_actions, "app_handle", lambda app, _idx: f"handle of {app}")
+    monkeypatch.setattr(ax_actions, "press_handle", lambda h, label="": f"Pressed the {h}")
+    monkeypatch.setattr(ax_actions, "set_value_handle", lambda h, _v, label="": f"Set the {h}")
+    return read
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("click", {"element_index": 1}), ("click", {"element_index": 1, "double": True}),
+    ("type_text", {"text": "a", "element_index": 1}), ("hover", {"element_index": 1}),
+    ("scroll", {"direction": "down", "element_index": 1}), ("click_mark", {"mark": 1}),
+    ("drag", {"from_index": 1, "to_x": 3, "to_y": 4}),
+])
+def test_a_target_from_another_app_is_refused(bench, monkeypatch, tool, args) -> None:  # noqa: ANN001
+    _reads(monkeypatch, bench)
+    bench.ctx.elements_app = bench.ctx.marks_app = SAFARI
+    assert bench.call(tool, args) == (
+        "ERROR: not done. That target was read from Safari, not from Notes. "
+        "Read Notes with get_app_context first.")
+    bench.ctx.elements_app = bench.ctx.marks_app = None
+    assert "read from another app, not from Notes" in bench.call(tool, args)
+    assert bench.did == [] and bench.mac.log == []
+
+
+def test_reading_the_working_app_makes_its_indexes_good(bench, monkeypatch) -> None:  # noqa: ANN001
+    _reads(monkeypatch, bench)
+    bench.call("get_app_context", {"app": "Mail"})
+    assert "read from Mail, not from Notes" in bench.call("click", {"element_index": 1})
+    assert bench.call("click", {"element_index": 1, "app": "Mail"}) == "Pressed the handle of Mail"
+    bench.call("get_app_context", {"app": "Notes"})
+    bench.borrower.set_working_app(NOTES)
+    assert bench.call("click", {"element_index": 1}) == "Pressed the handle of Notes"
+    out = bench.call("click", {"element_index": 1, "label": "Delete"})
+    assert out.startswith("ERROR: element [1] is now 'Notes OK', not 'Delete'")
+    assert "get_app_context" in out
+    assert bench.call("click", {"element_index": 9}).startswith("ERROR")
+
+
+def test_marks_remember_the_app_they_were_drawn_on(bench, monkeypatch) -> None:  # noqa: ANN001
+    mark = background.ax.Element(idx=0, role="AXButton", title="Reload", value="", enabled=True,
+                                 x=1, y=1, w=20, h=20)
+    monkeypatch.setattr(ax, "read_tree", lambda **_kw: [mark])
+    monkeypatch.setattr("aether.tools.targeting_tools.draw_marks", lambda *_a: "marks.png")
+    assert "Numbered 1" in bench.call("mark_screen", {"include_text": False})
+    assert "read from Safari, not from Notes" in bench.call("click_mark", {"mark": 1})
+    bench.mac.front = dict(NOTES)
+    bench.call("mark_screen", {"include_text": False})
+    assert bench.call("click_mark", {"mark": 1}).startswith("Clicked mark 1")
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("click", POINT), ("hover", POINT), ("scroll", {"direction": "down", **POINT}),
+    ("drag", {"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4}),
+    ("drag", {"from_index": 1, "to_x": 3, "to_y": 4}),
+])
+def test_coordinates_need_the_working_app_in_front(bench, tool, args) -> None:  # noqa: ANN001
+    assert bench.call(tool, args) == (
+        "ERROR: not done. In Background a target by coordinates needs Notes in front. "
+        "Use click_element with a name, or an element index from get_app_context.")
+    assert bench.did == [] and bench.mac.log == []
+    bench.mac.front = dict(NOTES)
+    assert not bench.call(tool, args).startswith("ERROR")
+
+
+def test_coordinates_with_an_app_are_for_that_app(bench) -> None:  # noqa: ANN001
+    assert "needs Mail in front" in bench.call("click", {"app": "Mail", **POINT})
+    bench.mac.front = dict(MAIL)
+    assert bench.call("click", {"app": "Mail", **POINT}) == "Clicked at (1, 2) in Mail."
+
+
+def _seen_in_front(bench: Bench, monkeypatch) -> list[str]:  # noqa: ANN001
+    """The app that was in front at each look."""
+    seen: list[str] = []
+    cap = screen.capture()
+    monkeypatch.setattr(screen, "capture", lambda *_a, **_kw: seen.append(
+        bench.mac.front["name"]) or cap)
+    return seen
+
+
+def test_click_text_looks_and_clicks_in_one_borrow(bench, monkeypatch) -> None:  # noqa: ANN001
+    _site_text(bench, monkeypatch)
+    seen = _seen_in_front(bench, monkeypatch)
+    bench.busy()
+    assert bench.call("click_text", {"text": "Save"}) == ex.BUSY_TEXT
+    assert seen == []
+    bench.still()
+    assert bench.call("click_text", {"text": "Save"}).startswith("Clicked 'Save'")
+    assert seen == ["Notes"] and bench.did == [("click", True)]
+    assert bench.mac.log == [("activate", "Notes"), ("activate", "Safari"), ("move", 5.0, 6.0)]
+
+    # The guard judges what is in the working app, and then nothing is clicked.
+    bench.did.clear()
+    region = SimpleNamespace(x=0.0, y=0.0, w=10.0, h=10.0)
+    monkeypatch.setattr(ocr, "find_text", lambda _p, _t: [
+        SimpleNamespace(line="Empty Trash", start=0, match="Trash", region=region)])
+    assert "needs confirmation" in bench.call("click_text", {"text": "Trash"})
+    assert bench.did == [] and bench.mac.front == SAFARI
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("click_text", {"text": "Save"}), ("click_described", {"description": "the button"})])
+def test_a_user_who_comes_back_during_the_look_stops_the_click(
+        bench, monkeypatch, tool, args) -> None:  # noqa: ANN001
+    _site_text(bench, monkeypatch)
+    seen: list[str] = []
+
+    def look() -> None:
+        seen.append(bench.mac.front["name"])
+        bench.mac.sleep(2)
+        bench.mac.last_input = bench.mac.now
+
+    cap = screen.capture()
+    monkeypatch.setattr(screen, "capture", lambda *_a, **_kw: look() or cap)
+    bench.ctx.locate = lambda _d: look() or SimpleNamespace(
+        x=1.0, y=2.0, element_label="", source="grounder")
+    assert bench.call(tool, args) == ex.BUSY_TEXT
+    assert seen == ["Notes"] and bench.did == []
+    assert bench.mac.front == SAFARI and ("move", 5.0, 6.0) not in bench.mac.log
+
+
+def test_the_screen_is_that_of_the_working_app(bench, monkeypatch) -> None:  # noqa: ANN001
+    read = _reads(monkeypatch, bench)
+    bench.ctx.elements_app = None
+    assert bench.call("get_screen_context", {}) \
+        == "Working app: Notes (1 elements)\n[1] Notes button"
+    assert read == ["Notes"]
+    assert bench.ctx.elements_app == {"name": "Notes", "pid": 10}
+    assert bench.call("click", {"element_index": 1}) == "Pressed the handle of Notes"
+    # Without a working app it is what is in front, to look at only.
+    bench.borrower.set_working_app(None)
+    monkeypatch.setattr(ax, "screen_context", lambda **_kw: {
+        "frontmost_app": "Safari", "elements": [{"idx": 1}], "element_count": 1, "rendered": "x"})
+    assert bench.call("get_screen_context", {}).startswith("Frontmost app: Safari")
+    for tool, args in (("click", {"element_index": 1}), ("click_element", {"name": "OK"}),
+                       ("menu_item", {"path": "A > B"}), ("get_selected_text", {})):
+        assert bench.call(tool, args) == ex.NO_APP_TEXT, tool
+
+
+def test_the_selection_is_that_of_the_working_app(bench, monkeypatch) -> None:  # noqa: ANN001
+    from aether.effectors import system
+
+    def system_wide() -> None:
+        raise AssertionError("read the user's app")
+
+    monkeypatch.setattr(system, "_OK", True)
+    monkeypatch.setattr(system, "AX", SimpleNamespace(
+        AXUIElementCreateApplication=lambda pid: f"app {pid}",
+        AXUIElementCreateSystemWide=system_wide), raising=False)
+    monkeypatch.setattr(ax, "_copy", lambda el, attr: {
+        "AXFocusedUIElement": f"field of {el}", "AXSelectedText": f"text in {el}"}.get(attr, ""))
+    bench.busy()
+    assert "text in field of app 10" in bench.call("get_selected_text", {})
+
+
+# ---- which app it is ---------------------------------------------------------------------------
+
+def test_the_working_app_is_matched_exactly(bench, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setitem(APPS, 50, {"name": "Xcode", "pid": 50, "bundle": "com.apple.dt.Xcode"})
+    bench.call("open_app", {"name": "Code"})
+    assert bench.borrower.working_app is None
+    bench.borrower.set_working_app(NOTES)
+    assert bench.call("click", {"app": "Code", **POINT}) == "ERROR: app not running: Code"
+    assert bench.call("click_element", {"app": "Code", "name": "x"}) \
+        == "ERROR: app not running: Code"
+    assert bench.borrower.working_app == NOTES
+    bench.call("open_app", {"name": "com.apple.dt.xcode"})
+    assert bench.borrower.working_app["name"] == "Xcode"
+
+
+def test_what_opens_a_url_or_file_is_the_working_app(bench, monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    from aether.effectors import system
+
+    opens = {"https://example.com": SAFARI["bundle"], str(tmp_path): FINDER["bundle"]}
+    monkeypatch.setattr(system, "default_app", lambda target: opens.get(target, ""))
+    bench.call("open_url", {"url": "https://example.com"})
+    assert bench.borrower.working_app == SAFARI
+    bench.call("open_path", {"path": str(tmp_path)})
+    assert bench.borrower.working_app == FINDER
+    bench.call("open_url", {"url": "strange:thing"})        # not known: none, not the one before
+    assert bench.borrower.working_app is None
+    assert bench.call("press_key", {"key": "a"}) == ex.NO_APP_TEXT
+    bench.borrower.set_working_app(NOTES)
+    assert bench.call("open_path", {"path": "/no/such/file"}).startswith("ERROR")
+    assert bench.borrower.working_app == NOTES
+
+
+def test_the_event_loop_does_not_wait_for_an_app(bench, monkeypatch) -> None:  # noqa: ANN001
+    def waits(*_a: object, **_kw: object) -> None:
+        raise AssertionError("waited on the event loop")
+
+    monkeypatch.setattr(background, "wait_until", waits)
+    monkeypatch.setattr(reg, "wait_until", waits)
+    b = ex.Borrower(wait_s=0, clock=bench.mac.clock, sleep=bench.mac.sleep)
+    bench.ctx.borrower, now = b, bench.mac.now
+    bench.call("open_app", {"name": "Mail"})
+    assert b.working_app == MAIL
+    bench.call("open_app", {"name": "Ghost"})
+    assert b.working_app is None and bench.mac.now == now
+
+
+def test_no_handler_acts_in_background_without_a_borrower(bench, monkeypatch) -> None:  # noqa: ANN001
+    bench.ctx.borrower = None
+    monkeypatch.setattr(ax_actions, "can_press", lambda _i: True)
+    monkeypatch.setattr(ax_actions, "press_element", bench.note("press"))
+    for tool, args in (("click", {"element_index": 1}), ("type_text", {"text": "a"}),
+                       ("press_key", {"key": "a"}), ("scroll", {"direction": "down"}),
+                       ("click_element", {"name": "OK"}), ("menu_item", {"path": "A > B"}),
+                       ("open_app", {"name": "Mail"}), ("open_url", {"url": "https://a.b"}),
+                       ("open_path", {"path": "/"}), ("focus_window", {"app": "Mail"}),
+                       ("finder_go_to", {"path": "/"}), ("get_selected_text", {})):
+        assert bench.call(tool, args) == ex.NO_BORROWER_TEXT, tool
+    assert bench.did == [] and bench.commands == []
+
+
+def test_a_drive_run_goes_on_after_a_switch_to_background(bench, monkeypatch) -> None:  # noqa: ANN001
+    mode.store("background")
+    ctx = AgentContext(mode="drive", elements=bench.ctx.elements)
+    monkeypatch.setattr(clipboard, "snapshot", lambda: [])
+    monkeypatch.setattr(clipboard, "restore", lambda _items: None)
+    for tool, args in (("press_key", {"key": "a"}), ("menu_item", {"path": "A > B"}),
+                       ("get_selected_text", {}), ("click", POINT)):
+        assert not bench.registry.dispatch(tool, args, ctx).startswith("ERROR"), tool
+    assert len(bench.did) == 4
+
+
+def test_drive_scroll_reads_the_window_once(bench, monkeypatch) -> None:  # noqa: ANN001
+    reads: list[int] = []
+    monkeypatch.setattr(ax, "focused_window_frame", lambda: reads.append(1))
+    bench.registry.dispatch("scroll", {"direction": "down"}, AgentContext(mode="drive"))
+    assert len(reads) == 1
+
+
+# ---- what the model is told -----------------------------------------------------------------
+
+NOTE = ("Mode: Background. The user may be using another app. You are working in {where}. "
+        "Targets taken from a screenshot may belong to the user's app.")
+IN_NOTES = NOTE.format(
+    where="Notes; read it with get_app_context and act by element name or index")
+NOWHERE = NOTE.format(where="no app yet; open or focus one first")
+
+
+@pytest.mark.parametrize("stable", ["on", "off"])
+def test_the_model_is_told_the_working_app_at_every_step(
+        agent_in, mac, monkeypatch, stable) -> None:  # noqa: ANN001, F811
+    mac.front = {"name": "Aether", "pid": 9, "bundle": "dev.aether.macos"}
+    agent = agent_in("background", stable_prompt=stable)
+
+    def dispatch(_name: str, _args: dict, ctx: AgentContext, **_kw: object) -> str:
+        ctx.borrower.set_working_app(NOTES)
+        return "did it"
+
+    monkeypatch.setattr(agent.registry, "dispatch", dispatch)
+    sent: list[str] = []
+    real = agent._request
+
+    async def request(*a: object, **kw: object):  # noqa: ANN202
+        system, messages = await real(*a, **kw)
+        sent.append(system + str(messages))
+        return system, messages
+
+    monkeypatch.setattr(agent, "_request", request)
+    drive(agent, StreamingClient(Reply(("press_key", {"key": "a"})),
+                                 Reply(("press_key", {"key": "b"})), Reply(DONE)))
+    assert [NOWHERE in s.replace("\\'", "'") for s in sent] == [True, False, False]
+    assert [IN_NOTES in s.replace("\\'", "'") for s in sent] == [False, True, True]
+
+    sent.clear()
+    agent = agent_in("drive", stable_prompt=stable)
+    monkeypatch.setattr(agent.registry, "dispatch", lambda *_a, **_kw: "did it")
+    real = agent._request
+    monkeypatch.setattr(agent, "_request", request)
+    _one_key(agent)
+    assert sent and not any("Mode:" in s for s in sent)
