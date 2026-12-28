@@ -10,7 +10,7 @@ import logging
 import threading
 from typing import Any
 
-from aether.core.config import Config
+from aether.core.config import Config, switch
 from aether.core.llm import LocalHTTPClient
 from aether.core.providers import create_client, endpoint_url, is_loopback_url
 
@@ -25,7 +25,7 @@ def warm_local(cfg: Config) -> bool:
     """Ask the brain for one token in the background, if it runs on this Mac. Returns whether
     it was asked. Never raises. It reads files, so call it off the event loop."""
     try:
-        if not cfg.get("agent", "warm_local", default=True):
+        if not switch(cfg.get("agent", "warm_local"), True):
             return False
         brain = talk_api._router(cfg).brain_config(only_local=cfg.only_local_brain)
         if brain is None or not is_loopback_url(endpoint_url(brain)):

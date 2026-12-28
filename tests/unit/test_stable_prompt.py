@@ -436,11 +436,19 @@ def test_auto_is_on_when_only_the_local_model_can_answer(agent, monkeypatch) -> 
 
 
 @pytest.mark.parametrize(("value", "on"), [("on", True), (True, True), ("off", False),
-                                           (False, False)])
+                                           (False, False), ("On", True), ("OFF", False)])
 def test_on_and_off_ignore_the_endpoint(agent, monkeypatch, value, on) -> None:
     _brains(monkeypatch, agent, "remote" if on else "local")
     agent.cfg.raw["agent"]["stable_prompt"] = value
     assert agent._stable_prompt_on() is on  # noqa: SLF001
+
+
+@pytest.mark.parametrize("value", ["AUTO", "sometimes", "true", "false", None, 1])
+def test_anything_else_follows_the_endpoint(agent, monkeypatch, value) -> None:
+    agent.cfg.raw["agent"]["stable_prompt"] = value
+    for brain, on in (("local", True), ("remote", False)):
+        _brains(monkeypatch, agent, brain)
+        assert agent._stable_prompt_on() is on  # noqa: SLF001
 
 
 def test_a_run_never_changes_its_mind(agent, monkeypatch) -> None:

@@ -75,6 +75,12 @@ def test_warm_local_only_for_loopback_and_when_enabled(ask) -> None:  # noqa: AN
         assert not client.asked
 
 
+@pytest.mark.parametrize(("value", "sent"), [("false", False), ("Off", False), ("TRUE", True),
+                                             ("on", True), ("sometimes", True), (None, True)])
+def test_warm_local_as_a_config_that_was_not_validated_may_spell_it(ask, value, sent) -> None:  # noqa: ANN001
+    assert ask([LOCAL], FakeClient(), warm_local=value)[0] is sent
+
+
 def test_a_cloud_failover_is_never_asked(ask) -> None:  # noqa: ANN001
     client = FakeClient(RuntimeError("503"))
     sent, built = ask([LOCAL, REMOTE], client)

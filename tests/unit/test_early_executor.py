@@ -592,7 +592,7 @@ def test_nothing_starts_once_the_run_has_ended_with_an_error(make_agent, mac, wh
         agent.audit.record = lambda event, **kw: broken() if event == "decision" else None
     else:
         agent._verification_screenshot = broken  # noqa: SLF001
-        threading.Timer(0.3, mac.hold[1].set).start()
+    threading.Timer(0.3, mac.hold[1].set).start()
     after = {0: mac.wait_for(1)}
     agent.router.pick_client = lambda d: StreamingClient(
         Reply(click(1), click(2), click(3), after=after))
@@ -601,11 +601,131 @@ def test_nothing_starts_once_the_run_has_ended_with_an_error(make_agent, mac, wh
         with pytest.raises(UnicodeEncodeError):
             await agent.run_async("do it", run_id="t")
         at_the_end = list(mac.ran)
-        mac.hold[1].set()
         await asyncio.sleep(0.2)
         return at_the_end, list(mac.ran)
     at_the_end, later = asyncio.run(scenario())
     assert at_the_end == later == ([1] if where == "decision record" else [1, 2, 3])
+
+
+def _broken_decision(agent: Agent) -> list[tuple[str, str | None]]:
+    """Recording the model's decision fails. Returns the audit records, as they come."""
+    records: list[tuple[str, str | None]] = []
+
+    def record(event: str, **kw) -> None:  # noqa: ANN003
+        records.append((event, kw.get("tool")))
+        if event == "decision":
+            raise OSError("disk full")
+    agent.audit.record = record
+    return records
+
+
+def test_a_run_that_fails_waits_for_the_tool_that_is_running(make_agent, mac) -> None:
+    mac.hold[1] = threading.Event()
+    agent, events = make_agent(), []
+    agent.emit = lambda event: events.append((event["type"], event.get("tool")))
+    records = _broken_decision(agent)
+    agent.router.pick_client = lambda d: StreamingClient(
+        Reply(click(1), click(2), after={0: mac.wait_for(1)}))
+
+    async def scenario() -> None:
+        run = asyncio.ensure_future(agent.run_async("do it", run_id="t"))
+        while ("decision", None) not in records:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        assert not run.done(), "the run was over while its tool was still acting"
+        mac.hold[1].set()
+        with pytest.raises(OSError, match="disk full"):
+            await run
+        assert records[-1] == ("action", "click")
+        assert [e for e in events if e[0].startswith("tool_")] == [
+            ("tool_call", "click"), ("tool_result", "click")]
+        await asyncio.sleep(0.05)
+    asyncio.run(scenario())
+    assert mac.ran == [1]
+
+
+def test_cancelling_a_run_that_waits_for_its_last_tool_ends_it(make_agent, mac) -> None:
+    mac.hold[1] = threading.Event()
+    agent = make_agent()
+    records = _broken_decision(agent)
+    agent.router.pick_client = lambda d: StreamingClient(
+        Reply(click(1), click(2), after={0: mac.wait_for(1)}))
+
+    async def scenario() -> None:
+        run = asyncio.ensure_future(agent.run_async("do it", run_id="t"))
+        while ("decision", None) not in records:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(run), 1)
+        mac.hold[1].set()
+        await asyncio.sleep(0.05)
+    asyncio.run(scenario())
+    assert mac.ran == [1]
+
+
+def _confirms_late(agent: Agent) -> tuple[list[str], asyncio.Event]:
+    """A confirmation that a cancel does not end, as ``asyncio.wait_for`` on Python 3.11 when
+    the answer comes at the same moment. It answers yes once the event is set."""
+    asked: list[str] = []
+    answer = asyncio.Event()
+
+    async def confirm(text: str) -> bool:
+        asked.append(text)
+        while not answer.is_set():
+            try:
+                await answer.wait()
+            except asyncio.CancelledError:
+                pass
+        return True
+    agent.confirm_async = confirm
+    agent.policy.config.careful = True
+    return asked, answer
+
+
+@pytest.mark.parametrize("ends", ["cancelled", "error"])
+@pytest.mark.parametrize("next_run", [False, True])     # the CLI uses one agent for many runs
+def test_a_yes_after_the_run_ended_dispatches_nothing(make_agent, mac, ends, next_run) -> None:
+    agent = make_agent()
+
+    async def scenario() -> None:
+        asked, answer = _confirms_late(agent)
+        written = threading.Event()
+
+        def write_on() -> None:
+            assert written.wait(WAIT)
+        client = StreamingClient(Reply(click(1), click(2), after={1: write_on}))
+        agent.router.pick_client = lambda d: client
+        if ends == "error":
+            _broken_decision(agent)
+        run = asyncio.ensure_future(agent.run_async("do it", run_id="t"))
+        while not asked:
+            await asyncio.sleep(0.005)
+        if ends == "cancelled":
+            run.cancel()
+        written.set()
+        with pytest.raises((asyncio.CancelledError, OSError)):
+            await asyncio.wait_for(asyncio.shield(run), 1)
+        if next_run:
+            agent.audit.record = lambda event, **kw: None
+            assert await agent.run_async("something else", run_id="t2") == "ok"
+        answer.set()
+        await asyncio.sleep(0.1)
+        assert len(asked) == 1
+    asyncio.run(scenario())
+    assert mac.ran == []
+
+
+def test_an_agent_that_is_used_again_acts_again(make_agent, mac) -> None:
+    agent = make_agent()
+    _broken_decision(agent)
+    with pytest.raises(OSError):
+        drive(agent, StreamingClient(Reply(click(1), after={0: mac.wait_for(1)})))
+    agent.audit.record = lambda event, **kw: None
+    client = StreamingClient(Reply(click(2), click(3), after={0: mac.wait_for(1, 2)}))
+    assert drive(agent, client) == "ok"
+    assert mac.ran == [1, 2, 3]
 
 
 # ---- a failed reply of which nothing could start ----------------------------------------------
@@ -814,6 +934,18 @@ def test_early_actions_is_on_by_default_and_in_the_schema() -> None:
     schema = json.loads((ROOT / "configs/config.schema.json").read_text())
     assert schema["properties"]["agent"]["properties"]["early_actions"] == {"type": "boolean"}
     assert yaml.safe_load((ROOT / "config.yaml").read_text())["agent"]["early_actions"] is True
+
+
+@pytest.mark.parametrize(("value", "on"), [
+    ("false", False), ("False", False), ("OFF", False), (False, False),
+    ("true", True), ("On", True), (True, True),
+    ("sometimes", True), (None, True), (0, True),     # anything else: the default
+])
+def test_early_actions_as_a_config_that_was_not_validated_may_spell_it(
+        make_agent, mac, value, on) -> None:
+    client = StreamingClient(Reply(click(1)))
+    drive(make_agent(early_actions=value), client)
+    assert (client.callbacks[0] != (None, None)) is on
 
 
 def test_client_that_cannot_stream_runs_as_today(make_agent, mac) -> None:

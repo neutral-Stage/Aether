@@ -13,13 +13,14 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .batch_stream import BATCH_TOOL, leading_items
-from .config import Config, ROOT
+from .config import Config, ROOT, switch
 from .llm import (INVALID_ARGS_KEY, LLM, LLMResponse, TokenGate, collapse_tool_results,
                   prune_images, step_with_tokens)
 from .router import Router, RouteTier, RouterConfig
@@ -192,6 +193,10 @@ class Agent:
     _stable_system: str | None = None
     # Runs the calls of the reply being written (_early_executor); closed with the run.
     _early: EarlyExecutor | None = None
+    # Set once the run is over. A new one for every run: what is left of an older run keeps its own.
+    _over: threading.Event | None = None
+    # Whether the latest call got as far as its tool.
+    _tool_began = False
     # Completes the trace of a batch that began while the reply streamed (_early_executor).
     _batch_record: Callable[[dict, str], None] | None = None
 
@@ -382,13 +387,15 @@ class Agent:
         return stop_ctl.is_set() or (self._stop_generation is not None
                                      and self._stop_generation != stop_ctl.generation())
 
-    def _check_stop(self) -> None:
-        if self._stopped():
+    def _check_stop(self, over: threading.Event | None = None) -> None:
+        """``over``: that of the run which the caller belongs to (``_over``)."""
+        if self._stopped() or (over is not None and over.is_set()):
             raise stop_ctl.StopRequested()
 
-    def _dispatch(self, name: str, args: dict) -> str:
-        """Run a registered tool. For a worker thread, which may only be free after a STOP."""
-        self._check_stop()
+    def _dispatch(self, name: str, args: dict, over: threading.Event | None = None) -> str:
+        """Run a registered tool. For a worker thread, which may only be free after a STOP, or
+        after the run."""
+        self._check_stop(over)
         return self.registry.dispatch(name, args, self.ctx)
 
     def _mark_first_action(self) -> None:
@@ -404,9 +411,12 @@ class Agent:
 
         Every path to a tool goes through here: top-level calls, each action
         of batch_actions, and nothing else, so the policy gate cannot be
-        skipped. Raises stop_ctl.StopRequested when STOP is pressed.
+        skipped. Raises stop_ctl.StopRequested when STOP is pressed, and when the
+        run ends before the tool is dispatched.
         """
-        self._check_stop()
+        over = self._over
+        self._tool_began = False
+        self._check_stop(over)
         args = args if isinstance(args, dict) else {}
         self.world.record_tool_call(name, args)
         desc = self.registry.describe_call(name, args)
@@ -532,7 +542,7 @@ class Agent:
             if edited:
                 desc = f"{desc} (edited by the user: {', '.join(edited)})"
 
-        self._check_stop()     # it may have come while the user was asked
+        self._check_stop(over)     # either may have come while the user was asked
 
         # Update focus AFTER the gate (this call was judged against the PREVIOUS
         # state) and BEFORE dispatch, so the next call is gated against where
@@ -555,10 +565,11 @@ class Agent:
         tool_start = time.time()
         self.ctx.pending_images = []
         self._mark_first_action()
+        self._tool_began = True
         if name.startswith("my_") and self.toolsmith.enabled:
             observation = await self._run_my_tool(name, args, step=step, rid=rid)
         else:
-            observation = await asyncio.to_thread(self._dispatch, name, args)
+            observation = await asyncio.to_thread(self._dispatch, name, args, over)
         tool_err = observation.startswith("ERROR")
         observation = self._hide_secrets(name, spec, observation, step=step)
         if edited and not tool_err:
@@ -649,7 +660,7 @@ class Agent:
     def _early_executor(self, step: int, rid: str) -> EarlyExecutor | None:
         """What runs this step's calls while the reply streams; None when that is off.
         ``run_async`` closes it however the run ends."""
-        if not bool(self.cfg.get("agent", "early_actions", default=True)):
+        if not switch(self.cfg.get("agent", "early_actions"), True):
             return None
         from .early import EarlyExecutor
 
@@ -1051,11 +1062,10 @@ class Agent:
     def _stable_prompt_on(self) -> bool:
         """agent.stable_prompt: on, off, or auto (default; on when the brain runs on this Mac,
         where a prompt that stays the same is not read again at every step)."""
-        mode = self.cfg.get("agent", "stable_prompt", default="auto")
-        if isinstance(mode, bool):     # YAML reads on and off without quotes as booleans
-            return mode
-        if mode in ("on", "off"):
-            return mode == "on"
+        # YAML reads on and off without quotes as booleans.
+        chosen = switch(self.cfg.get("agent", "stable_prompt"), None, {"on": True, "off": False})
+        if chosen is not None:
+            return chosen
         brain = self.router.brain_config(only_local=self.cfg.only_local_brain)
         return brain is not None and is_loopback_url(endpoint_url(brain))
 
@@ -1411,10 +1421,18 @@ class Agent:
         """Run one goal. ``history`` holds earlier turns of the same conversation
         (alternating user/assistant text) so follow-ups like "now do the same
         for the other file" have context."""
+        over = self._over = threading.Event()
         try:
             return await self._run_async_inner(
                 goal, run_id=run_id, reset_stop=reset_stop, history=history)
+        except Exception:
+            over.set()     # first, so that no tool is dispatched from here on
+            if self._early is not None and self._tool_began:
+                # A tool is still acting, or just was: its result is recorded before the run ends.
+                await self._early.cancel()
+            raise
         finally:
+            over.set()
             if self._early is not None:     # nothing may act for a run that is over
                 self._early.abandon()
                 self._early = None

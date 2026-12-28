@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import logging
@@ -191,14 +193,28 @@ def validate_config(raw: dict[str, Any], *, strict: bool = False) -> list[str]:
     return messages
 
 
+def switch(value: Any, default: Any,
+           spelled: Mapping[str, bool] = MappingProxyType(
+               {"true": True, "on": True, "false": False, "off": False})) -> Any:
+    """A setting that is on or off, also from a config that was not validated: a boolean, or one
+    of the words in ``spelled`` in any letter case. ``default`` for anything else."""
+    if isinstance(value, bool):
+        return value
+    return spelled.get(value.lower(), default) if isinstance(value, str) else default
+
+
+def config_path() -> Path:
+    """The file that ``load_config`` reads. AETHER_CONFIG_PATH lets the bundled app read a
+    user-editable config from Application Support instead of the (signed, read-only) copy in the
+    bundle."""
+    env_path = os.getenv("AETHER_CONFIG_PATH", "").strip()
+    return Path(env_path).expanduser() if env_path else ROOT / "config.yaml"
+
+
 def load_config(path: str | Path | None = None, *, validate: bool = True) -> Config:
     """Load .env + config.yaml into a Config object."""
     load_dotenv(ROOT / ".env")
-    # AETHER_CONFIG_PATH lets the bundled app read a user-editable config from
-    # Application Support instead of the (signed, read-only) copy in the bundle.
-    env_path = os.getenv("AETHER_CONFIG_PATH", "").strip()
-    cfg_path = Path(path) if path else (Path(env_path).expanduser() if env_path
-                                        else ROOT / "config.yaml")
+    cfg_path = Path(path) if path else config_path()
     raw: dict[str, Any] = {}
     if cfg_path.exists():
         raw = yaml.safe_load(cfg_path.read_text()) or {}
