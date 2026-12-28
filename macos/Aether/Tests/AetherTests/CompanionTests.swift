@@ -495,17 +495,17 @@ final class CompanionLayoutTests: XCTestCase {
     func testScreenThatHoldsTheTip() {
         let frames = [CGRect(x: 0, y: 0, width: 1440, height: 900),
                       CGRect(x: 1440, y: -100, width: 1920, height: 1080)]
-        let table: [(tip: CGPoint, index: Int, local: CGPoint)] = [
+        let table: [(tip: CGPoint, index: Int, shown: CGPoint)] = [
             (CGPoint(x: 700, y: 400), 0, CGPoint(x: 700, y: 400)),
-            (CGPoint(x: 1500, y: 50), 1, CGPoint(x: 60, y: 150)),
+            (CGPoint(x: 1500, y: 50), 1, CGPoint(x: 1500, y: 50)),
             // On no screen: the nearest one, at its edge.
             (CGPoint(x: -20, y: 300), 0, CGPoint(x: 0, y: 300)),
-            (CGPoint(x: 2000, y: 2000), 1, CGPoint(x: 560, y: 1080)),
+            (CGPoint(x: 2000, y: 2000), 1, CGPoint(x: 2000, y: 980)),
         ]
         for row in table {
-            let place = CompanionLayout.screen(for: row.tip, frames: frames)
-            XCTAssertEqual(place?.index, row.index, "\(row.tip)")
-            XCTAssertEqual(place?.local, row.local, "\(row.tip)")
+            let found = CompanionLayout.screen(for: row.tip, frames: frames)
+            XCTAssertEqual(found?.index, row.index, "\(row.tip)")
+            XCTAssertEqual(found?.tip, row.shown, "\(row.tip)")
         }
         XCTAssertNil(CompanionLayout.screen(for: .zero, frames: []))
     }
@@ -535,12 +535,87 @@ final class CompanionLayoutTests: XCTestCase {
         XCTAssertEqual(pill(1438, 400).x, 1382)
     }
 
+    private let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    private let visible = CGRect(x: 0, y: 25, width: 1440, height: 835)
+
+    private func place(_ x: CGFloat, _ y: CGFloat, width: CGFloat = 100) -> CompanionPlacement {
+        CompanionLayout.place(tip: CGPoint(x: x, y: y), pillSize: CGSize(width: width, height: 23),
+                              screen: screen, visible: visible)
+    }
+
+    func testPanelStaysOnTheScreenAtTheFourEdges() {
+        // Away from the edges: the label under the marker.
+        XCTAssertEqual(place(700, 400),
+                       CompanionPlacement(origin: CGPoint(x: 540, y: 348),
+                                          tipOffset: CGPoint(x: 160, y: 52),
+                                          pill: CGPoint(x: 160, y: 96.5)))
+        // Right: tip at the right of the panel, label shifted left.
+        XCTAssertEqual(place(1430, 400),
+                       CompanionPlacement(origin: CGPoint(x: 1120, y: 348),
+                                          tipOffset: CGPoint(x: 310, y: 52),
+                                          pill: CGPoint(x: 262, y: 96.5)))
+        // Left: the label shifted right.
+        XCTAssertEqual(place(5, 400),
+                       CompanionPlacement(origin: CGPoint(x: 0, y: 348),
+                                          tipOffset: CGPoint(x: 5, y: 52),
+                                          pill: CGPoint(x: 58, y: 96.5)))
+        // Top, in the menu bar.
+        XCTAssertEqual(place(700, 2),
+                       CompanionPlacement(origin: CGPoint(x: 540, y: 0),
+                                          tipOffset: CGPoint(x: 160, y: 2),
+                                          pill: CGPoint(x: 160, y: 46.5)))
+        // Bottom, in the Dock: the label above, over the Dock.
+        XCTAssertEqual(place(700, 890),
+                       CompanionPlacement(origin: CGPoint(x: 540, y: 772),
+                                          tipOffset: CGPoint(x: 160, y: 118),
+                                          pill: CGPoint(x: 160, y: 68.5)))
+    }
+
+    func testPanelHoldsTipAndLabelWhereverTheTipIs() {
+        let panel = CGRect(origin: .zero, size: CompanionLayout.panel)
+        for x in stride(from: CGFloat(0), through: 1440, by: 45) {
+            for y in stride(from: CGFloat(0), through: 900, by: 45) {
+                let short = place(x, y)
+                let long = place(x, y, width: CompanionLayout.longestPill.width)
+                XCTAssertEqual(short.origin, long.origin, "\(x), \(y)")   // a label moves nothing
+                let frame = CGRect(origin: long.origin, size: CompanionLayout.panel)
+                XCTAssertTrue(screen.contains(frame), "\(x), \(y)")
+                let label = CGRect(x: long.pill.x - 110, y: long.pill.y - 11.5, width: 220,
+                                   height: 23)
+                XCTAssertTrue(panel.contains(label), "\(x), \(y)")
+                XCTAssertTrue(visible.contains(label.offsetBy(dx: frame.minX, dy: frame.minY)),
+                              "\(x), \(y)")
+                XCTAssertEqual(long.origin.x + long.tipOffset.x, x, accuracy: 1e-6)
+                XCTAssertEqual(long.origin.y + long.tipOffset.y, y, accuracy: 1e-6)
+            }
+        }
+    }
+
+    func testPanelSitsOnWholePoints() {
+        let placed = place(700.3, 400.7)
+        XCTAssertEqual(placed.origin, CGPoint(x: 540, y: 348))
+        XCTAssertEqual(placed.tipOffset.x, 160.3, accuracy: 1e-6)
+        XCTAssertEqual(placed.tipOffset.y, 52.7, accuracy: 1e-6)
+    }
+
+    func testPanelOriginPutsTheTipOnTheTarget() {
+        func origin(_ tip: CGPoint) -> CGPoint {
+            CompanionController.panelOrigin(tip: tip, tipOffset: CGPoint(x: 160, y: 52),
+                                            panelSize: CGSize(width: 320, height: 128),
+                                            primaryHeight: 900)
+        }
+        // The panel's top is 52 above the tip, its origin 128 below that top.
+        XCTAssertEqual(origin(CGPoint(x: 700, y: 400)), CGPoint(x: 540, y: 424))
+        // A second screen, to the left of the main one and above it.
+        XCTAssertEqual(origin(CGPoint(x: -1000, y: -100)), CGPoint(x: -1160, y: 924))
+    }
+
     func testFliesToANewPlaceAndLandsOnTargetsOnly() {
         func next(_ old: CompanionContent?, _ x: CGFloat, atRest: Bool = false,
                   label: String = "", reduceMotion: Bool = false) -> CompanionContent {
-            CompanionLayout.content(after: old, tip: CGPoint(x: x, y: 0), atRest: atRest,
-                                    label: label, pill: .zero, look: look(.working),
-                                    reduceMotion: reduceMotion)
+            CompanionLayout.content(after: old, tip: CGPoint(x: x, y: 400),
+                                    placement: place(x, 400), atRest: atRest, label: label,
+                                    look: look(.working), reduceMotion: reduceMotion)
         }
         let first = next(nil, 1000, atRest: true)       // just appears
         XCTAssertEqual(first.flight, 0)
@@ -549,7 +624,6 @@ final class CompanionLayoutTests: XCTestCase {
         let target = next(first, 400)
         XCTAssertEqual(target.flight, CompanionModel.flightDuration(distance: 600))
         XCTAssertEqual(target.landing, 1)
-        XCTAssertEqual(target.spot, first.spot)
 
         let labelled = next(target, 400, label: "Click")    // same place: goes on as it was
         XCTAssertEqual(labelled.label, "Click")
@@ -561,10 +635,9 @@ final class CompanionLayoutTests: XCTestCase {
         XCTAssertEqual(back.landing, 1)
         XCTAssertEqual(next(back, 400).landing, 2)
 
-        // Reduce Motion: no flight, it fades in at another spot.
+        // Reduce Motion: no flight.
         let still = next(back, 400, reduceMotion: true)
         XCTAssertEqual(still.flight, 0)
-        XCTAssertNotEqual(still.spot, back.spot)
         XCTAssertTrue(still.still)
     }
 
