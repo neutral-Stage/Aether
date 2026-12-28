@@ -130,6 +130,7 @@ def test_parse_command_table(text: str, expected: str | None) -> None:
     ("type_text", "destructive", {}, True),
     ("screenshot", "read", {}, False),
     ("mcp_x_search", "read", {}, True),
+    ("my_tool", "read", {}, True),
     ("unwatch_app", "read", {}, True),
     ("watch_app", "read", {"then_goal": "x"}, True),
     ("watch_app", "read", {}, False),

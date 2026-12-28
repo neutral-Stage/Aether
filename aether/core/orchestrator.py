@@ -505,6 +505,10 @@ class Agent:
         self._check_stop(over)
         args = args if isinstance(args, dict) else {}
         spec = self.registry.get(name)
+        if spec is None and not mode_ctl.acts(self.mode):
+            # Nothing here says what it would do, so the gate could not judge it.
+            print(f"→ step {step}: unknown tool {name}")
+            return CallOutcome(f"Unknown tool: {name}", error=True)
         # A call that the mode holds back does not happen, so nothing keeps, shows or says it
         # as an action. Of a batch, the items that do run speak for themselves.
         held_back = self._held_back(name, spec, args) or (
@@ -663,9 +667,7 @@ class Agent:
         self.ctx.pending_images = []
         self._mark_first_action()
         self._tool_began = True
-        # Without a spec the gate had nothing to judge, and this looks in the store by name.
-        if (name.startswith("my_") and self.toolsmith.enabled
-                and (spec or mode_ctl.acts(self.mode))):
+        if name.startswith("my_") and self.toolsmith.enabled:
             observation = await self._run_my_tool(name, args, step=step, rid=rid)
         else:
             observation = await asyncio.to_thread(self._dispatch, name, args, over)

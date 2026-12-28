@@ -135,6 +135,11 @@ class Registry:
         if name == "get_app_context":
             return f"read UI of {args.get('app', '')}"
         if name == "watch_app":
+            goal = " ".join(str(args.get("then_goal") or "").split())
+            if goal:
+                return (f"watch {args.get('app', '')}, then "
+                        f"{'run' if args.get('auto') else 'suggest'}: "
+                        f"{goal[:60]}{'…' if len(goal) > 60 else ''}")
             return f"watch {args.get('app', '')} for changes"
         if name == "unwatch_app":
             return f"stop watching {args.get('app', '')}"
@@ -525,16 +530,23 @@ def _h_browser_fill(args: dict, ctx: AgentContext) -> str:
     return browser_fx.fill(args["selector"], args["text"], tab_id=args.get("tab_id"))
 
 
+def _quiet(ctx: AgentContext) -> bool:
+    """Reading changes what the user sees of the browser in Drive only: elsewhere no tab
+    comes forward or opens for it."""
+    return mode_of(ctx) != "drive"
+
+
 def _h_browser_get_text(args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.get_text(args["selector"], tab_id=args.get("tab_id"))
+    return browser_fx.get_text(args["selector"], tab_id=args.get("tab_id"),
+                               quiet=_quiet(ctx))
 
 
 def _h_browser_tabs(_args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.list_tabs()
+    return browser_fx.list_tabs(quiet=_quiet(ctx))
 
 
 def _h_browser_activate_tab(args: dict, ctx: AgentContext) -> str:
@@ -561,7 +573,7 @@ def _h_browser_attach(_args: dict, ctx: AgentContext) -> str:
 def _h_browser_screenshot(_args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():  # prime singleton in the right attach mode
         return "Playwright not installed."
-    path = browser_fx.screenshot()
+    path = browser_fx.screenshot(quiet=_quiet(ctx))
     return path
 
 

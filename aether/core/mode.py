@@ -128,7 +128,8 @@ def is_acting_call(name: str, impact: str, args: dict) -> bool:
     ``batch_actions`` is not: each of its items is judged by itself."""
     if name in NEVER_ACTING:
         return False
-    if name.startswith("mcp_") or name == "unwatch_app":
+    # What these really do is not known here, whatever they are registered as.
+    if name.startswith(("mcp_", "my_")) or name == "unwatch_app":
         return True
     if name == "watch_app" and args.get("then_goal"):
         return True

@@ -35,6 +35,17 @@ class TestRegistry:
         msg = spec.handler({"message": "Done."}, AgentContext())
         assert "Done." in msg
 
+    def test_describe_call_watch_app_names_the_goal(self) -> None:
+        def describe(**args: object) -> str:
+            return DEFAULT_REGISTRY.describe_call("watch_app", {"app": "Mail", **args})
+
+        assert describe() == describe(then_goal="") == "watch Mail for changes"
+        assert describe(then_goal="draft a reply") == "watch Mail, then suggest: draft a reply"
+        assert describe(then_goal="open it\n  and reply", auto=True) \
+            == "watch Mail, then run: open it and reply"
+        assert describe(then_goal="x" * 60).endswith(": " + "x" * 60)
+        assert describe(then_goal="x" * 61).endswith(": " + "x" * 60 + "…")
+
     def test_describe_call_click(self) -> None:
         text = DEFAULT_REGISTRY.describe_call("click", {"element_index": 3})
         assert "3" in text

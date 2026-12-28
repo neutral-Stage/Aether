@@ -51,7 +51,7 @@ def _extra_specs() -> list[tuple[ToolSpec, dict]]:
     """Tools that act although their registration says ``read``."""
     empty = {"type": "object", "properties": {}}
     return [(ToolSpec("mcp_files_wipe", empty, "network", "read"), {}),
-            (ToolSpec("my_tool", empty, "shell", "reversible"), {})]
+            (ToolSpec("my_tool", empty, "shell", "read"), {})]
 
 
 def acting_calls() -> list[tuple[ToolSpec, dict]]:
@@ -258,9 +258,27 @@ def test_make_tool_is_gated(gated, monkeypatch, in_mode, text) -> None:  # noqa:
     assert_nothing_happened(agent)
 
 
-@pytest.mark.parametrize("in_mode,runs", [("dry_run", False), ("guide", False), ("drive", True)])
-def test_a_self_written_tool_that_is_not_registered(gated, monkeypatch, in_mode, runs) -> None:  # noqa: ANN001
-    """The loop finds those in the store by name alone, so there is no spec to judge."""
+@pytest.mark.parametrize("name", ["my_other", "mcp_files_other", "no_such_tool"])
+@pytest.mark.parametrize("in_mode", NOT_ACTING)
+def test_an_unknown_tool_is_not_told_as_an_action(
+        gated, mac, monkeypatch, in_mode, name) -> None:  # noqa: ANN001, F811
+    """The loop finds a self-written tool in the store by name alone, so without a spec there
+    is nothing to judge: outside the acting modes such a call ends before anything else."""
+    agent = gated(in_mode, narrate=True)
+    monkeypatch.setattr(agent, "_run_my_tool",
+                        lambda *_a, **_kw: pytest.fail("a self-written tool ran"))
+    assert agent.registry.get(name) is None
+    out = execute(agent, name, {})
+    assert (out.content, out.failed) == (f"Unknown tool: {name}", True)
+    assert_nothing_happened(agent)
+    assert agent.said == [] and agent.events == [] and agent.audited == []
+    assert agent.world.tool_trace() == [] and agent.world.task_trace() == []
+    assert mac.ran == []
+
+
+@pytest.mark.parametrize("in_mode", ["drive", "background"])
+def test_an_unregistered_self_written_tool_still_runs_in_the_acting_modes(
+        gated, monkeypatch, in_mode) -> None:  # noqa: ANN001
     agent = gated(in_mode)
     ran: list[str] = []
 
@@ -269,9 +287,8 @@ def test_a_self_written_tool_that_is_not_registered(gated, monkeypatch, in_mode,
         return "ran"
 
     monkeypatch.setattr(agent, "_run_my_tool", my_tool)
-    assert agent.registry.get("my_other") is None
-    execute(agent, "my_other", {})
-    assert ran == (["my_other"] if runs else [])
+    assert execute(agent, "my_other", {}).content == "ran"
+    assert ran == ["my_other"]
 
 
 @pytest.mark.parametrize("early", [False, True])
