@@ -15,6 +15,7 @@ from aether.core.audit_log import AuditLog
 from aether.core.config import Config, load_config
 from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy, PolicyConfig
+from aether.tools.registry import AgentContext
 from sidecar import instant_api
 from sidecar.instant_api import InstantRunner
 
@@ -61,7 +62,7 @@ class World:
         self.now = 100.0
         self.cleared = 0
         self.runner = InstantRunner(
-            registry=self.registry, policy=self.policy, ctx=object(), audit=self.audit,
+            registry=self.registry, policy=self.policy, ctx=AgentContext(), audit=self.audit,
             metrics=self.metrics, front_bundle=lambda: self.front[0],
             front_app=lambda: self.front[1], pointer=lambda: self.pointer,
             busy=lambda: self.busy, clear_stop=self._clear_stop, clock=lambda: self.now)
@@ -313,16 +314,16 @@ def broken(*_a, **_kw):  # noqa: ANN002, ANN003, ANN201
                                   "_policy", "_clear_stop"])
 def test_an_error_while_deciding_falls_through(world: World, monkeypatch, caplog,
                                                step: str) -> None:
-    if step == "_policy":
-        monkeypatch.setattr(world.policy, "requires_confirm", broken)
-    else:
-        monkeypatch.setattr(world.runner, step, broken)
-    if step == "_clear_stop":
-        stop_ctl.trigger("test")
-    assert world.run("scroll down") is None
-    assert world.registry.calls == [] and not instant_api.executing()
-    assert "no display" in caplog.text
-    monkeypatch.undo()
+    with monkeypatch.context() as m:      # undone alone: the test keeps its own mode file
+        if step == "_policy":
+            m.setattr(world.policy, "requires_confirm", broken)
+        else:
+            m.setattr(world.runner, step, broken)
+        if step == "_clear_stop":
+            stop_ctl.trigger("test")
+        assert world.run("scroll down") is None
+        assert world.registry.calls == [] and not instant_api.executing()
+        assert "no display" in caplog.text
     stop_ctl.reset()
     assert world.run("scroll down") is not None         # it let go of the lock
 

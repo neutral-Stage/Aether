@@ -15,7 +15,7 @@ from aether.core import stop as stop_ctl
 from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy, PolicyConfig
 from aether.live.session import LiveBusy
-from aether.tools.registry import Registry
+from aether.tools.registry import AgentContext, Registry
 from sidecar import instant_api, run_store, server, session_store
 from sidecar.instant_api import InstantRunner
 from sidecar.rate_limit import get_limiter
@@ -52,7 +52,7 @@ def registry(monkeypatch: pytest.MonkeyPatch, no_agent,  # noqa: ANN001
              use_instant_runner) -> FakeRegistry:  # noqa: ANN001
     fake = FakeRegistry()
     runner = InstantRunner(
-        registry=fake, policy=Policy(PolicyConfig()), ctx=object(), audit=FakeAudit(),
+        registry=fake, policy=Policy(PolicyConfig()), ctx=AgentContext(), audit=FakeAudit(),
         metrics=MetricsCollector.get(), front_bundle=lambda: "com.apple.Safari",
         front_app=lambda: "Safari", pointer=lambda: (1, 2),
         busy=instant_api._hooks.busy, clear_stop=instant_api._hooks.clear_stop)

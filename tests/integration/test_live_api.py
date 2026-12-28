@@ -20,6 +20,7 @@ from aether.live.audio import pcm_to_wav
 from aether.live.brain import Turn
 from aether.live.session import LiveBusy, TaskHandle
 from aether.screen_memory.privacy import WindowState
+from aether.tools.registry import AgentContext
 from sidecar import confirmation, live_api, live_frames, live_speech, questions, server, session_store
 from sidecar.instant_api import InstantRunner
 
@@ -372,7 +373,7 @@ def instant_tools(use_instant_runner) -> FakeRegistry:  # noqa: ANN001
     """The runner on fake tools, with Safari in front."""
     tools = FakeRegistry()
     use_instant_runner(InstantRunner(
-        registry=tools, policy=Policy(PolicyConfig()), ctx=object(), audit=FakeAudit(),
+        registry=tools, policy=Policy(PolicyConfig()), ctx=AgentContext(), audit=FakeAudit(),
         metrics=MetricsCollector.get(), front_bundle=lambda: "com.apple.Safari",
         front_app=lambda: "Safari", pointer=lambda: (1, 2), busy=lambda: False,
         clear_stop=stop_ctl.reset))

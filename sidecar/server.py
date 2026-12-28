@@ -698,6 +698,8 @@ async def replay_skill(
     _auth: None = Depends(require_auth),
 ) -> dict[str, Any]:
     """Replay a skill with substituted parameters (Phase 11, FR-25)."""
+    if not body.via_orchestrator:     # an agent run has the mode by itself
+        mode_api.require_acting()
     store = _skill_store()
     try:
         skill = store.get_skill(skill_id)

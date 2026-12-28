@@ -3,6 +3,7 @@
 A spawned Claude Code (or any MCP client) points `--mcp-config` at
 `POST /mcp` and can then perceive and drive the screen *through Aether*, so
 the policy gate + audit log apply to everything a fleet agent does to the GUI.
+In Dry-run and Guide only the tools that read work.
 
 Minimal streamable-HTTP JSON-RPC 2.0 (protocol 2024-11-05), matching the
 transport the in-repo MCP client already speaks (aether/tools/mcp_client_sse.py).
@@ -15,10 +16,11 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from aether.core import mode as mode_ctl
 from aether.core.config import load_config
 from aether.core.audit_log import AuditLog
 from aether.core.policy import Policy, PolicyConfig, normalize_file_roots
-from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
+from aether.tools.registry import BACKSTOP, DEFAULT_REGISTRY, AgentContext, mode_of
 
 from .auth import require_auth
 
@@ -96,6 +98,14 @@ def _tool_call(cfg: dict, params: dict) -> dict:
         return {"content": [{"type": "text", "text": f"tool not exposed: {name}"}],
                 "isError": True}
     spec = _registry().get(name)
+    mode = mode_of(_ctx)
+    if not mode_ctl.acts(mode) and mode_ctl.is_acting_call(
+            name, spec.impact, args if isinstance(args, dict) else {}):
+        text = BACKSTOP.format(label=mode_ctl.LABELS[mode])
+        # Without the arguments: they can hold typed text, and nothing was done with them.
+        AuditLog.get().record("mcp_tool_call", tool=name, summary=text,
+                              extra={"refused": True})
+        return {"content": [{"type": "text", "text": text}], "isError": True}
     policy = _build_policy()
     if not policy.allows_tool(spec):
         return {"content": [{"type": "text",

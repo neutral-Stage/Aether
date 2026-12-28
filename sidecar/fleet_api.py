@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from aether.fleet.manager import SessionManager
 
 from .auth import require_auth
+from .mode_api import require_acting
 from .rate_limit import get_limiter
 
 router = APIRouter(prefix="/fleet", tags=["fleet"])
@@ -91,6 +92,7 @@ async def get_output(
 async def spawn(
     body: SpawnRequest, request: Request, _auth: None = Depends(require_auth),
 ) -> dict[str, Any]:
+    require_acting()
     _rate_limit(request, "fleet_spawn")
     try:
         session = await asyncio.to_thread(
@@ -118,6 +120,7 @@ async def stop_all(_auth: None = Depends(require_auth)) -> dict[str, Any]:
 async def send(
     session_id: str, body: SendRequest, _auth: None = Depends(require_auth),
 ) -> dict[str, Any]:
+    require_acting()
     session = _session_or_404(session_id)
     ok = await asyncio.to_thread(SessionManager.get().send, session.session_id, body.text)
     return {"delivered": ok, "session": session.status_dict()}

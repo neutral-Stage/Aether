@@ -24,6 +24,9 @@ log = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# What an endpoint that acts answers in a mode that does not.
+MODE_409 = "Aether is in {label} mode. Switch to Background or Drive to do this."
+
 
 @dataclass(frozen=True)
 class _Hooks:
@@ -42,6 +45,13 @@ def configure(*, send: Callable[[dict], Awaitable[None]],
     running, for a mode that does not act. ``audit()`` is the audit log."""
     global _hooks
     _hooks = _Hooks(send, stop_tasks, audit)
+
+
+def require_acting() -> None:
+    """Raise 409 with ``MODE_409`` when the mode in effect does not act."""
+    now = mode.current()
+    if not mode.acts(now):
+        raise HTTPException(409, MODE_409.format(label=mode.LABELS[now]))
 
 
 async def change_mode(new: str, source: str) -> dict[str, Any]:

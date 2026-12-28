@@ -5,6 +5,9 @@ of aether/core/fast_router.py) and runs it through the same tools, policy and au
 agent, without the pause that lets the screen settle. It answers None for everything that is not
 certainly a command, that the policy would ask about, or that failed: the caller then takes the
 normal path. ``server.py`` hands over what only it knows through ``configure``.
+
+A command that acts is left to the normal path in Dry-run and Guide, which answers in the way of
+the mode. In Background it acts at once, as in Drive: the user just told Aether to.
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from aether.core import fast_router, instant
+from aether.core import mode as mode_ctl
 from aether.core import stop as stop_ctl
 from aether.core.audit_log import AuditLog
 from aether.core.config import Config, config_path, load_config
@@ -173,13 +177,16 @@ class InstantRunner:
                         self._registry.describe_call(intent.tool, intent.args), silent=False)
 
     def _allowed(self, command: _Command) -> bool:
-        """Whether the policy lets every action run without asking."""
+        """Whether the mode lets every action run, and the policy does without asking."""
+        acts = mode_ctl.acts(mode_ctl.current())
         self._focus.reset()
         self._focus.seed(self._front_app())
         focus = self._focus.state()
         for name, args in command.actions:
             spec = self._registry.get(name)
-            if (spec is None or not self._policy.allows_tool(spec)
+            if (spec is None
+                    or (not acts and mode_ctl.is_acting_call(name, spec.impact, args))
+                    or not self._policy.allows_tool(spec)
                     or self._policy.requires_confirm(spec, args, focus)):
                 return False
         return True
@@ -209,6 +216,9 @@ class InstantRunner:
         for name, args in actions:
             if stopped():
                 return stopped_result()
+            # Read for each action: the context lives on, and the mode can change in between.
+            stored = mode_ctl.current()
+            self._ctx.mode = "drive" if mode_ctl.acts(stored) else stored
             tool_started = time.perf_counter()
             try:
                 observation = self._registry.dispatch(name, args, self._ctx, settle=False)
