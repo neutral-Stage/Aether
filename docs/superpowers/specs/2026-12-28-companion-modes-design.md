@@ -264,8 +264,9 @@ mode commands and questions; every other command falls through to the model
 path, which then answers in that mode's way ("would scroll down").
 
 **The model is told too,** in the step context, so it plans sensibly: in
-Dry-run, "Nothing you do is carried out. Plan as if each step worked, then
-finish with the steps." In Guide, "You may not act. Answer, point with
+Dry-run, "Nothing you do is carried out. Plan as if each step worked. When you
+finish, say in a sentence or two what the plan would achieve; the list of steps
+is added for you." In Guide, "You may not act. Answer, point with
 point_at, or start a guide with start_guide." This is help for the model, not
 the enforcement.
 
@@ -274,7 +275,9 @@ only plan as far as it can see. A dry run ends when the model finishes or
 after `agent.dry_run_max_steps` (default 12) steps. Its result is the model's
 answer followed by a numbered list of the would-steps the sidecar recorded
 (description, and "would ask" where it applies), built from the records and
-not from the model's words. A dry run teaches Aether nothing: no skill, memory
+not from the model's words. Each listed step shows the full text a confirmation
+would show, with typed text redacted for secrets; the audit record and the event
+do not carry typed text. A dry run teaches Aether nothing: no skill, memory
 or recipe is saved from it.
 
 **Guide tasks.** In Guide mode the agent gets one more tool, `start_guide`

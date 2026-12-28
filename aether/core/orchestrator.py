@@ -113,6 +113,7 @@ class WouldStep:
     description: str        # short (Registry.describe_call)
     would_ask: bool         # it would have asked the user first
     detail: str             # what a confirmation would show, on one line (Agent._would_detail)
+    logged: str             # the same for the audit log and events: without typed text
 
 
 # UI tools whose effect is not visible in the accessibility tree (or that
@@ -139,6 +140,9 @@ NOT_RUN = "This did not run."
 DRY_RESULT = "DRY RUN: would {desc}. Nothing was done."
 DRY_WOULD_ASK = " It would ask you first."
 DETAIL_MAX_CHARS = 300      # of one step in the list of a dry run
+TYPED_MAX_CHARS = 120       # of the text it would type
+# Calls whose text can be a password, so that ``describe_call`` only counts it or leaves it out.
+_TYPING_TOOLS = frozenset({"type_text", "browser_fill", "clipboard_set"})
 GUIDE_RESULT = ("Guide mode: nothing was done. Point at it with point_at and tell the user "
                 "what to do.")
 # What the model is told about its mode at every step (Agent._request). The acting modes add
@@ -192,6 +196,13 @@ def _stdin_answer(question: str, options: list[str]) -> str | None:
         return input(f"\n❓ {question}{hint}\n> ")
     except (EOFError, OSError):
         return None
+
+
+def _one_line(text: str, limit: int) -> str:
+    """``text`` without its line breaks, so that they do not look like another step of a list,
+    and with a mark where it is cut."""
+    text = " ".join(filter(None, (line.strip() for line in text.splitlines())))
+    return text if len(text) <= limit else f"{text[:limit]}…"
 
 
 def promises_action(text: str | None) -> bool:
@@ -465,11 +476,12 @@ class Agent:
                              or self.policy.is_rule_of_two_risk(
                                  spec, args, self._context_is_untrusted(), focus))
             detail = self._would_detail(spec, args, desc, focus)
-            self.would_steps.append(WouldStep(step, name, desc, would_ask, detail))
-            self.audit.record("would_action", run_id=rid, tool=name, summary=detail,
+            logged = desc if name in _TYPING_TOOLS else detail
+            self.would_steps.append(WouldStep(step, name, desc, would_ask, detail, logged))
+            self.audit.record("would_action", run_id=rid, tool=name, summary=logged,
                               extra={"would_ask": would_ask})
             self._emit({"type": "would_action", "step": step, "tool": name,
-                        "description": desc, "detail": detail, "would_ask": would_ask})
+                        "description": desc, "detail": logged, "would_ask": would_ask})
             text = DRY_RESULT.format(desc=desc) + (DRY_WOULD_ASK if would_ask else "")
         else:
             text = GUIDE_RESULT
@@ -478,7 +490,11 @@ class Agent:
 
     def _would_detail(self, spec: ToolSpec, args: dict, desc: str, focus: FocusState) -> str:
         """All of what the call would do, as a confirmation words it, on one line. ``desc``
-        leaves things out, and the user goes by this list. A cut is marked."""
+        leaves things out, and the user goes by this list. A cut is marked. Typed text is
+        shown, as it can be a command, but without secrets."""
+        if spec.name in _TYPING_TOOLS and "text" in args:
+            typed = self.policy.redact_text(str(args["text"]))
+            args = {**args, "text": _one_line(typed, TYPED_MAX_CHARS)}
         try:
             if spec.name == "make_tool":
                 from ..toolsmith import store
@@ -492,15 +508,14 @@ class Agent:
         except Exception:  # noqa: BLE001 - odd arguments: nothing runs, so the run goes on
             log.debug("no full description of %s", spec.name, exc_info=True)
             text = ""
-        # One line, so that a line break in a command does not look like another step.
-        text = " ".join(filter(None, (line.strip() for line in (text or desc).splitlines())))
-        return text if len(text) <= DETAIL_MAX_CHARS else f"{text[:DETAIL_MAX_CHARS]}…"
+        return _one_line(text or desc, DETAIL_MAX_CHARS)
 
-    def _dry_run_result(self, answer: str) -> str:
-        """The answer of a dry run, then what it would have done, from the notes of the gate."""
+    def _dry_run_result(self, answer: str, *, logged: bool = False) -> str:
+        """The answer of a dry run, then what it would have done, from the notes of the gate.
+        ``logged``: as the audit log may have it."""
         if self.would_steps:
             would = "\n".join(["Aether would:", *(
-                f"{n}. {s.detail}{' (would ask first)' if s.would_ask else ''}"
+                f"{n}. {s.logged if logged else s.detail}{' (would ask first)' if s.would_ask else ''}"
                 for n, s in enumerate(self.would_steps, 1))])
         else:
             would = "Aether would do nothing."
@@ -1658,6 +1673,7 @@ class Agent:
         dry_run = self.mode == "dry_run"
         step_limit = self._step_limit()
         last_text = ""
+        dry_answer: str | None = None     # what the list of a dry run was added to
 
         for step in range(1, step_limit + 1):
             step_start = time.time()
@@ -1697,7 +1713,7 @@ class Agent:
                 self.world.mark_idle()
                 self._hud_update(status="idle", step=final)
                 if dry_run:
-                    final = self._dry_run_result(final)
+                    dry_answer, final = final, self._dry_run_result(final)
                 await self.say_async(final)
                 break
             collapse_tool_results(
@@ -1744,8 +1760,10 @@ class Agent:
                 continue
 
             if not resp.tool_calls:
-                final = self._dry_run_result(resp.text or "") if dry_run \
-                    else resp.text or "Done."
+                final = resp.text or "Done."
+                if dry_run:
+                    dry_answer = resp.text or ""
+                    final = self._dry_run_result(dry_answer)
                 self.world.mark_idle()
                 self._hud_update(status="idle", step="Done")
                 await self.say_async(final)
@@ -1826,14 +1844,14 @@ class Agent:
 
             if done:
                 if dry_run:
-                    final = self._dry_run_result(final)
+                    dry_answer, final = final, self._dry_run_result(final)
                 self.world.mark_idle()
                 self._hud_update(status="idle", step="Done")
                 await self.say_async(final)
                 break
         else:
             if dry_run:     # the plan so far is what was asked for
-                final = self._dry_run_result(last_text)
+                dry_answer, final = last_text, self._dry_run_result(last_text)
                 task_success = True
             else:
                 final = (f"Reached the step limit ({step_limit} steps) before finishing. "
@@ -1864,11 +1882,12 @@ class Agent:
         ):
             self._record_pack_learning(goal)
 
+        summary = final if dry_answer is None else self._dry_run_result(dry_answer, logged=True)
         self.metrics.end_run("idle" if task_success else "incomplete")
         self.audit.record(
             "run_end",
             run_id=rid,
-            summary=final[:300],
+            summary=summary[:300],
             extra={"success": task_success},
         )
         return final

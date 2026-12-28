@@ -169,6 +169,47 @@ def test_self_written_tools_are_listed(gated) -> None:  # noqa: ANN001, F811
     assert ran.startswith('2. run your self-written tool my_greet with: {"who": "Ann"}')
 
 
+TYPING = [
+    ("type_text", {"text": "TYPED"}, "type text: TYPED", "type 5 chars"),
+    ("browser_fill", {"selector": "#q", "text": "TYPED"}, "fill '#q' → TYPED", "browser fill #q"),
+    ("clipboard_set", {"text": "TYPED"}, "put on the clipboard: TYPED",
+     "copy 5 chars to the clipboard")]
+
+
+def with_text(args: dict, text: str) -> dict:
+    return {**args, "text": text}
+
+
+@pytest.mark.parametrize("name,args,shown,_logged", TYPING)
+def test_typed_text_is_listed_redacted_and_cut(gated, name, args, shown, _logged) -> None:  # noqa: ANN001, F811
+    def step(text: str) -> str:
+        (line,) = listed(gated, (name, with_text(args, text)))
+        return line.removeprefix("1. ").removesuffix(" (would ask first)")
+
+    assert step("rm -rf ~") == shown.replace("TYPED", "rm -rf ~")
+    assert step("password: hunter2\nrm -rf ~") \
+        == shown.replace("TYPED", "password: [REDACTED] rm -rf ~")
+    assert step("a" * 120) == shown.replace("TYPED", "a" * 120)
+    assert step("a" * 121) == shown.replace("TYPED", "a" * 120 + "…")
+    # Hidden before the cut, so that no part of a secret is left at the end.
+    assert "sk-" not in step("a " * 55 + "sk-" + "Ab1" * 12)
+
+
+@pytest.mark.parametrize("name,args,_shown,logged", TYPING)
+def test_typed_text_stays_out_of_the_audit_log_and_the_events(
+        gated, name, args, _shown, logged) -> None:  # noqa: ANN001, F811
+    a = gated("dry_run")
+    out = drive(a, StreamingClient(Reply((name, args))))
+    assert "TYPED" in out
+    (kept,) = [kw for event, kw in a.audited if event == "would_action"]
+    assert kept["summary"] == logged
+    (sent,) = [e for e in a.events if e["type"] == "would_action"]
+    assert sent["description"] == sent["detail"] == logged
+    (end,) = [kw for event, kw in a.audited if event == "run_end"]
+    assert end["summary"].startswith(f"ok\n\nAether would:\n1. {logged}")
+    assert "TYPED" not in repr(a.audited) + repr(a.events)
+
+
 def test_a_step_without_a_fuller_text_has_the_short_one(gated, monkeypatch) -> None:  # noqa: ANN001, F811
     def broken(*_a: object, **_kw: object) -> str:
         raise TypeError("odd arguments")
