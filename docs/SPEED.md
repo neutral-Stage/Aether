@@ -101,10 +101,11 @@ Safari, Chrome, Edge, Brave, Firefox or Arc.
 
 ### Instant commands and the modes
 
-In Drive and Background mode, instant commands act at once. In Background they do
-not wait for you to pause, because you asked for it just now. In Dry-run and
-Guide only questions, such as "what app is this", are answered instantly.
-Everything else goes to the model, which answers in that mode's way. In Live,
+When no task is running, instant commands act at once in Drive and Background
+mode. In Background they do not wait for you to pause, because you asked for it
+just now. In Dry-run and Guide only questions, such as "what app is this", are
+answered instantly. Everything else goes to the model, which answers in that
+mode's way. While a task runs, nothing is instant in any mode. In Live,
 questions already go to Live's brain. See
 [the companion and the modes](COMPANION.md).
 

@@ -582,7 +582,7 @@ Where this list differs from the text above, this list and the code win.
 - The companion is one small window that moves in a straight line, not one panel per screen with an arc.
 - In a chain of Background actions the user must have been quiet for a full second since Aether's last input, and any sign of the user ends the chain (replaces the 0.25 s tolerance of correction 10).
 - The wait to borrow does not hold the input lock. The lock is taken for the last check and the action.
-- Inside a borrow, any input since it began stops what has not been posted yet. The front app and pointer go back only if the user did nothing.
+- Inside a borrow, any input since it began stops what has not been posted yet. The front app and pointer go back only if the user did nothing, except that an app brought up for a step that did not run is put away even if the user came back during the switch.
 - In Background a target must come from the working app, and a click by bare coordinates needs that app in front.
 - The working app is matched by exact name or bundle id, and reading an app does not change it. Opening a file or link sets it to the default handler, or to none.
 - `/mcp` and direct skill replay start with no working app and keep it between calls or steps.
@@ -593,7 +593,8 @@ Where this list differs from the text above, this list and the code win.
 - A guide ends only on a STOP that came after it started.
 - Quick skills the user starts are outside the mode, even one that writes a file.
 - Suggestion chips that start a task count as automatic, and every caller of a goal in the app states its origin.
-- The handoff question reads "Switch modes to let Aether do it?" and is answered by click only.
+- The handoff question reads "Switch modes to let Aether do it?", is answered by click only, has its own panel, and is skipped while another question or confirmation is open.
+- Retry in the chat counts as typed only if the message was typed in that chat.
 - A switch to Dry-run or Guide also closes an open confirmation or question in the app.
 - Pointing from talk mode is a one-off in the feed. A guide's pointing lasts until that guide ends. With several runs, the feed shows the one still waiting or last active.
 - The first event after a reconnect is not shown if it is done, error or idle, and a lost stream puts the companion at rest.
