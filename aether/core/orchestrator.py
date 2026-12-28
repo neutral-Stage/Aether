@@ -121,6 +121,8 @@ _SECRET_ASK_RE = re.compile(
 CUT_OFF_NOTE = ("Your reply was cut off here. Nothing after this ran. Look at the current state "
                 "before you go on.")
 NOT_RUN = "This did not run."
+REPEATED_ID = ("This did not run: its call id repeats that of an earlier call in the same reply. "
+               "Make the call again if it is still needed.")
 REPLAN_NOTE = ("The last action did not produce the expected result. "
                "Re-plan and try a different approach.")
 
@@ -188,6 +190,8 @@ class Agent:
     _first_action_from: float | None = None
     # The system prompt of a run that keeps it the same (_stable_prompt_on), else None.
     _stable_system: str | None = None
+    # Runs the calls of the reply being written (_early_executor); closed with the run.
+    _early: EarlyExecutor | None = None
     # Completes the trace of a batch that began while the reply streamed (_early_executor).
     _batch_record: Callable[[dict, str], None] | None = None
 
@@ -643,14 +647,16 @@ class Agent:
     # ---- acting while the model writes (early.py) ----------------------------------------
 
     def _early_executor(self, step: int, rid: str) -> EarlyExecutor | None:
-        """What runs this step's calls while the reply streams; None when that is off."""
+        """What runs this step's calls while the reply streams; None when that is off.
+        ``run_async`` closes it however the run ends."""
         if not bool(self.cfg.get("agent", "early_actions", default=True)):
             return None
         from .early import EarlyExecutor
 
         self._batch_record = None
-        return EarlyExecutor(self._execute_early, loop=asyncio.get_running_loop(),
-                             step=step, rid=rid)
+        self._early = EarlyExecutor(self._execute_early, loop=asyncio.get_running_loop(),
+                                    step=step, rid=rid)
+        return self._early
 
     async def _execute_early(self, name: str, args: dict, *, step: int, rid: str,
                              in_batch: bool = False) -> CallOutcome:
@@ -1266,23 +1272,14 @@ class Agent:
         self._check_stop()
         client = self.router.pick_client(decision)
         abort = stop_ctl.abort_event()
-        gate = self._token_gate(step)
         try:
-            resp = await self._call_model(client, system, request, abort, gate, early)
+            resp, gate = await self._ask_model(client, system, request, abort, step, early)
         except stop_ctl.StopRequested:
             raise
-        except Exception as e:  # noqa: BLE001 - raised again below unless something ran
-            if early is not None:
-                await early.cancel()     # first, so that nothing starts from here on
-            if early is not None and early.started:
-                log.warning("The model's reply was cut off after a call had started: %s", e)
-                resp = await self._received_reply(early, LLMResponse(
-                    text="", tool_calls=[], raw_content=[], stop_reason="cut_off",
-                    backend=getattr(client, "backend", "unknown")))
+        except RuntimeError as e:
             # Local unavailable → fallback to cloud
-            elif isinstance(e, RuntimeError) and decision.tier == RouteTier.LOCAL_FAST:
+            if decision.tier == RouteTier.LOCAL_FAST and not (early and early.started):
                 print(f"⚠️  {e} — falling back to cloud.")
-                early = None     # its calls belong to the reply that failed
                 self.router.invalidate_local_cache()
                 decision = self.router.route(
                     self.world, careful=True, force_tier=RouteTier.CLOUD_FRONTIER,
@@ -1306,6 +1303,34 @@ class Agent:
             self.metrics.inc("stable_prompt_steps")
         record_usage_for_response(self.metrics, resp)
         return resp, decision.tier.value
+
+    async def _ask_model(self, client, system: str, messages: list[dict],  # noqa: ANN001
+                         abort, step: int,  # noqa: ANN001
+                         early: EarlyExecutor | None) -> tuple[LLMResponse, TokenGate | None]:
+        """The model's reply, whose calls ``early`` runs as they come. When it fails after a
+        call has started, the reply is what was handed over so far."""
+        gate = self._token_gate(step)
+        try:
+            return await self._call_model(client, system, messages, abort, gate, early), gate
+        except stop_ctl.StopRequested:
+            raise
+        except Exception as e:  # noqa: BLE001 - raised again unless it can be made good
+            if early is None:
+                raise
+            await early.cancel()     # first, so that nothing starts from here on
+            if early.started:
+                log.warning("The model's reply was cut off after a call had started: %s", e)
+                return await self._received_reply(early, LLMResponse(
+                    text="", tool_calls=[], raw_content=[], stop_reason="cut_off",
+                    backend=getattr(client, "backend", "unknown"))), gate
+            if not early.forget():
+                raise
+            log.warning("The model's reply failed before a call had started; asking again: %s", e)
+        # The client neither retries nor fails over once it has handed something over, even a
+        # call that never starts early. Nothing ran, so ask again in a way that lets it.
+        self._check_stop()
+        gate = self._token_gate(step)
+        return await self._call_model(client, system, messages, abort, gate), gate
 
     async def _call_model(self, client, system: str, messages: list[dict],  # noqa: ANN001
                           abort, gate: TokenGate | None,  # noqa: ANN001
@@ -1390,6 +1415,9 @@ class Agent:
             return await self._run_async_inner(
                 goal, run_id=run_id, reset_stop=reset_stop, history=history)
         finally:
+            if self._early is not None:     # nothing may act for a run that is over
+                self._early.abandon()
+                self._early = None
             # Crash-safe browser cleanup (in cdp mode this only disconnects).
             from ..effectors import browser as browser_fx
             browser_fx.close_session()
@@ -1541,10 +1569,6 @@ class Agent:
                 self.say(final)
                 self.metrics.end_run("stopped")
                 break
-            except BaseException:     # the run ends here, or is being cancelled
-                if early is not None:
-                    early.abandon()
-                raise
             step_ms = (time.time() - step_start) * 1000
             self.metrics.record_step(route_tier, step_ms)
             self.metrics.warn_if_slow("step_latency_ms", step_ms)
@@ -1592,8 +1616,8 @@ class Agent:
                         ran_early = {} if early is None else await early.finish(resp.tool_calls)
                     outcome = await self._finish_call(call, ran_early.get(call["id"]),
                                                       cut_off=cut_off, step=step, rid=rid)
-                    if call["id"] in ran_early:     # should the id come again: it is done
-                        ran_early[call["id"]] = outcome
+                    if call["id"] in ran_early:     # an id that ran never runs again
+                        ran_early[call["id"]] = CallOutcome(REPEATED_ID, error=True)
                 except stop_ctl.StopRequested:
                     final = "Stopped by user."
                     self.world.mark_stopped()

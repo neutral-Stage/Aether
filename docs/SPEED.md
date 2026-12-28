@@ -152,7 +152,8 @@ model gets the same results either way.
 **When the connection breaks in the middle of a reply.** If an action had already
 started, the request is not sent again, to any model, so nothing is done twice. The
 agent goes on with the next step and tells the model what ran and what did not. If
-nothing had started, it works as before.
+nothing had started, it works as before. A reply that was cut off reports no token
+usage, so it does not count toward the cost cap (`cost_cap_usd`).
 
 In the audit log and the step list, the first actions of a reply can now come before
 the model's decision or text, because those are recorded when the reply is complete.

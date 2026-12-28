@@ -23,6 +23,10 @@ log = logging.getLogger(__name__)
 # handed over one by one before the batch_actions call itself.
 NEVER_EARLY = frozenset({"finish", "ask_user", "make_tool", BATCH_TOOL})
 
+# What a call has as its outcome from the moment it begins until it ends.
+_BEGAN = CallOutcome("ERROR: this began, but how it ended is not known. Look at the current "
+                     "state before you do it again.", error=True)
+
 
 @dataclass
 class _HandedOver:
@@ -52,7 +56,7 @@ class EarlyExecutor:
         self._closed = False
         self._started = False
         self._worker: asyncio.Task[None] | None = None
-        self._error: Exception | None = None
+        self._error: BaseException | None = None
         # The reply ends with what was handed over: the loop must run nothing more of it.
         self.cut_off = False
 
@@ -103,9 +107,12 @@ class EarlyExecutor:
             try:
                 go_on = await (self._run_call(call) if item is None
                                else self._run_item(call, item))
-            except Exception as e:  # noqa: BLE001 - raised by finish(), where the loop expects it
+            except BaseException as e:  # raised by finish(), where the loop expects it
+                self._closed = True
                 self._error = e
-                go_on = False
+                if not isinstance(e, (Exception, asyncio.CancelledError)):
+                    raise
+                return
             if not go_on:
                 self._closed = True
 
@@ -114,6 +121,7 @@ class EarlyExecutor:
         if call.name in NEVER_EARLY:
             return False
         self._started = True
+        call.outcome = _BEGAN
         call.outcome = await self._execute(call.name, copy.deepcopy(call.input),
                                            step=self._step, rid=self._rid)
         return not call.outcome.failed
@@ -122,9 +130,10 @@ class EarlyExecutor:
         if item["tool"] not in BATCHABLE_TOOLS or len(batch.batch_items) == MAX_BATCH:
             return False
         self._started = True
+        batch.batch_items.append((item, _BEGAN))
         outcome = await self._execute(item["tool"], copy.deepcopy(item.get("args", {})),
                                       step=self._step, rid=self._rid, in_batch=True)
-        batch.batch_items.append((item, outcome))
+        batch.batch_items[-1] = (item, outcome)
         return not outcome.failed
 
     @property
@@ -133,13 +142,20 @@ class EarlyExecutor:
         return self._started
 
     async def cancel(self) -> None:
-        """Start nothing more, and wait for the call that is running."""
+        """Start nothing more, and wait for the call that is running. What that call raises
+        is left to ``finish``; cancelling the wait cancels the call."""
         self._closed = True
-        if self._worker is not None:
-            await self._worker
+        if self._worker is None:
+            return
+        try:
+            await asyncio.wait({self._worker})
+        except asyncio.CancelledError:
+            self._worker.cancel()
+            await asyncio.wait({self._worker})
+            raise
 
     def abandon(self) -> None:
-        """The run itself is being torn down: also cancel the call that is running."""
+        """The run is over: start nothing more, and cancel a call that is still running."""
         self._closed = True
         if self._worker is not None:
             self._worker.cancel()
@@ -163,6 +179,13 @@ class EarlyExecutor:
         return out
 
     # ---- a reply that did not end as it began ----------------------------------------
+
+    def forget(self) -> bool:
+        """The reply failed and, now that this is closed, nothing of it can start: drop what
+        was handed over. True when there was something."""
+        there_was = bool(self._handed_over)
+        self._handed_over.clear()
+        return there_was
 
     def matches(self, tool_calls: list[dict]) -> bool:
         """Whether the finished reply begins with exactly what was handed over."""

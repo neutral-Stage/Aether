@@ -16,7 +16,8 @@ from aether.core.batch_stream import BatchItems
 from aether.core.early import EarlyExecutor
 from aether.core.llm import INVALID_ARGS_KEY, LLMResponse
 from aether.core.metrics import MetricsCollector
-from aether.core.orchestrator import CUT_OFF_NOTE, NOT_RUN, Agent, CallOutcome
+from aether.core.orchestrator import (CUT_OFF_NOTE, NOT_RUN, REPEATED_ID, Agent,
+                                      CallOutcome)
 from aether.core.router import RouteDecision, RouteTier
 
 from .test_bench_speed import load_script
@@ -148,6 +149,14 @@ def make_agent(minimal_config, monkeypatch, mac):  # noqa: ANN001, ANN201
 def drive(agent: Agent, client: StreamingClient) -> str:
     agent.router.pick_client = lambda decision: client
     return asyncio.run(agent.run_async("do it", run_id="t"))
+
+
+def ending(agent: Agent, client: StreamingClient) -> str:
+    """How the run ended: its final text, or the error that ended it."""
+    try:
+        return drive(agent, client)
+    except (Exception, asyncio.CancelledError) as e:  # noqa: BLE001
+        return repr(e)
 
 
 def counted() -> int:
@@ -451,7 +460,7 @@ def test_stream_failure_after_a_whole_batch_says_what_did_not_run(make_agent, ma
 def test_stream_failure_before_anything_started_behaves_as_today(make_agent, mac, early) -> None:
     agent = make_agent(early_actions=early)
     with pytest.raises(OSError, match="connection lost"):
-        drive(agent, StreamingClient(Reply(DONE, fail=OSError("connection lost"))))
+        drive(agent, StreamingClient(Reply(fail=OSError("connection lost"))))
 
     tiers = iter([RouteTier.LOCAL_FAST] + [RouteTier.CLOUD_FRONTIER] * 5)
     agent.router.route = lambda *a, **kw: RouteDecision(tier=next(tiers), reason="test")
@@ -529,6 +538,123 @@ def test_error_raised_by_an_early_call_ends_the_run_as_today(make_agent, mac) ->
     assert mac.ran == []
 
 
+@pytest.mark.parametrize("early", [True, False])
+def test_call_that_ends_cancelled_ends_the_run_and_is_never_asked_again(
+        make_agent, mac, early) -> None:
+    """The confirmation is cancelled although the run is not."""
+    agent = make_agent(early_actions=early)
+    agent.policy.config.careful = True
+    asked: list[str] = []
+
+    async def confirm(text: str) -> bool:
+        asked.append(text)
+        if len(asked) == 1:
+            raise asyncio.CancelledError
+        return True
+    agent.confirm_async = confirm
+    client = StreamingClient(Reply(click(1), click(2), after={0: quiet, 1: quiet}))
+    assert (ending(agent, client), len(asked), mac.ran) == ("CancelledError()", 1, [])
+
+
+def test_call_that_began_and_has_no_result_is_not_reported_as_not_run() -> None:
+    """The second guard, should an error ever get lost."""
+    async def scenario(hand_over: Callable[[EarlyExecutor], None]) -> CallOutcome | None:
+        async def execute(name, args, **kw):  # noqa: ANN001, ANN003, ANN202
+            raise asyncio.CancelledError
+        early = EarlyExecutor(execute, loop=asyncio.get_running_loop(), step=1, rid="r")
+        hand_over(early)
+        await asyncio.sleep(0.01)
+        try:
+            await early.cancel()
+        except asyncio.CancelledError:
+            return None
+        early._error = None  # noqa: SLF001
+        return (await early.finish([{"id": "a"}])).get("a")
+    call = {"id": "a", "name": "click", "input": {}}
+    outcome = asyncio.run(scenario(lambda early: early.on_tool_call(call)))
+    assert outcome is not None and outcome.error and "began" in outcome.content
+    outcome = asyncio.run(scenario(lambda early: early.on_batch_item("a", 0, item(1))))
+    assert outcome is not None
+    assert [(i, o.error) for i, o in outcome.batch_items] == [(item(1), True)]
+
+
+# ---- the end of the run -----------------------------------------------------------------------
+
+@pytest.mark.parametrize("where", ["decision record", "bookkeeping after the calls"])
+def test_nothing_starts_once_the_run_has_ended_with_an_error(make_agent, mac, where) -> None:
+    """On a loop that lives on, as the sidecar's does."""
+    mac.hold[1] = threading.Event()
+    agent = make_agent()
+
+    def broken(*args, **kw) -> None:  # noqa: ANN002, ANN003
+        raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+    if where == "decision record":
+        agent.audit.record = lambda event, **kw: broken() if event == "decision" else None
+    else:
+        agent._verification_screenshot = broken  # noqa: SLF001
+        threading.Timer(0.3, mac.hold[1].set).start()
+    after = {0: mac.wait_for(1)}
+    agent.router.pick_client = lambda d: StreamingClient(
+        Reply(click(1), click(2), click(3), after=after))
+
+    async def scenario() -> tuple[list, list]:
+        with pytest.raises(UnicodeEncodeError):
+            await agent.run_async("do it", run_id="t")
+        at_the_end = list(mac.ran)
+        mac.hold[1].set()
+        await asyncio.sleep(0.2)
+        return at_the_end, list(mac.ran)
+    at_the_end, later = asyncio.run(scenario())
+    assert at_the_end == later == ([1] if where == "decision record" else [1, 2, 3])
+
+
+# ---- a failed reply of which nothing could start ----------------------------------------------
+
+def test_failure_after_only_finish_was_handed_over_asks_once_more_without_callbacks(
+        make_agent, mac) -> None:
+    client = StreamingClient(Reply(DONE, after={0: quiet}, fail=OSError("lost")),
+                             Reply(click(1), DONE))
+    assert ending(make_agent(), client) == "ok"
+    assert [c[0] is None and c[1] is None for c in client.callbacks] == [False, True]
+    assert client.requests[0] == client.requests[1]
+    assert mac.ran == [1] and counted() == 0
+
+
+def test_the_cloud_is_asked_when_the_second_try_fails_too(make_agent, mac) -> None:
+    agent = make_agent()
+    tiers = iter([RouteTier.LOCAL_FAST] + [RouteTier.CLOUD_FRONTIER] * 9)
+    agent.router.route = lambda *a, **kw: RouteDecision(tier=next(tiers), reason="test")
+    client = StreamingClient(Reply(DONE, fail=RuntimeError("lost")),
+                             Reply(fail=RuntimeError("lost again")), Reply(click(1), DONE))
+    asked: list[RouteTier] = []
+    route = agent.router.route
+    agent.router.route = lambda *a, **kw: (d := route(), asked.append(d.tier))[0]
+    assert ending(agent, client) == "ok"
+    assert asked == [RouteTier.LOCAL_FAST, RouteTier.CLOUD_FRONTIER]
+    assert len(client.requests) == 3 and mac.ran == [1]
+
+
+def test_failure_with_nothing_handed_over_is_not_asked_again_here(make_agent, mac) -> None:
+    client = StreamingClient(Reply(fail=OSError("lost")))     # the client's own retries are over
+    with pytest.raises(OSError, match="lost"):
+        drive(make_agent(), client)
+    assert len(client.requests) == 1
+
+
+def test_error_of_a_started_call_does_not_send_the_request_again(make_agent, mac) -> None:
+    agent = make_agent()
+    agent.router.route = lambda *a, **kw: RouteDecision(tier=RouteTier.LOCAL_FAST, reason="test")
+    agent.policy.config.careful = True
+
+    async def confirm(text: str) -> bool:
+        raise RuntimeError("confirm hook")
+    agent.confirm_async = confirm
+    client = StreamingClient(Reply(click(1), after={0: quiet}, fail=RuntimeError("lost")))
+    with pytest.raises(RuntimeError, match="confirm hook"):
+        drive(agent, client)
+    assert len(client.requests) == 1
+
+
 # ---- a reply that ends other than it began ----------------------------------------------------
 
 def _final(*calls: tuple[str, str, dict]) -> list[dict]:
@@ -565,6 +691,22 @@ def test_a_call_id_that_ran_does_not_run_again(make_agent, mac, call) -> None:
     client = StreamingClient(Reply(call, after={0: mac.wait_for(*ran)}, final=final))
     drive(make_agent(), client)
     assert mac.ran == ran
+    first, second = client.results()
+    assert "did " in first and second == REPEATED_ID
+
+
+def test_a_second_call_under_an_id_that_ran_says_it_did_not_run(make_agent, mac) -> None:
+    results = {}
+    for early in (False, True):
+        mac.ran.clear()
+        client = StreamingClient(Reply(
+            click(1), after={0: mac.wait_for(1) if early else quiet},
+            final=_final(("t1_0", *click(1)), ("t1_0", *click(2)), ("t1_2", *click(3)))))
+        drive(make_agent(early_actions=early), client)
+        results[early] = client.results()
+        assert mac.ran == ([1, 3] if early else [1, 2, 3])
+    assert results[True][0] == results[False][0] == "did click 1"
+    assert results[True][1:] == [REPEATED_ID, "did click 3"]
 
 
 def test_a_batch_id_that_began_early_is_finished_once(make_agent, mac) -> None:
@@ -611,7 +753,8 @@ def test_stop_during_stream_starts_nothing_more(make_agent, mac, lifted) -> None
     assert agent.world.status == "stopped" and counted() == 1
 
 
-def test_cancelling_the_run_starts_nothing_more(make_agent, mac) -> None:
+@pytest.mark.parametrize("writing", [0.2, 0])     # cancelled while the reply streams, or after
+def test_cancelling_the_run_starts_nothing_more(make_agent, mac, writing) -> None:
     agent = make_agent()
     asked: list[str] = []
     cancelled: list[str] = []
@@ -626,13 +769,14 @@ def test_cancelling_the_run_starts_nothing_more(make_agent, mac) -> None:
         return True
     agent.confirm_async = confirm
     agent.policy.config.careful = True
-    client = StreamingClient(Reply(click(1), click(2), after={1: lambda: time.sleep(0.2)}))
+    client = StreamingClient(Reply(click(1), click(2), after={1: lambda: time.sleep(writing)}))
     agent.router.pick_client = lambda decision: client
 
     async def scenario() -> None:
         run = asyncio.ensure_future(agent.run_async("do it", run_id="t"))
         while not asked:
             await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
         run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run
