@@ -101,6 +101,13 @@ final class CompanionTests: XCTestCase {
         return try XCTUnwrap(CompanionEvent(json: json))
     }
 
+    /// A model that has had its first event, the snapshot that every stream begins with.
+    private func startedModel() throws -> CompanionModel {
+        var model = CompanionModel(rest: rest)
+        model.apply(try event(0, "idle"), now: 0)
+        return model
+    }
+
     private func parse(_ text: String) throws -> CompanionEvent? {
         let obj = try JSONSerialization.jsonObject(with: Data(text.utf8))
         return CompanionEvent(json: try XCTUnwrap(obj as? [String: Any]))
@@ -179,6 +186,68 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(model.display.state, .working)
     }
 
+    /// The snapshot after a reconnect may tell of something that was over long ago.
+    func testSnapshotOfSomethingOverIsNotShown() throws {
+        let atRest = CompanionDisplay(state: .idle, label: "", tip: rest, atRest: true, would: false)
+        for state in ["done", "error", "idle"] {
+            // The first event since the app started.
+            var fresh = CompanionModel(rest: rest)
+            fresh.apply(try event(7, state, label: "Old", at: save, would: true), now: 1)
+            XCTAssertEqual(fresh.display, atRest, state)
+
+            // After a reconnect, also when something was going on before.
+            var model = try startedModel()
+            model.apply(try event(1, "working", label: "Before", at: save), now: 1)
+            model.streamReconnected()
+            model.apply(try event(9, state, label: "Old", at: save, would: true), now: 2)
+            XCTAssertEqual(model.display, atRest, state)
+
+            // It counts as the first event all the same: the next one shows as always.
+            model.apply(try event(9, "working", label: "Again", at: save), now: 3)
+            XCTAssertEqual(model.display, atRest, state)
+            model.apply(try event(10, "done", label: "New", at: save), now: 3)
+            XCTAssertEqual(model.display.state, .done, state)
+            XCTAssertEqual(model.display.tip, save, state)
+        }
+    }
+
+    func testSnapshotOfSomethingGoingOnIsShown() throws {
+        for state in ["working", "waiting", "paused", "thinking"] {
+            var model = try startedModel()
+            model.streamReconnected()
+            model.apply(try event(3, state, label: "Now", at: save), now: 1)
+            XCTAssertEqual(model.display.state.rawValue, state)
+            XCTAssertEqual(model.display.label, "Now", state)
+            XCTAssertEqual(model.display.tip, save, state)
+            XCTAssertFalse(model.display.atRest, state)
+        }
+    }
+
+    func testLostStreamShowsIdleAtRest() throws {
+        let atRest = CompanionDisplay(state: .idle, label: "", tip: rest, atRest: true, would: false)
+        for state in ["working", "waiting", "done", "error"] {
+            var model = try startedModel()
+            model.apply(try event(5, state, label: "Last", at: save, would: true), now: 1)
+            XCTAssertEqual(model.display.tip, save, state)
+            model.streamLost()
+            XCTAssertEqual(model.display, atRest, state)
+            model.tick(now: 100)
+            XCTAssertEqual(model.display, atRest, state)
+            // The new stream may count from the start again.
+            model.streamReconnected()
+            XCTAssertEqual(model.display, atRest, state)
+            model.apply(try event(1, "working", label: "New", at: save), now: 101)
+            XCTAssertEqual(model.display.label, "New", state)
+            XCTAssertEqual(model.display.tip, save, state)
+        }
+
+        // Whether the app listens has nothing to do with the stream.
+        var model = try startedModel()
+        model.setListening(true, now: 1)
+        model.streamLost()
+        XCTAssertEqual(model.display.state, .listening)
+    }
+
     // MARK: - What shows
 
     func testPriorityWaitingBeatsListening() throws {
@@ -218,7 +287,7 @@ final class CompanionTests: XCTestCase {
 
     func testErrorAndDoneExpireAfterFourSeconds() throws {
         for state in ["error", "done"] {
-            var model = CompanionModel(rest: rest)
+            var model = try startedModel()
             model.apply(try event(1, state, label: "Over", would: true), now: 10)
             model.tick(now: 13.9)
             XCTAssertEqual(model.display.state.rawValue, state)
@@ -229,14 +298,14 @@ final class CompanionTests: XCTestCase {
         }
         // Nothing else runs out, and what follows a "done" is not cut short by it.
         for state in ["thinking", "working", "waiting", "paused"] {
-            var model = CompanionModel(rest: rest)
+            var model = try startedModel()
             model.apply(try event(1, "done"), now: 10)
             model.apply(try event(2, state), now: 11)
             model.tick(now: 1000)
             XCTAssertEqual(model.display.state.rawValue, state)
         }
         // While it listens an error still shows, and then gives way.
-        var model = CompanionModel(rest: rest)
+        var model = try startedModel()
         model.setListening(true, now: 0)
         model.apply(try event(1, "error"), now: 10)
         XCTAssertEqual(model.display.state, .error)

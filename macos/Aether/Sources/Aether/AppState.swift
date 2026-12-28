@@ -689,7 +689,7 @@ final class AppState: ObservableObject {
                 }
             case .runRequest:
                 break  // proactive auto-run is handled by the persistent /events stream
-            case .companion, .modeChanged, .eventsStreamOpened:
+            case .companion, .modeChanged, .eventsStreamOpened, .eventsStreamClosed:
                 break  // only on the /events stream
             case .question(let requestId, let question, let options):
                 if self.pendingQuestionId != requestId {

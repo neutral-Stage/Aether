@@ -37,6 +37,8 @@ enum SidecarEvent {
     case modeChanged(AgentMode, source: String)
     /// A new /events stream is open. Comes before any event of that stream.
     case eventsStreamOpened
+    /// The /events stream that was open has ended. Comes once for each `eventsStreamOpened`.
+    case eventsStreamClosed
 
     /// The result in a run's last event, when Live started that run.
     static func liveTaskResult(_ obj: [String: Any]) -> String? {
@@ -1252,7 +1254,8 @@ final class OrchestratorClient: ObservableObject {
     /// Persistent subscribe-only stream for proactive/global events (Phase 11).
     /// Reconnects after drops (e.g. a sidecar restart). Delivers run_request,
     /// say, and fleet events that fire outside any /run, and the companion and
-    /// mode events. Each stream it opens starts with `eventsStreamOpened`.
+    /// mode events. Each stream it opens starts with `eventsStreamOpened` and
+    /// ends with `eventsStreamClosed`, however it ends.
     func subscribeEvents(onEvent: @escaping (SidecarEvent) -> Void) async {
         let url = AetherConfig.sidecarBaseURL.appendingPathComponent("events")
         var waiting = WaitingRequests()
@@ -1268,6 +1271,7 @@ final class OrchestratorClient: ObservableObject {
                     continue
                 }
                 onEvent(.eventsStreamOpened)
+                defer { onEvent(.eventsStreamClosed) }
                 for try await line in bytes.lines {
                     try Task.checkCancellation()
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)

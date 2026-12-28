@@ -63,6 +63,7 @@ struct CompanionModel {
     private var place: CGPoint?
     private var listening = false
 
+    /// Nil until the first event of a stream, which is a snapshot: what was so before it opened.
     private var lastSeq: Int?
     // What the feed said last.
     private var state = CompanionState.idle
@@ -78,11 +79,17 @@ struct CompanionModel {
         self.rest = rest
     }
 
-    /// Takes the events of the feed. One that is not newer than the last is dropped.
+    /// Takes the events of the feed. One that is not newer than the last is dropped. When the
+    /// first of a stream tells of something that is over, that may be long ago: it does not show.
     mutating func apply(_ event: CompanionEvent, now: TimeInterval) {
         if let lastSeq, event.seq <= lastSeq { return }
         tick(now: now)
+        let isSnapshot = lastSeq == nil
         lastSeq = event.seq
+        if isSnapshot, [.done, .error, .idle].contains(event.state) {
+            forgetFeed()
+            return
+        }
         state = event.state
         label = event.label
         would = event.would
@@ -106,6 +113,23 @@ struct CompanionModel {
     /// A new /events stream: its events count from the start again.
     mutating func streamReconnected() {
         lastSeq = nil
+    }
+
+    /// The /events stream ended. Until there is a new one nobody knows what Aether does, so
+    /// nothing of what it did last stays on the screen.
+    mutating func streamLost() {
+        lastSeq = nil
+        forgetFeed()
+    }
+
+    /// Idle, at the rest point.
+    private mutating func forgetFeed() {
+        state = .idle
+        label = ""
+        would = false
+        place = nil
+        idleAt = nil
+        returnAt = nil
     }
 
     /// Call it regularly: some of what shows runs out.
