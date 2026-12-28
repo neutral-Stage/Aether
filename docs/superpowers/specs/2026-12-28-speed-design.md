@@ -89,7 +89,7 @@ of this.
 ## Constraints
 
 - No Swift toolchain in the build session; Swift is checked only by macOS CI.
-  This piece changes no Swift.
+  This piece makes one small Swift change (see "Calls made after review", 12).
 - No real Mac and no real model here. Real timings come from the user's Mac.
   The offline benchmark uses a fake streaming model and fake tools.
 - The work lands on `claude/serene-clarke-5id9wr`, which has an open pull
@@ -147,9 +147,10 @@ Rules:
   winding down, the commands in the table do not match: keystrokes must not
   interleave with the agent's.
 - **Source.** `source` is `"run"` (push to talk, wake word, anything through
-  `/run`) or `"live"` (Live's open microphone). With `"live"`, three kinds are
+  `/run`) or `"live"` (Live's open microphone). With `"live"`, some kinds are
   not instant, because a stray voice could trigger them: `click` in any form,
-  "press return" / "press enter", and `type`. They go to the brain as today.
+  "press return" / "press enter", "press space", `type`, and a letter or digit
+  key unless cmd is held. They go to the brain as today.
 - "type" is instant only for short plain text that does not read like a task:
   no leading article ("a", "an", "the", "my"), none of the words `and then to
   for with into about`, no comma or question mark, unless the text is quoted.
@@ -191,7 +192,7 @@ one) and the label goes out as a `hud` event, which the app already shows.
 clients. The existing fast intents keep their result text, so "open Safari"
 and "what app is this" are spoken as today. The "On it." acknowledgement is a
 sidecar `say` event from the agent, so skipping the agent already removes it.
-No Swift change is needed.
+One small Swift change is needed (see "Calls made after review", 12).
 
 **Live.** `LiveSession` tries the instant runner (`LiveDeps.instant`, source
 `"live"`) on a turn's text after the stop and end checks and before asking the
@@ -342,7 +343,7 @@ user, and are open to change:
 3. In Live, "click", "press return" and "type" are not instant.
 4. Send chords join the refused list.
 5. The new action commands are silent (an empty result and a HUD line, with
-   no Swift change); the existing fast intents are spoken as today.
+   one small Swift change, see 12); the existing fast intents are spoken as today.
 6. Settle pauses move from the tool handlers to the agent loop.
 7. A batch now runs its well-formed leading items (at most 5) and reports the
    rest, where it used to run nothing.
@@ -352,3 +353,27 @@ user, and are open to change:
 10. Part 3 shrank to `open_app`: the other pauses protect verification.
 11. Acting while the model writes is built last and stays on by default; its
     gain depends on the provider.
+
+These were decided while building, or in the reviews of the build:
+
+12. One small Swift change was made: the app keeps the label of a silent command
+    on the HUD, and drops the placeholder reply in the chat.
+13. In Live, "press space", a letter or digit on its own, and ctrl or option
+    with a letter or digit are not instant either. A letter or digit needs cmd.
+    Ctrl+M and ctrl+J stay refused even with cmd. Table commands that use ctrl,
+    such as "next tab", are not affected.
+14. A command of several steps that fails part way returns a partial result that
+    says how far it got. The model never tries it again.
+15. In Live, notes about commands done without the brain go along with the next
+    reply request and with tool outputs.
+16. When a reply fails after something was handed over but nothing had started,
+    the model is asked once more, without the callbacks.
+17. A call id that repeats within one reply is not run again.
+18. A one-step request with a spoken or written answer, sent as the first
+    message, creates a session, as any first message does. A silent command, or
+    one that was stopped, creates none.
+19. A command with a question mark ("undo?") is not instant.
+20. When a run ends in an error, it first waits for a tool that is already
+    running, so its result is recorded. Nothing else starts.
+21. The audit log gets one record per instant command with what was said and
+    where it came from.

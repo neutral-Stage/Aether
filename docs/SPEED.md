@@ -68,6 +68,8 @@ Safari, Chrome, Edge, Brave, Firefox or Arc.
 - **The whole sentence has to be the command.** "Please", "can you", "Hey
   Aether" and "thanks" are fine around it. "Scroll down and click the first
   link" goes to the model.
+- **No question marks.** "Undo?" goes to the model. (The one-step requests, such as
+  "what app is this?", are fine with one.)
 - **Short only.** A command can be up to 60 characters. For "type", the text can
   be up to 80.
 - **The first table is for voice.** Those commands act on the app in front.
@@ -85,10 +87,14 @@ Safari, Chrome, Edge, Brave, Firefox or Arc.
 - **Some chords are never instant:** ⌘Q, ⌘W, ⌘Return and ⌘Enter (with or
   without more modifiers), ⌘⇧D, ⌘⌥Esc, and Delete or Backspace with any
   modifier. They go to the model, where the usual policy decides.
+- **In the chat history.** A one-step request sent as the first message starts a
+  conversation, like any other first message. A silent command starts none, but
+  it is added to the conversation it was sent in.
 - **No model key needed.** An instant command uses no model, so it works even
   when no key is set up. Everything else still needs one, or a local model.
 - **Same safety.** An instant command uses the same tools, policy check, audit
-  log and STOP as a task. If the policy would ask you first (careful mode, for
+  log and STOP as a task. The audit log also gets what you said, as an
+  `instant_command` record. If the policy would ask you first (careful mode, for
   example), or the tool fails, the request goes to the model as usual. If a
   later page of "scroll down 3 pages" fails, the command ends there and the HUD
   says how far it got.
@@ -101,9 +107,13 @@ refer to it later. The sidecar sends the app the label of what was done, but the
 app does not show it in Live yet.
 
 - **Refused in Live.** Live's microphone is open, so a stray voice must not act:
-  "click" in any form, "press return", "press enter", "press space", "type", a
-  single letter or digit without ⌘, ⌃ or ⌥, and ⌃M and ⌃J. These go to Live's
-  brain, and so do the one-step requests and questions like "what app is this".
+  "click" in any form, "press return", "press enter", "press space", "type", and
+  any letter or digit unless ⌘ is held. So "press command T" works, but "press T",
+  "press control C" and "press option X" do not, because in a terminal or a text
+  field those can end a job or delete text. ⌃M and ⌃J, which a terminal reads as
+  Return, stay refused with ⌘ too. All of these go to Live's brain, and so do the
+  one-step requests and questions like "what app is this". Commands from the table
+  that use ⌃, such as "next tab", still work.
 - **Your words come first for other things.** An answer to a waiting
   confirmation or question, "stop" and "goodbye" are never taken as a command.
 - **Stopping one.** A spoken "stop" is handled once the running command has ended
