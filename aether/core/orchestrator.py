@@ -107,6 +107,10 @@ _SECRET_ASK_RE = re.compile(
     r"seed\s+phrase|recovery\s+(?:phrase|key)|private\s+key|api\s+key)\b", re.I)
 
 
+REPLAN_NOTE = ("The last action did not produce the expected result. "
+               "Re-plan and try a different approach.")
+
+
 def clean_history(history: list[dict] | None, max_turns: int = 20) -> list[dict]:
     """Earlier conversation turns as strictly alternating user/assistant text
     ending with an assistant turn (so the new goal follows as a user turn)."""
@@ -940,7 +944,13 @@ class Agent:
         return bool(getattr(self.world, "untrusted_seen", False))
 
     def _system_prompt(self, goal: str) -> str:
-        parts = [BASE_SYSTEM_PROMPT]
+        """Everything in one text, as it is when the prompt is rebuilt at every step."""
+        return "\n\n".join([BASE_SYSTEM_PROMPT, *self._app_parts(goal),
+                            *self._user_parts(goal), *self._world_parts()])
+
+    def _app_parts(self, goal: str) -> list[str]:
+        """How to work the front app, which can change between steps."""
+        parts = []
         if self.cfg.knowledge_enabled:
             pack = knowledge.prompt_slice(
                 self.world.frontmost_app,
@@ -963,6 +973,11 @@ class Agent:
         operator = self._operator_line()
         if operator:
             parts.append(operator)
+        return parts
+
+    def _user_parts(self, goal: str) -> list[str]:
+        """What depends only on the goal and the user."""
+        parts = []
         # Redact these two like the knowledge pack above: store_task_trace()
         # writes screen-derived step text into the same stores, so a secret
         # scraped off the screen can round-trip back into the system prompt.
@@ -979,6 +994,11 @@ class Agent:
             sk = self.skills.prompt_slice(goal)
             if sk:
                 parts.append(self.policy.redact_text(sk))
+        return parts
+
+    def _world_parts(self) -> list[str]:
+        """The fleet and the screen, as they are now."""
+        parts = []
         try:
             from ..fleet.manager import SessionManager
             fleet = SessionManager.get().summary_line()
@@ -997,7 +1017,25 @@ class Agent:
             )
             self.world.note_untrusted(bg_ctx, "background")
             parts.append(self.policy.prepare_context_for_model(ctx))
-        return "\n\n".join(parts)
+        return parts
+
+    def _step_notes(self, *, correction: str | None = None, budget_note: str | None = None,
+                    replan_note: str | None = None,
+                    vision_context: str | None = None) -> list[str]:
+        """What this one step adds."""
+        parts = []
+        if budget_note:
+            parts.append(budget_note)
+        if correction:
+            parts.append(f"SELF-CORRECTION: {correction}")
+        if replan_note:
+            parts.append(replan_note)
+        if vision_context:
+            # VLM/OCR text goes straight into the prompt and is never dispatched,
+            # so it bypasses the record_observation choke point entirely.
+            self.world.note_untrusted(vision_context, "vision")
+            parts.append(f"Vision/OCR context:\n{self.policy.redact_text(vision_context)}")
+        return parts
 
     def _operator_line(self) -> str:
         """Which channel to drive the frontmost app through (effectors/operators.py)."""
@@ -1100,23 +1138,11 @@ class Agent:
         print(f"⟳ router: {loop_label} ({decision.reason})")
         self._hud_update(step=f"Step {step}: {loop_label}…")
 
-        system = self._system_prompt(goal)
-        if budget_note:
-            system += f"\n\n{budget_note}"
-        if correction:
-            system += f"\n\nSELF-CORRECTION: {correction}"
-        if self.world.needs_replan:
-            system += (
-                "\n\nThe last action did not produce the expected result. "
-                "Re-plan and try a different approach."
-            )
-
-        vision_ctx = await self._maybe_vision_context(decision)
-        if vision_ctx:
-            # VLM/OCR text goes straight into `system` and is never dispatched,
-            # so it bypasses the record_observation choke point entirely.
-            self.world.note_untrusted(vision_ctx, "vision")
-            system += f"\n\nVision/OCR context:\n{self.policy.redact_text(vision_ctx)}"
+        vision_context = await self._maybe_vision_context(decision)
+        system = "\n\n".join([self._system_prompt(goal), *self._step_notes(
+            correction=correction, budget_note=budget_note,
+            replan_note=REPLAN_NOTE if self.world.needs_replan else None,
+            vision_context=vision_context)])
 
         self._check_stop()
         client = self.router.pick_client(decision)
