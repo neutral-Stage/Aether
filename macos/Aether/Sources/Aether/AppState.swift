@@ -100,6 +100,9 @@ final class AppState: ObservableObject {
     let commandBar = CommandBarPanel()
     let confirmation = ConfirmationPanel()
     let questionPanel = QuestionPanel()
+    /// The app's own question after "do it for me". Apart from `questionPanel`, which is the
+    /// agent's, so that neither closes the other.
+    private let handoffPanel = QuestionPanel()
     let overlay = OverlayController()
     private let companion = CompanionController()
     /// What the companion shows. Its rest point is set before it is first drawn.
@@ -443,14 +446,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Change the mode, for `source`: menu, typed, voice or auto. A failure shows in the HUD.
-    func setMode(_ mode: AgentMode, source: String) {
-        Task { await changeMode(mode, source: source) }
-    }
-
-    /// As `setMode`, to wait for. Returns why it was not changed, nil when it was.
+    /// Change the mode, for `source`: menu, typed, voice or auto. Returns why it was not changed,
+    /// which also shows in the HUD, or nil when it was.
     @discardableResult
-    func changeMode(_ new: AgentMode, source: String) async -> String? {
+    func setMode(_ new: AgentMode, source: String) async -> String? {
         modeRequests += 1
         let request = modeRequests
         do {
@@ -487,7 +486,7 @@ final class AppState: ObservableObject {
     private func runModeCommand(_ new: AgentMode, origin: GoalOrigin,
                                 observer: ((SidecarEvent) -> Void)? = nil) {
         Task {
-            let problem = await changeMode(new, source: origin.modeSource)
+            let problem = await setMode(new, source: origin.modeSource)
             let answer = problem ?? new.announcement
             if problem == nil {
                 observer?(.done(result: answer, world: nil))
@@ -510,23 +509,28 @@ final class AppState: ObservableObject {
         AgentMode.allCases.first { $0.acts && $0.label == answer }
     }
 
+    /// Not over a confirmation or a question of the agent, which would be hidden behind it.
+    nonisolated static func handoffMayAsk(confirmId: String?, questionId: String?) -> Bool {
+        confirmId == nil && questionId == nil
+    }
+
     private func askToSwitchModes(for goal: String) {
+        guard Self.handoffMayAsk(confirmId: pendingConfirmId, questionId: pendingQuestionId) else {
+            showStatus("Not done. Answer the open question first, then ask again.")
+            return
+        }
         let question = "Switch modes to let Aether do it?"
-        // The guide is over: what is said now is not for it.
-        activeGuideId = nil
-        overlay.clear()
-        world.status = "idle"
         showStatus(question)
-        questionPanel.show(question: question,
-                           options: AgentMode.allCases.filter(\.acts).map(\.label),
-                           choicesOnly: true) { [weak self] answer in
+        handoffPanel.show(question: question,
+                          options: AgentMode.allCases.filter(\.acts).map(\.label),
+                          choicesOnly: true) { [weak self] answer in
             guard let self else { return }
             self.showStatus("")
             guard let chosen = Self.handoffChoice(answer) else { return }
             let stopsBefore = self.stops
             Task {
                 // The user clicked, which may set any mode.
-                guard await self.changeMode(chosen, source: "menu") == nil,
+                guard await self.setMode(chosen, source: "menu") == nil,
                       self.stops == stopsBefore else { return }
                 guard !self.client.isRunning else {
                     self.showStatus("Not done, something else is running.")
@@ -644,14 +648,21 @@ final class AppState: ObservableObject {
         return command
     }
 
+    /// The request was not said to what has come up since, and must not answer it. A mode command
+    /// answers nothing.
+    nonisolated static func mayRunWithoutLive(_ command: String, somethingOpen: Bool) -> Bool {
+        !somethingOpen || ModeCommand.parse(command) != nil
+    }
+
     /// Live did not come on: run what "Hey Aether" was asked for as if there was no Live.
     private func runWithoutLive(wasReady: Bool = false, endReason: String? = nil) {
         let command = Self.commandWithoutLive(source: liveRequest.source, text: liveRequest.text,
                                               wasReady: wasReady, endReason: endReason)
         liveRequest = ("menu", nil)
         guard let command else { return }
-        // It was not said to what has come up since, and must not answer it.
-        guard pendingConfirmId == nil, pendingQuestionId == nil, activeGuideId == nil else {
+        let somethingOpen = pendingConfirmId != nil || pendingQuestionId != nil
+            || activeGuideId != nil
+        guard Self.mayRunWithoutLive(command, somethingOpen: somethingOpen) else {
             showStatus("Not done, please ask again: \(command)")
             return
         }
@@ -1002,6 +1013,12 @@ final class AppState: ObservableObject {
                 markSpeculationDone(id: id)
             }
         case let .runRequest(goal, _, guideId):
+            if let guideId, guideId == activeGuideId {
+                // The guide handed over: it is done, and what is said from now on is not for it.
+                activeGuideId = nil
+                overlay.clear()
+                world.status = "idle"
+            }
             guard !client.isRunning else { return }
             if Self.handoffNeedsPrompt(mode: mode, guideId: guideId) {
                 askToSwitchModes(for: goal)
@@ -1201,6 +1218,7 @@ final class AppState: ObservableObject {
         pendingConfirmId = nil
         questionPanel.hide()
         pendingQuestionId = nil
+        handoffPanel.hide()
         lastRunEnded = Date()
         overlay.clear()
         talkGeneration += 1

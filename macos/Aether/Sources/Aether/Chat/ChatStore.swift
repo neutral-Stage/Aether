@@ -75,29 +75,38 @@ final class ChatStore: ObservableObject {
 
     func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !transcript.isWorking else { return }
+        guard !text.isEmpty else { return }
+        if transcript.isWorking {
+            // All it takes during a task is a mode command, which can also stop the task.
+            guard ModeCommand.parse(text) != nil, let app else { return }
+            draft = ""
+            app.submitGoal(text, origin: .typed) { [weak self] event in
+                self?.transcript.noteAnswer(event)
+            }
+            return
+        }
         draft = ""
-        submit(text)
+        submit(text, origin: .typed)
     }
 
     func retry(_ message: ChatMessage) {
         guard !message.goal.isEmpty, !transcript.isWorking else { return }
-        submit(message.goal)
+        submit(message.goal, origin: message.origin)
     }
 
     func stop() {
         app?.handleStop()
     }
 
-    private func submit(_ text: String) {
+    private func submit(_ text: String, origin: GoalOrigin) {
         guard let app else { return }
         if GuideIntent.isGuideRequest(text) {
             transcript.note("Showing you how on screen, one step at a time…")
-            app.submitGoal(text, origin: .typed)
+            app.submitGoal(text, origin: origin)
             return
         }
-        transcript.send(text)
-        app.submitGoal(text, chatSession: selected, origin: .typed) { [weak self] event in
+        transcript.send(text, origin: origin)
+        app.submitGoal(text, chatSession: selected, origin: origin) { [weak self] event in
             guard let self else { return }
             if case .session(let sid) = event, self.selected == nil {
                 self.selected = sid

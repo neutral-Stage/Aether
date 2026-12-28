@@ -443,6 +443,22 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertNil(AppState.handoffChoice(""))
     }
 
+    func testHandoffWaitsForNoOpenQuestion() {
+        XCTAssertTrue(AppState.handoffMayAsk(confirmId: nil, questionId: nil))
+        XCTAssertFalse(AppState.handoffMayAsk(confirmId: "c1", questionId: nil))
+        XCTAssertFalse(AppState.handoffMayAsk(confirmId: nil, questionId: "q1"))
+        XCTAssertFalse(AppState.handoffMayAsk(confirmId: "c1", questionId: "q1"))
+    }
+
+    /// Live did not start, and something has come up since "Hey Aether, …".
+    func testOnlyAModeCommandGoesPastWhatIsOpen() {
+        XCTAssertTrue(AppState.mayRunWithoutLive("open my Downloads", somethingOpen: false))
+        XCTAssertFalse(AppState.mayRunWithoutLive("open my Downloads", somethingOpen: true))
+        XCTAssertFalse(AppState.mayRunWithoutLive("yes", somethingOpen: true))
+        XCTAssertTrue(AppState.mayRunWithoutLive("guide mode", somethingOpen: true))
+        XCTAssertTrue(AppState.mayRunWithoutLive("guide mode", somethingOpen: false))
+    }
+
     func testCompanionListeningTable() {
         func listening(ptt: Bool = false, talk: Bool = false, recording: Bool = false,
                        live: LiveState = .off) -> Bool {
@@ -481,6 +497,68 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertFalse(AetherConfig.companionVisible)
         AetherConfig.companionVisible = true
         XCTAssertTrue(AetherConfig.companionVisible)
+    }
+}
+
+/// Where a chat message came from, and what a mode command leaves in the chat.
+final class ChatModeTests: XCTestCase {
+    /// Retry sends a goal with the origin of its message, which only the chat field makes typed.
+    func testOnlyAMessageSentFromTheChatIsTyped() {
+        var t = ChatTranscript()
+        t.send("drive mode", origin: .typed)
+        XCTAssertEqual(t.messages[1].goal, "drive mode")
+        XCTAssertEqual(t.messages[1].origin, .typed)
+
+        // A stored conversation may be that of a trigger or of something said.
+        t.load(turns: [["goal": "drive mode", "result": "No network", "status": "error"]])
+        XCTAssertEqual(t.messages.count, 2)
+        XCTAssertEqual(t.messages[1].goal, "drive mode")
+        XCTAssertEqual(t.messages[1].status, .failed)
+        XCTAssertEqual(t.messages[1].origin, .auto)
+
+        // A retry of it that fails too does not become typed.
+        t.send(t.messages[1].goal, origin: t.messages[1].origin)
+        t.apply(.error("No network"))
+        XCTAssertEqual(t.messages[3].status, .failed)
+        XCTAssertEqual(t.messages[3].origin, .auto)
+    }
+
+    func testModeCommandIsAnsweredInTheChat() {
+        var t = ChatTranscript()
+        t.send("guide mode", origin: .typed)
+        t.apply(.done(result: AgentMode.guide.announcement, world: nil))
+        XCTAssertEqual(t.messages.count, 2)
+        XCTAssertEqual(t.messages[0].text, "guide mode")
+        XCTAssertEqual(t.messages[1].text, AgentMode.guide.announcement)
+        XCTAssertEqual(t.messages[1].status, .done)
+        XCTAssertFalse(t.isWorking)
+
+        let refusal = "Use the menu to switch to Drive. I can't do that by voice."
+        t.send("drive mode", origin: .auto)
+        t.apply(.error(refusal))
+        XCTAssertEqual(t.messages[3].text, refusal)
+        XCTAssertEqual(t.messages[3].status, .failed)
+        XCTAssertFalse(t.isWorking)
+    }
+
+    /// Typed while a task runs: the answer is a note, and the task's reply goes on.
+    func testModeCommandDuringATaskIsANote() {
+        var t = ChatTranscript()
+        t.send("open my downloads", origin: .typed)
+        t.noteAnswer(.done(result: "Guide mode.", world: nil))
+        XCTAssertTrue(t.isWorking)
+        XCTAssertEqual(t.messages.count, 3)
+        XCTAssertEqual(t.messages[2].role, .note)
+        XCTAssertEqual(t.messages[2].text, "Guide mode.")
+        t.noteAnswer(.error("No network"))
+        XCTAssertEqual(t.messages[3].text, "No network")
+        t.noteAnswer(.ping)
+        XCTAssertEqual(t.messages.count, 4)
+
+        t.apply(.stopped)
+        XCTAssertEqual(t.messages[1].status, .stopped)
+        XCTAssertEqual(t.messages[1].text, "Stopped.")
+        XCTAssertFalse(t.isWorking)
     }
 }
 
