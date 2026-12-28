@@ -104,6 +104,16 @@ class CallOutcome:
         return self.error or self.content.startswith(("ERROR", "User declined", "Blocked"))
 
 
+@dataclass
+class WouldStep:
+    """One thing that a dry run would have done."""
+
+    step: int               # the step of the run
+    tool: str
+    description: str
+    would_ask: bool         # it would have asked the user first
+
+
 # UI tools whose effect is not visible in the accessibility tree (or that
 # operate via Apple Events on background apps and report their own exit status).
 _NO_SCREEN_CHECK = frozenset({
@@ -129,6 +139,13 @@ DRY_RESULT = "DRY RUN: would {desc}. Nothing was done."
 DRY_WOULD_ASK = " It would ask you first."
 GUIDE_RESULT = ("Guide mode: nothing was done. Point at it with point_at and tell the user "
                 "what to do.")
+# What the model is told about its mode at every step (Agent._request). The acting modes add
+# nothing.
+DRY_NOTE = ("Mode: Dry-run. Nothing you do is carried out. Plan as if each step worked, then "
+            "finish with the steps.")
+GUIDE_NOTE = ("Mode: Guide. You may not act. Answer, point with point_at, or start a guide with "
+              "start_guide.")
+_MODE_NOTES = {"dry_run": DRY_NOTE, "guide": GUIDE_NOTE}
 REPEATED_ID = ("This did not run: its call id repeats that of an earlier call in the same reply. "
                "Make the call again if it is still needed.")
 REPLAN_NOTE = ("The last action did not produce the expected result. "
@@ -216,6 +233,8 @@ class Agent:
         self.cfg = config
         # Read once, so that a run keeps the mode it started with (core/mode.py).
         self.mode: str = mode_ctl.normalize(config.get("agent", "mode", default="drive"))
+        # What the latest run would have done, in order (Dry-run only).
+        self.would_steps: list[WouldStep] = []
         self.confirm_async: Callable[[str], Awaitable[bool]] | None = None
         # Outgoing messages: (description, draft fields) -> (approved, the user's edits).
         self.confirm_draft_async: Callable[[str, list[dict]],
@@ -432,19 +451,45 @@ class Agent:
     def _mode_gate(self, name: str, spec: ToolSpec, args: dict, desc: str, *,
                    step: int, rid: str) -> CallOutcome | None:
         """What an acting call gives in Dry-run and Guide, where it does not happen; None when
-        the call may go on. Asks nothing and leaves the grants alone."""
+        the call may go on. Asks nothing and leaves the grants alone. In Dry-run it notes the call:
+        nothing else keeps it."""
         if not self._held_back(name, spec, args):
             return None
         if self.mode == "dry_run":
             focus = self._focus_for(name, args)
-            would_ask = (self.policy.requires_confirm(spec, args, focus)
-                         or self.policy.is_rule_of_two_risk(
-                             spec, args, self._context_is_untrusted(), focus))
+            would_ask = bool(name == "make_tool"     # asks by itself, always (_make_tool)
+                             or self.policy.requires_confirm(spec, args, focus)
+                             or self.policy.is_rule_of_two_risk(
+                                 spec, args, self._context_is_untrusted(), focus))
+            self.would_steps.append(WouldStep(step, name, desc, would_ask))
+            self.audit.record("would_action", run_id=rid, tool=name, summary=desc,
+                              extra={"would_ask": would_ask})
+            self._emit({"type": "would_action", "step": step, "tool": name,
+                        "description": desc, "would_ask": would_ask})
             text = DRY_RESULT.format(desc=desc) + (DRY_WOULD_ASK if would_ask else "")
         else:
             text = GUIDE_RESULT
         print(f"   ↳ {text}")
         return CallOutcome(text)
+
+    def _dry_run_result(self, answer: str) -> str:
+        """The answer of a dry run, then what it would have done, from the notes of the gate."""
+        if self.would_steps:
+            # Each on one line: a line break in a command must not look like another step.
+            would = "\n".join(["Aether would:", *(
+                f"{n}. {' '.join(s.description.splitlines())}"
+                f"{' (would ask first)' if s.would_ask else ''}"
+                for n, s in enumerate(self.would_steps, 1))])
+        else:
+            would = "Aether would do nothing."
+        return f"{answer.rstrip()}\n\n{would}" if answer.strip() else would
+
+    def _step_limit(self) -> int:
+        """How many model calls this run may make. A dry run ends sooner."""
+        if self.mode != "dry_run":
+            return self.cfg.max_steps
+        return min(self.cfg.max_steps,
+                   int(self.cfg.get("agent", "dry_run_max_steps", default=12)))
 
     async def _execute_call(self, name: str, args: dict, *, step: int, rid: str,
                             in_batch: bool = False) -> CallOutcome:
@@ -1024,7 +1069,7 @@ class Agent:
 
     def _budget_note(self, step: int, cost: float, cap: float) -> str | None:
         """Tell the model when a run is three quarters through its steps or money."""
-        max_steps = self.cfg.max_steps
+        max_steps = self._step_limit()
         parts = []
         if max_steps >= 4 and step >= int(max_steps * 0.75):
             parts.append(f"this is step {step} of at most {max_steps}")
@@ -1126,7 +1171,8 @@ class Agent:
     async def _request(self, goal: str, messages: list[dict], decision, *,  # noqa: ANN001
                        correction: str | None, budget_note: str | None) -> tuple[str, list[dict]]:
         """The system prompt and the messages to send for this step."""
-        notes = {"correction": correction, "budget_note": budget_note,
+        notes = {"mode_note": _MODE_NOTES.get(self.mode), "correction": correction,
+                 "budget_note": budget_note,
                  "replan_note": REPLAN_NOTE if self.world.needs_replan else None}
         if self._stable_system is None:
             # Before the screenshot is read, which can take seconds: the world as of this step.
@@ -1209,11 +1255,13 @@ class Agent:
             parts.append(self.policy.prepare_context_for_model(ctx))
         return parts
 
-    def _step_notes(self, *, correction: str | None = None, budget_note: str | None = None,
-                    replan_note: str | None = None,
+    def _step_notes(self, *, mode_note: str | None = None, correction: str | None = None,
+                    budget_note: str | None = None, replan_note: str | None = None,
                     vision_context: str | None = None) -> list[str]:
         """What this one step adds."""
         parts = []
+        if mode_note:
+            parts.append(mode_note)
         if budget_note:
             parts.append(budget_note)
         if correction:
@@ -1510,6 +1558,7 @@ class Agent:
         # these a focus surface (and a granted confirmation) leaked into the
         # next goal — neither reset nor seed was called anywhere before now.
         self._ro2_grants.clear()
+        self.would_steps = []
         self.redacted_count = 0
         self._tool_repairs.clear()
         self.focus.reset()
@@ -1582,8 +1631,11 @@ class Agent:
         task_success = False
         pending_correction: str | None = None
         nudged = False
+        dry_run = self.mode == "dry_run"
+        step_limit = self._step_limit()
+        last_text = ""
 
-        for step in range(1, self.cfg.max_steps + 1):
+        for step in range(1, step_limit + 1):
             step_start = time.time()
             if self._stopped():
                 final = "Stopped by user."
@@ -1620,6 +1672,8 @@ class Agent:
                          f"${cap:.2f}). Raise agent.cost_cap_usd to allow longer tasks.")
                 self.world.mark_idle()
                 self._hud_update(status="idle", step=final)
+                if dry_run:
+                    final = self._dry_run_result(final)
                 await self.say_async(final)
                 break
             collapse_tool_results(
@@ -1655,8 +1709,9 @@ class Agent:
 
             if resp.text:
                 print(f"💭 {resp.text}")
+                last_text = resp.text
 
-            if not resp.tool_calls and not nudged and step < self.cfg.max_steps \
+            if not resp.tool_calls and not nudged and step < step_limit \
                     and promises_action(resp.text):
                 nudged = True
                 self.metrics.inc("say_do_nudges")
@@ -1665,7 +1720,8 @@ class Agent:
                 continue
 
             if not resp.tool_calls:
-                final = resp.text or "Done."
+                final = self._dry_run_result(resp.text or "") if dry_run \
+                    else resp.text or "Done."
                 self.world.mark_idle()
                 self._hud_update(status="idle", step="Done")
                 await self.say_async(final)
@@ -1745,24 +1801,32 @@ class Agent:
                 pending_correction = correction_note
 
             if done:
+                if dry_run:
+                    final = self._dry_run_result(final)
                 self.world.mark_idle()
                 self._hud_update(status="idle", step="Done")
                 await self.say_async(final)
                 break
         else:
-            final = (f"Reached the step limit ({self.cfg.max_steps} steps) before finishing. "
-                     "Stopping for safety.")
+            if dry_run:     # the plan so far is what was asked for
+                final = self._dry_run_result(last_text)
+                task_success = True
+            else:
+                final = (f"Reached the step limit ({step_limit} steps) before finishing. "
+                         "Stopping for safety.")
             self.world.mark_idle()
-            self._hud_update(status="idle", step=final)
+            self._hud_update(status="idle", step="Done" if dry_run else final)
             await self.say_async(final)
 
+        # A run that did not act has done nothing worth repeating: nothing is learned from it.
+        learns = task_success and mode_ctl.acts(self.mode)
         # Long-term memory: store successful traces
         # Runs that read untrusted content write nothing back into memory,
         # skills or recipes: those texts reach future prompts (audit residual 7).
         learn_ok = not bool(getattr(self.world, "untrusted_seen", False))
-        if self.memory and task_success and learn_ok and self.world.task_trace():
+        if self.memory and learns and learn_ok and self.world.task_trace():
             self.memory.store_task_trace(goal, self.world.task_trace(), success=True)
-        if self.skills and task_success and learn_ok:
+        if self.skills and learns and learn_ok:
             trace = self.world.tool_trace()
             if trace:
                 skill_id = self.skills.distill_from_trace(goal, trace)
@@ -1771,7 +1835,7 @@ class Agent:
 
         # Pack write-back: distill this run into an app-specific learned recipe
         # (Phase 10). Gated by knowledge.learn (default on when knowledge enabled).
-        if task_success and self.cfg.knowledge_enabled and self.cfg.get(
+        if learns and self.cfg.knowledge_enabled and self.cfg.get(
             "knowledge", "learn", default=True,
         ):
             self._record_pack_learning(goal)
