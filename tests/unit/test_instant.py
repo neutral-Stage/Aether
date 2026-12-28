@@ -218,9 +218,34 @@ def test_type_text(text, expected):
     "type see you now", "type hello please", "type thank you",
     'type "a" and "b"', 'type "hello" in the box', 'type ""', 'type "   "',
     'type "' + "y" * 81 + '"', "type hello\x1b", "type", "please type",
+    # a second command in the same breath (a pause becomes a full stop)
+    "Type hello. Press enter.", "Type hello. Click send.", "type hello press return",
+    "Type hello. Send it.", "type hello! bye", "type hello; bye", "type note: bye",
+    "type hello hit return", "type hello click ok", "type press", "type hello Enter",
+    "type hello return.", "type hello send", "type hello send it",
+    # words that point at something rather than dictate it
+    "type his name", "type her address", "type its title", "type some text",
+    "type something", "type everything",
 ])
 def test_type_that_reads_like_a_task_does_not_match(text):
     assert one(text) is None
+
+
+@pytest.mark.parametrize("text", [
+    "Type hello. Press enter.", "type hello press return", "type see you at 5 p.m. ok",
+])
+def test_quoted_text_stays_literal(text):
+    inner = text[5:]
+    assert typed(f'type "{inner}"') == inner
+
+
+def test_words_that_only_contain_a_command_word_still_type():
+    assert typed("type depression hits sender") == "depression hits sender"
+
+
+def test_final_punctuation_is_dropped_from_unquoted_text():
+    # speech-to-text ends an utterance with a full stop that was not dictated
+    assert typed("type 5 p.m.") == "5 p.m"
 
 
 def test_typed_text_never_carries_a_newline():
@@ -264,6 +289,23 @@ def test_hyphenated_refused_or_broken_chord_does_not_match(text):
     assert one(text) is None
 
 
+@pytest.mark.parametrize("text", [
+    "Press 1.", "Press X.", "press shift x", "press shift 4",
+    "press control m", "press ctrl-j", "press control shift m", "press command control j",
+])
+def test_keys_that_type_are_not_instant_in_live(text):
+    assert one(text, source="live") is None
+    assert one(text, source="run") is not None
+
+
+@pytest.mark.parametrize("text", [
+    "press command t", "press control c", "press option e", "press command shift 4",
+    "press escape", "press tab", "press shift tab", "press up",
+])
+def test_chords_and_named_keys_stay_instant_in_live(text):
+    assert one(text, source="live") == one(text, source="run") is not None
+
+
 def test_unknown_source_is_treated_as_live():
     assert one("click", source="wake") is None
     assert one("type hello", source="") is None
@@ -298,6 +340,12 @@ def test_repeat_window_edges():
     assert one("a little more") is None
 
 
+def test_repeating_a_large_scroll_is_capped():
+    last = LastScroll("down", 500, at=0.0)
+    assert one("again", last=last, now=1.0)[0][0][1]["amount"] == 50
+    assert one("a little more", last=last, now=1.0)[0][0][1]["amount"] == 25
+
+
 # ── labels and argument names ───────────────────────────────────────────
 
 
@@ -324,7 +372,12 @@ def test_kind_and_label(text, kind, label):
 def test_every_key_is_one_the_keyboard_accepts(word):
     (_, args), = one(f"press {word}")[0]
     kbd.keycode_for(args["key"])
-    kbd._modifier_flags(one(f"press cmd ctrl option shift {'t'}")[0][0][1]["modifiers"])
+
+
+def test_every_modifier_is_one_the_keyboard_accepts():
+    (_, args), = one("press cmd ctrl option shift t")[0]
+    assert args["modifiers"] == ["cmd", "ctrl", "option", "shift"]
+    assert kbd._modifier_flags(args["modifiers"])
 
 
 def test_results_do_not_share_argument_dicts():

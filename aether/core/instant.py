@@ -117,9 +117,14 @@ _QUOTED_RE = re.compile(r'"(?P<straight>[^"“”]*)"|“(?P<curly>[^"“”]*)�
 # Unquoted text with any of these reads like a task ("type a reply to Anna",
 # "type me an email", "type hello in the search box"), not like dictation.
 _TASKY_RE = re.compile(
-    r"^(?:a|an|the|my|your|our|their|me|it|this|that|what|in|out|up)\b|"
+    r"^(?:a|an|the|my|your|our|their|his|her|its|me|it|this|that|what|"
+    r"some|something|everything|in|out|up)\b|"
     r"\b(?:and|then|to|for|with|into|about)\b|\b(?:in|on) (?:the|my|this|that)\b|"
     r'[,?"“”]', re.I)
+# A second command said in the same breath: a pause becomes a full stop ("type
+# hello. Press enter."), or the words simply follow ("type hello send it").
+_SECOND_COMMAND_RE = re.compile(
+    r"[.!;:]\s|\b(?:press|hit|click)\b|\b(?:enter|return|send|send it)$", re.I)
 
 
 def chord_refused(key: str, modifiers: list[str]) -> bool:
@@ -145,21 +150,20 @@ def match(text: str, *, source: str = "run", front_bundle: str | None = None,
     """The command ``text`` is, or None to leave it to the model.
 
     ``source`` is "run" for a deliberate request; anything else is treated as
-    "live" (an open microphone), where clicks, return, space and typing are
-    refused.
+    "live" (an open microphone), where clicks, typing and keys that send,
+    activate or type are refused.
     """
     if front_bundle == AETHER_BUNDLE:
         return None
     live = source != "run"
-    spoken = _LEAD_RE.sub("", " ".join(str(text or "").split()))
-    command = normalize(spoken)
+    utterance = " ".join(str(text or "").split())
+    spoken = _LEAD_RE.sub("", utterance)
 
-    if command[:5].lower() == "type ":
-        return None if live else _type(spoken, command)
-    command = normalize(_TAIL_COMMA_RE.sub("", spoken)).rstrip(" ,.!?")
-    if len(" ".join(str(text or "").split())) > MAX_COMMAND_CHARS:
+    if spoken[:5].lower() == "type ":
+        return None if live else _type(spoken, normalize(spoken))
+    if len(utterance) > MAX_COMMAND_CHARS:
         return None
-    command = command.lower()
+    command = normalize(_TAIL_COMMA_RE.sub("", spoken)).rstrip(" ,.!?").lower()
 
     if command in _CLICKS:
         if live:
@@ -184,13 +188,23 @@ def _press(m: re.Match, live: bool) -> Instant | None:
     key = _SPOKEN_KEYS.get(m["key"], m["key"])
     spoken = {_MODIFIERS[word] for word in _MODIFIER_RE.findall(m["mods"])}
     modifiers = tuple(mod for mod in _MODIFIER_ORDER if mod in spoken)
-    # In live, return and space with any modifier: several apps send on ctrl or
-    # shift+return, and space presses a focused button.
-    if chord_refused(key, list(modifiers)) or (live and key in ("return", "space")):
+    if chord_refused(key, list(modifiers)) or (live and _refused_in_live(key, modifiers)):
         return None
     symbols = "".join(symbol for mod, symbol in _SYMBOLS.items() if mod in modifiers)
     name = key.upper() if len(key) == 1 else key.capitalize()
     return _key(key, modifiers, f"Pressed {symbols}{name}")
+
+
+def _refused_in_live(key: str, modifiers: tuple[str, ...]) -> bool:
+    """What a stray voice must not press: keys that send, activate or type."""
+    # Several apps send on ctrl or shift+return; space presses a focused button.
+    if key in ("return", "space"):
+        return True
+    # A terminal reads ctrl+m and ctrl+j as return and newline.
+    if "ctrl" in modifiers and key in ("m", "j"):
+        return True
+    # A letter or digit types itself unless cmd, ctrl or option is held.
+    return len(key) == 1 and not {"cmd", "ctrl", "option"}.intersection(modifiers)
 
 
 def _scroll(command: str, last: LastScroll | None, now: float) -> Instant | None:
@@ -199,7 +213,9 @@ def _scroll(command: str, last: LastScroll | None, now: float) -> Instant | None
         if last is None or not 0.0 <= now - last.at <= REPEAT_WINDOW_S:
             return None
         direction = last.direction
-        amount = last.amount if command == "again" else max(1, last.amount // 2)
+        amount = min(last.amount, _MAX_LINES)
+        if command != "again":
+            amount = max(1, amount // 2)
     elif m := _PAGE_RE.fullmatch(command):
         direction, amount = m["direction"], _PAGE_LINES
     elif m := _SCROLL_RE.fullmatch(command):
@@ -237,8 +253,11 @@ def _type(spoken: str, command: str) -> Instant | None:
     else:
         # A dropped tail ("type see you now") would silently change the text.
         whole = spoken.rstrip(".!?").strip()
+        # normalize() drops final punctuation: speech-to-text adds a full stop
+        # nobody dictated, at the cost of "type 5 p.m." typing "5 p.m".
         text = m["text"]
-        if command != whole or "?" in spoken or _TASKY_RE.search(text):
+        if (command != whole or "?" in spoken or _TASKY_RE.search(text)
+                or _SECOND_COMMAND_RE.search(text)):
             return None
     if not text.strip() or len(text) > MAX_TYPE_CHARS or not text.isprintable():
         return None
