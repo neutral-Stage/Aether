@@ -160,6 +160,8 @@ BASE_SYSTEM_PROMPT = load_system_prompt()
 class Agent:
     # The latest STOP when the run began (stop_ctl.generation()); None before the first run.
     _stop_generation: int | None = None
+    # When this run began, until its first tool is dispatched (first_action_ms).
+    _first_action_from: float | None = None
 
     def __init__(
         self,
@@ -357,6 +359,13 @@ class Agent:
         self._check_stop()
         return self.registry.dispatch(name, args, self.ctx)
 
+    def _mark_first_action(self) -> None:
+        """Record how long this run took to act. Only its first dispatch counts."""
+        if self._first_action_from is not None:
+            self.metrics.observe("first_action_ms",
+                                 (time.perf_counter() - self._first_action_from) * 1000)
+            self._first_action_from = None
+
     async def _execute_call(self, name: str, args: dict, *, step: int, rid: str,
                             in_batch: bool = False) -> CallOutcome:
         """Validate, gate, dispatch and verify ONE tool call.
@@ -510,6 +519,7 @@ class Agent:
         self._emit({"type": "tool_call", "step": step, "tool": name, "description": desc})
         tool_start = time.time()
         self.ctx.pending_images = []
+        self._mark_first_action()
         if name.startswith("my_") and self.toolsmith.enabled:
             observation = await self._run_my_tool(name, args, step=step, rid=rid)
         else:
@@ -824,6 +834,7 @@ class Agent:
             print(f"⚡ fast route: {desc}")
             self._hud_update(step=desc, last_action=desc)
             self.world.record_tool_call(intent.tool, intent.args)
+            self._mark_first_action()
             try:
                 observation = await asyncio.to_thread(self._dispatch, intent.tool, intent.args)
             except stop_ctl.StopRequested:
@@ -1112,18 +1123,7 @@ class Agent:
         abort = stop_ctl.abort_event()
         gate = self._token_gate(step)
         try:
-            resp = await self._await_or_stop(
-                asyncio.to_thread(
-                    step_with_tokens,
-                    client,
-                    system,
-                    messages,
-                    self._schemas(),
-                    abort_event=abort,
-                    on_token=gate,
-                ),
-                abort,
-            )
+            resp = await self._call_model(client, system, messages, abort, gate)
         except stop_ctl.StopRequested:
             raise
         except RuntimeError as e:
@@ -1136,18 +1136,7 @@ class Agent:
                 )
                 client = self.router.pick_client(decision)
                 gate = self._token_gate(step)
-                resp = await self._await_or_stop(
-                    asyncio.to_thread(
-                        step_with_tokens,
-                        client,
-                        system,
-                        messages,
-                        self._schemas(),
-                        abort_event=abort,
-                        on_token=gate,
-                    ),
-                    abort,
-                )
+                resp = await self._call_model(client, system, messages, abort, gate)
             else:
                 raise
         self._check_stop()     # its flag may be gone again
@@ -1157,6 +1146,37 @@ class Agent:
                 self._emit({"type": "token_end", "step": step})
         record_usage_for_response(self.metrics, resp)
         return resp, decision.tier.value
+
+    async def _call_model(self, client, system: str, messages: list[dict],  # noqa: ANN001
+                          abort, gate: TokenGate | None):  # noqa: ANN001
+        """One model call, timed. With nobody listening for tokens, only the total is
+        known: measuring must not turn streaming on."""
+        first_token: list[float] = []
+
+        def on_token(chunk: str) -> None:
+            if chunk and not first_token:
+                first_token.append(time.perf_counter())
+            gate(chunk)
+
+        started = time.perf_counter()
+        resp = await self._await_or_stop(
+            asyncio.to_thread(
+                step_with_tokens,
+                client,
+                system,
+                messages,
+                self._schemas(),
+                abort_event=abort,
+                on_token=None if gate is None else on_token,
+            ),
+            abort,
+        )
+        ended = time.perf_counter()
+        self.metrics.observe("model_total_ms", (ended - started) * 1000)
+        if gate is not None:     # no text at all: the first token came with the end
+            first = first_token[0] if first_token else ended
+            self.metrics.observe("model_first_token_ms", (first - started) * 1000)
+        return resp
 
     @staticmethod
     async def _await_or_stop(coro, abort_event):  # noqa: ANN001, ANN205
@@ -1213,6 +1233,7 @@ class Agent:
         self, goal: str, *, run_id: str | None = None, reset_stop: bool = True,
         history: list[dict] | None = None,
     ) -> str:
+        self._first_action_from = time.perf_counter()
         # Before the reset, so that a STOP in between still counts.
         self._stop_generation = stop_ctl.generation()
         # Under concurrent runs the sidecar passes reset_stop=False so a new run

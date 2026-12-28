@@ -498,7 +498,9 @@ async def _run_agent_task(
     stream_summary = percept_store.summary_for_context()
     # Per-run HUD so concurrent runs don't fight over one bound queue.
     hud = StreamingHUD()
+    init_started = time.perf_counter()
     agent = Agent(cfg, hud=hud)
+    MetricsCollector.get().observe("agent_init_ms", (time.perf_counter() - init_started) * 1000)
     if stream_summary:
         agent.world.set_screen_stream(stream_summary)
     patch_agent_for_sidecar(agent, hud, event_queue, loop, run_id=run_id)
@@ -891,6 +893,11 @@ async def dashboard(_auth: None = Depends(require_auth)) -> str:
     counter_rows = "".join(
         f"<tr><td>{_esc(k)}</td><td>{_esc(v)}</td></tr>" for k, v in sorted(counters.items())
     )
+    speed_rows = "".join(
+        f"<tr><td>{_esc(name)}</td><td>{_esc(row['count'])}</td>"
+        f"<td>{_esc(row['p50'])}</td><td>{_esc(row['p95'])}</td></tr>"
+        for name, row in snap["speed"].items()
+    )
     provider_costs = snap.get("provider_costs", {})
     total_cost = snap.get("total_cost_usd", 0.0)
     cost_rows = "".join(
@@ -925,6 +932,9 @@ th {{ background: #161b22; }}
 </style></head><body>
 <h1>Aether Observability</h1>
 <p class="meta">Local-only dashboard — 127.0.0.1 · refresh to update</p>
+<h2>Speed</h2>
+<p class="meta">Times in ms over the last 200 samples; counters show a count only. See docs/SPEED.md.</p>
+<table><tr><th>Name</th><th>Count</th><th>p50</th><th>p95</th></tr>{speed_rows}</table>
 <h2>Counters</h2><table><tr><th>Metric</th><th>Value</th></tr>{counter_rows}</table>
 <h2>Latency histograms (ms)</h2><table><tr><th>Name</th><th>Count</th><th>p50</th><th>p95</th></tr>{hist_rows}</table>
 <h2>Cost &amp; tokens (estimated)</h2>
