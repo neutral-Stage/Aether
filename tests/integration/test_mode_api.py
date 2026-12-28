@@ -142,9 +142,26 @@ def test_put_mode_refuses_voice_and_auto_for_acting_modes(
     mode.store("guide")
     resp = sidecar_client.put("/mode", json={"mode": new, "source": source})
     assert resp.status_code == 403
-    assert mode.refused(new) in resp.text
+    # The app reads the sentence from there (OrchestratorClient.errorMessage).
+    assert resp.json() == {"ok": False, "status_code": 403,
+                           "error": {"code": "http_403", "message": mode.refused(new)}}
     assert mode.current() == "guide"
     assert audit.records == [] and drain(queues[1]) == []
+
+
+@pytest.mark.parametrize("source", ["voice", "auto"])
+@pytest.mark.parametrize("now", mode.MODES)
+def test_the_mode_in_effect_is_never_refused(
+        sidecar_client, audit: FakeAudit, queues, stops: list[str], source: str,
+        now: str) -> None:  # noqa: ANN001
+    mode.store(now)
+    running()
+    resp = sidecar_client.put("/mode", json={"mode": now, "source": source})
+    assert resp.status_code == 200
+    assert resp.json() == {"mode": now, "changed": False, "allowed": True,
+                           "reply": mode.reply(now)}
+    assert mode.current() == now
+    assert audit.records == [] and drain(queues[1]) == [] and stops == []
 
 
 @pytest.mark.parametrize("body", [

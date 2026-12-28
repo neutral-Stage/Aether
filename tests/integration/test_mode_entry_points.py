@@ -84,8 +84,11 @@ def tools() -> Tools:
     return Tools()
 
 
-def message(resp) -> str:  # noqa: ANN001
-    return resp.json()["error"]["message"]
+def body_409(in_mode: str) -> dict:
+    """The whole body of a refusal. The app reads the sentence from there
+    (OrchestratorClient.errorMessage)."""
+    return {"ok": False, "status_code": 409,
+            "error": {"code": "http_409", "message": MODE_409.format(label=mode.LABELS[in_mode])}}
 
 
 # ---- instant commands ---------------------------------------------------------------------
@@ -224,7 +227,7 @@ def test_direct_skill_replay_is_409_in_dry_run(
     mode.store(in_mode)
     resp = sidecar_client.post(f"/skills/{skills.id}/replay", json={"via_orchestrator": False})
     assert resp.status_code == 409
-    assert message(resp) == MODE_409.format(label=mode.LABELS[in_mode])
+    assert resp.json() == body_409(in_mode)
     assert skills.opened == 0 and skills.asked == [] and tools.ran == []
 
 
@@ -252,8 +255,7 @@ def test_fleet_spawn_and_send_are_409_in_guide(fleet, in_mode) -> None:  # noqa:
     for path, body in (("/fleet/spawn", job), (f"/fleet/{sid}/send", {"text": "carry on"}),
                        ("/fleet/nope/send", {"text": "carry on"})):
         resp = c.post(path, json=body)
-        assert (resp.status_code, message(resp)) == (
-            409, MODE_409.format(label=mode.LABELS[in_mode]))
+        assert (resp.status_code, resp.json()) == (409, body_409(in_mode))
     assert len(SessionManager.get().list()) == 1
 
     # Looking and stopping work in every mode.

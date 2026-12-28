@@ -69,10 +69,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.local_only:
         cfg.raw.setdefault("agent", {})["local_only"] = True
     if args.mode:
-        cfg.raw.setdefault("agent", {})["mode"] = args.mode
+        mode_ctl.pin(cfg, args.mode)
     mode_ctl.set_default(mode_ctl.default_mode(cfg))
     if not args.mode:
-        cfg.raw.setdefault("agent", {})["mode"] = mode_ctl.current(cfg)
+        mode_ctl.pin(cfg, mode_ctl.current(cfg))
 
     if not cfg.has_cloud_llm() and not cfg.local_only:
         print("ERROR: No cloud LLM API key set. Copy .env.example to .env and add a provider key.")

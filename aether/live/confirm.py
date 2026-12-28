@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
+from ..core import mode
 from . import phrases
 from .approval import PendingConfirm, voice_ok
 
@@ -39,6 +40,13 @@ class Open:
 
     def __bool__(self) -> bool:
         return self.confirm is not None or self.question is not None
+
+
+def _is_command(words: str) -> bool:
+    """Whether the words are for Live itself, and so never the answer to a question. "Guide mode"
+    is one way to stop the task that asks."""
+    return (phrases.is_stop(words) or phrases.is_end(words)
+            or mode.parse_command(words) is not None)
 
 
 class ConfirmGate:
@@ -74,7 +82,7 @@ class ConfirmGate:
         if open_.confirm and (phrases.is_yes(text) or phrases.is_no(text)):
             return True, self._resolve(open_.confirm, approved=phrases.is_yes(text))
         words = text.strip()
-        if open_.question is None or not words or phrases.is_stop(words) or phrases.is_end(words):
+        if open_.question is None or not words or _is_command(words):
             return False, ""
         # When it is no longer waiting, the words are a turn like any other.
         return self._deps.resolve_question(open_.question, words), ""

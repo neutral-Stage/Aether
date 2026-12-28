@@ -48,6 +48,7 @@ POINTER_TOLERANCE_PT = 2.0
 
 BUSY_TEXT = ("ERROR: not done. You were using the Mac, and Background mode does not take the "
              "pointer from you.")
+TOO_SOON_TEXT = "ERROR: not done. Aether just acted; wait a second and try again."
 NO_APP_TEXT = "ERROR: not done. Background mode does not know which app this is for."
 LOCKED_TEXT = "ERROR: not done. Aether is busy with another action."
 NO_BORROWER_TEXT = "ERROR: not done. Background mode has no way to act here."
@@ -248,7 +249,7 @@ class Borrower:
                 finally:
                     HID_LOCK.release()
             if idle is None and not self.may_wait:
-                raise Busy()
+                raise Busy(TOO_SOON_TEXT)
             # An undecided answer comes within CHAIN_QUIET_SEC, so that is waited for.
             if idle is not None:
                 if self._clock() >= deadline:

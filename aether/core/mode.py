@@ -88,6 +88,18 @@ def current(config: "Config | None" = None) -> str:
         return "dry_run"
 
 
+def pin(config: "Config", mode: str) -> None:
+    """Make ``mode`` the one of the run that ``config`` is for, whatever is stored. A value of
+    ``agent.mode`` alone does not say that: config.yaml has one too, and it is only the default."""
+    config.raw.setdefault("agent", {})["mode"] = mode
+    config.run_mode = mode
+
+
+def of_run(config: "Config") -> str:
+    """The mode of a run with ``config``: the one that was set for it, else the one in effect."""
+    return current(config) if config.run_mode is None else normalize(config.run_mode)
+
+
 def store(mode: str) -> None:
     """Keep ``mode``. The file is replaced, so a reader never sees half of it."""
     if mode not in MODES:

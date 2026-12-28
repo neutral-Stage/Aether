@@ -62,7 +62,7 @@ async def change_mode(new: str, source: str) -> dict[str, Any]:
     if _hooks is None:
         raise RuntimeError("mode_api.configure was not called")
     old = mode.current()
-    if not mode.may_set(new, source):
+    if old != new and not mode.may_set(new, source):     # staying in a mode raises nothing
         return {"mode": old, "changed": False, "allowed": False, "reply": mode.refused(new)}
     answer = {"mode": new, "changed": old != new, "allowed": True, "reply": mode.reply(new)}
     if old == new:

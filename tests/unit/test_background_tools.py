@@ -835,7 +835,7 @@ def test_mcp_keeps_its_working_app_between_calls(bench, doors, monkeypatch) -> N
     assert typed[-1] == "hello in Notes"
     bench.mac.front = dict(SAFARI)
     assert not doors.mcp("click", {"app": "Safari", **POINT})[1]
-    assert doors.mcp(*hello) == (ex.BUSY_TEXT, True)    # too soon after the click to know
+    assert doors.mcp(*hello) == (ex.TOO_SOON_TEXT, True)    # to know about the user
     bench.mac.sleep(1)
     doors.mcp(*hello)
     assert typed[-1] == "hello in Safari"

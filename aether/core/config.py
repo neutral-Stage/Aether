@@ -30,6 +30,9 @@ class Config:
     openai_api_key: str | None = None
     api_keys: dict[str, str | None] = field(default_factory=dict)
 
+    # The mode of this run, set with ``mode.pin``. None: the one the user chose applies.
+    run_mode: str | None = None
+
     def get(self, *path: str, default: Any = None) -> Any:
         node: Any = self.raw
         for key in path:

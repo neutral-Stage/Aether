@@ -36,7 +36,7 @@ class Modes:
         if self.error:
             raise self.error
         old = self.now
-        if not mode.may_set(new, source):
+        if old != new and not mode.may_set(new, source):
             return {"mode": old, "changed": False, "allowed": False, "reply": mode.refused(new)}
         self.now = new
         if old != new and not mode.acts(new):
@@ -83,6 +83,20 @@ def test_the_mode_that_is_on_already() -> None:
         assert rig.calls("respond") == [
             (None, "Aether is already in Guide mode. Say so in one short sentence.")]
         assert details(rig) == ["Guide"]
+    run(scenario)
+
+
+@pytest.mark.parametrize("task", [False, True])
+def test_drive_mode_said_in_drive(task) -> None:
+    async def scenario(rig, s) -> None:
+        modes = Modes(rig, "drive")
+        if task:
+            await s.on_tool_call("do_task", {"goal": "open notes"})
+        await say(s, "drive mode")
+        assert rig.calls("respond") == [
+            (None, "Aether is already in Drive mode. Say so in one short sentence.")]
+        assert modes.now == "drive" and details(rig) == ["Drive"]
+        assert not any(h.done.done() for h in rig.handles)
     run(scenario)
 
 
@@ -138,15 +152,41 @@ def test_the_brains_keep_first_words_apart_from_typed_ones(monkeypatch) -> None:
     assert Turn("said").spoken and not Turn("said").typed
 
 
-def test_an_answer_wins_over_a_mode_command() -> None:
+@pytest.mark.parametrize("said, new", [("Guide mode.", "guide"), ("dry run mode", "dry_run")])
+@pytest.mark.parametrize("typed", [False, True])
+def test_a_mode_command_is_not_an_answer(said, new, typed) -> None:
+    """Saying it during a task is how the user stops the task. The sidecar's stop closes the
+    question (tests/integration/test_mode_commands.py)."""
+    async def scenario(rig, s) -> None:
+        modes = Modes(rig, "drive")
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        rig.question = ("q1", rig.handles[0].run_id)
+        await (s.input_text(said) if typed else say(s, said))
+        assert not rig.calls("resolve_question")
+        assert modes.asked == [(new, "typed" if typed else "voice")] and modes.now == new
+        assert rig.handles[0].done.result() == "Stopped."
+        assert f"now in {mode.LABELS[new]} mode" in rig.calls("respond")[0][1]
+    run(scenario)
+
+
+def test_drive_mode_said_to_a_question_is_refused_and_leaves_it_open() -> None:
+    async def scenario(rig, s) -> None:
+        modes = Modes(rig, "background")
+        s.run_ids.add("r1")
+        rig.question = ("q1", "r1")
+        await say(s, "drive mode")
+        assert not rig.calls("resolve_question") and rig.question == ("q1", "r1")
+        assert modes.asked == [("drive", "voice")] and modes.now == "background"
+        assert rig.calls("respond") == [(None, NOT_DRIVE)]
+        await say(s, "the blue one")     # which it still takes
+        assert rig.calls("resolve_question") == [("q1", "the blue one")]
+    run(scenario)
+
+
+def test_a_confirmation_is_not_answered_by_a_mode_command() -> None:
     async def scenario(rig, s) -> None:
         modes = Modes(rig, "drive")
         s.run_ids.add("r1")
-        rig.question = ("q1", "r1")
-        await say(s, "guide mode")
-        assert rig.calls("resolve_question") == [("q1", "guide mode")]
-        assert modes.asked == [] and not rig.calls("respond")
-        # A confirmation takes only a yes or a no.
         rig.confirm = PendingConfirm("c1", "r1", "Send it", {"impact": "write"},
                                      is_draft=False, is_grant=False)
         await s.confirm_prompt_done("c1")

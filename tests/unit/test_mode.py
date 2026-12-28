@@ -200,5 +200,5 @@ def test_the_command_line_sets_the_mode_of_the_run(
     if stored:
         mode.store(stored)
     assert app.main(["--text", "hi", "--local-only", "--no-preflight", *argv]) == 0
-    assert built[0].get("agent", "mode") == expected
+    assert built[0].get("agent", "mode") == built[0].run_mode == expected
     assert mode.current() == (stored or expected)      # the flag is not stored

@@ -580,7 +580,7 @@ async def _run_agent_task(
         cfg.raw.setdefault("agent", {})["narrate"] = True
     # Read once the run is registered: a switch from here on finds the run and stops it.
     run_mode = mode_ctl.current(cfg)
-    cfg.raw.setdefault("agent", {})["mode"] = run_mode
+    mode_ctl.pin(cfg, run_mode)
     companion.tell(lambda feed: feed.run_started(run_id, run_mode))
 
     stream_summary = percept_store.summary_for_context()
@@ -1261,12 +1261,13 @@ async def _run_mode_command(goal: str, new: str, source: str, streams: bool) -> 
     this caller only: a "done" for all would end the stream of a run that goes on."""
     answer = await mode_api.change_mode(new, source)
     run_id = uuid.uuid4().hex[:12]
+    state = {key: answer[key] for key in ("mode", "allowed", "changed")}
     if not streams:
         return {"run_id": run_id, "session_id": None, "status": "idle",
-                "result": answer["reply"], "error": None}
+                "result": answer["reply"], "error": None, **state}
     about = {"run_id": run_id, "instant": True, "label": mode_ctl.LABELS[answer["mode"]]}
     events = ({"type": "run_start", "goal": goal, "mode": answer["mode"], **about},
-              {"type": "done", "result": answer["reply"], **about})
+              {"type": "done", "result": answer["reply"], **state, **about})
     return StreamingResponse((f"data: {json.dumps(event)}\n\n" for event in events),
                              media_type="text/event-stream")
 

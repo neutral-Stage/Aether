@@ -497,10 +497,25 @@ def test_a_chain_never_waits_on_the_event_loop(mac) -> None:  # noqa: ANN001
         started = mac.now
         with pytest.raises(ex.Busy) as e:
             b.run(mac.key)
-        assert str(e.value) == ex.BUSY_TEXT and mac.now == started
+        assert str(e.value) == ex.TOO_SOON_TEXT and mac.now == started
     mac.sleep(0.5)
     b.run(mac.key)
     assert mac.log == ["key", "key"]
+
+
+def test_a_refusal_at_once_says_who_was_busy(mac) -> None:  # noqa: ANN001
+    b = mac.borrower(wait_s=0, app=SAFARI)
+    b.run(mac.key)
+    with pytest.raises(ex.Busy) as e:
+        b.run(mac.key)
+    assert str(e.value) == ex.TOO_SOON_TEXT == (
+        "ERROR: not done. Aether just acted; wait a second and try again.")
+    mac.sleep(0.5)
+    mac.last_input = mac.now     # and now the user did something
+    with pytest.raises(ex.Busy) as e:
+        b.run(mac.key)
+    assert str(e.value) == ex.BUSY_TEXT
+    assert mac.log == ["key"]
 
 
 def test_own_input_from_outside_a_borrow_proves_nothing(mac) -> None:  # noqa: ANN001

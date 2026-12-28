@@ -419,11 +419,23 @@ def test_run_keeps_the_mode_it_started_with(gated, mac) -> None:  # noqa: ANN001
     assert mac.ran == []
 
 
-def test_agent_mode_comes_from_the_config(make_agent) -> None:  # noqa: ANN001, F811
-    mode.store("guide")
-    assert make_agent().mode == "drive"      # the caller puts the stored mode into the config
+def test_agent_mode_without_one_for_the_run_is_the_stored_one(make_agent) -> None:  # noqa: ANN001, F811
+    """``agent.mode`` in config.yaml is only the default. With nothing stored it counts."""
     assert make_agent(mode="background").ctx.mode == "background"
     assert make_agent(mode="turbo").mode == "dry_run"
+    mode.store("dry_run")
+    for configured in ({}, {"mode": "drive"}):
+        agent = make_agent(**configured)
+        assert (agent.mode, agent.ctx.mode) == ("dry_run", "dry_run")
+
+
+def test_agent_mode_set_for_the_run_wins_over_the_stored_one(  # noqa: ANN201
+        make_agent, minimal_config) -> None:  # noqa: ANN001, F811
+    mode.store("dry_run")
+    for run_mode, expected in (("drive", "drive"), ("guide", "guide"), ("turbo", "dry_run")):
+        mode.pin(minimal_config, run_mode)
+        agent = make_agent()
+        assert (agent.mode, agent.ctx.mode) == (expected, expected)
 
 
 @pytest.mark.parametrize("stored", ["guide", "background"])

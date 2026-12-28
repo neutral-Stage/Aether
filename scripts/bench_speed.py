@@ -150,7 +150,7 @@ def _config(*, early_actions: bool) -> Config:
         "toolsmith": {"enabled": False},
         "voice": {"tts": "none", "stt": "none"},
         "hud": {"enabled": False},
-    }, api_keys={})
+    }, api_keys={}, run_mode="drive")     # whatever mode the user has chosen
 
 
 def _agent(client: FakeStreamingClient, tools: FakeTools, *,

@@ -72,7 +72,8 @@ curl -X POST http://127.0.0.1:8765/stop
 
 - Only `menu`, `typed` and `api` may set `background` or `drive`. `voice` and
   `auto` may only set `dry_run` or `guide`. Otherwise the answer is HTTP 403, and
-  the error message says to use the menu.
+  the error message says to use the menu. Asking for the mode that is already in
+  effect is never refused.
 - An unknown mode or source is HTTP 400.
 - A change to `dry_run` or `guide` stops what is running, if a run is active.
 - In `dry_run` and `guide`, `POST /fleet/spawn`, `POST /fleet/{id}/send` and
@@ -82,7 +83,8 @@ curl -X POST http://127.0.0.1:8765/stop
 matters when the goal is a mode command such as "guide mode": `spoken` and `auto`
 cannot set `background` or `drive`. A client that sends speech or text written by
 a model must say so. A refused command through `/run` answers 200 with the
-refusal as its result.
+refusal as its result. The answer to a mode command (the JSON, or the `done`
+event) also has `mode`, the mode in effect, `allowed` and `changed`.
 
 ## Events on `/events`
 

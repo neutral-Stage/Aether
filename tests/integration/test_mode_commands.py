@@ -8,7 +8,7 @@ import pytest
 
 from aether.core import mode
 from aether.core.config import Config
-from sidecar import live_api, mode_api, run_store, server, session_store
+from sidecar import live_api, mode_api, questions, run_store, server, session_store
 from sidecar.rate_limit import get_limiter
 from sidecar.server import RunState, _run_registry
 
@@ -58,12 +58,14 @@ def test_run_with_a_mode_command_changes_the_mode_and_starts_no_agent(
         "type": "run_start", "run_id": run_id, "goal": "Switch to guide mode.", "mode": "guide",
         "instant": True, "label": "Guide"}
     assert done == {"type": "done", "run_id": run_id, "result": mode.reply("guide"),
-                    "instant": True, "label": "Guide"}
+                    "instant": True, "label": "Guide",
+                    "mode": "guide", "allowed": True, "changed": True}
     assert mode.current() == "guide"
 
     body = run(sidecar_client, "dry run mode", stream=False).json()
     assert body == {"run_id": body["run_id"], "session_id": None, "status": "idle",
-                    "result": mode.reply("dry_run"), "error": None}
+                    "result": mode.reply("dry_run"), "error": None,
+                    "mode": "dry_run", "allowed": True, "changed": True}
     assert mode.current() == "dry_run" and _run_registry.active() == []
     assert [(r["new"], r["source"]) for r in audit] == [("guide", "typed"), ("dry_run", "typed")]
 
@@ -93,8 +95,17 @@ def test_spoken_origin_cannot_raise(sidecar_client, audit, new, stream) -> None:
         assert done["result"] == mode.refused(new)
         assert (start["mode"], start["label"], done["label"]) == ("guide", "Guide", "Guide")
     else:
-        assert resp.json()["result"] == mode.refused(new)
+        done = resp.json()
+        assert done["result"] == mode.refused(new)
+    assert (done["mode"], done["allowed"], done["changed"]) == ("guide", False, False)
     assert mode.current() == "guide" and audit == []
+
+
+def test_the_mode_in_effect_is_not_refused_when_spoken(sidecar_client, audit) -> None:  # noqa: ANN001
+    done = events(run(sidecar_client, "drive mode", origin="spoken"))[-1]
+    assert done["result"] == mode.reply("drive")
+    assert (done["mode"], done["allowed"], done["changed"]) == ("drive", True, False)
+    assert mode.current() == "drive" and audit == []
 
 
 def test_auto_origin_cannot_raise(sidecar_client, audit) -> None:  # noqa: ANN001
@@ -162,3 +173,39 @@ def test_wake_words_over_the_socket_cannot_raise_and_typed_words_can(
         assert mode.current() == "drive"
         assert audit == [{"old": "guide", "new": "drive", "source": "typed"}]
         assert live_api._active.session.deps.set_mode is mode_api.change_mode
+
+
+def test_drive_mode_said_in_drive_is_not_refused(world, audit) -> None:  # noqa: ANN001, F811
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws, source="wake", text="drive mode")
+        until(lambda: world.calls("respond"))
+        assert "already in Drive mode" in world.calls("respond")[0][1]
+        assert mode.current() == "drive" and audit == []
+
+
+def test_guide_mode_closes_an_open_question_instead_of_answering_it(world) -> None:  # noqa: ANN001, F811
+    """With the real switch and its stop, and a question that a Live task asks."""
+    world.consent()
+
+    async def send(_event: dict) -> None:
+        pass
+
+    with world.connect() as ws:
+        world.start(ws)
+        live_api._active.session.run_ids.add("live-q")
+        _run_registry.register(RunState(run_id="live-q", goal="do it"))
+        server._unfinished_runs.add("live-q")
+
+        async def ask() -> str | None:
+            try:
+                return await questions.request_answer("Which?", run_id="live-q", broadcaster=send)
+            finally:
+                server._unfinished_runs.discard("live-q")
+
+        asked = world.client.portal.start_task_soon(ask)
+        until(questions.pending_count)
+        ws.send_json({"type": "input_text", "text": "guide mode"})
+        assert asked.result(timeout=5) is None     # not the words
+        until(lambda: mode.current() == "guide")
+        assert _run_registry.get("live-q").status == "stopped"

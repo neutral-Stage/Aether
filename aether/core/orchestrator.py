@@ -270,7 +270,7 @@ class Agent:
     ):
         self.cfg = config
         # Read once, so that a run keeps the mode it started with (core/mode.py).
-        self.mode: str = mode_ctl.normalize(config.get("agent", "mode", default="drive"))
+        self.mode: str = mode_ctl.of_run(config)
         # What the latest run would have done, in order (Dry-run only).
         self.would_steps: list[WouldStep] = []
         self.confirm_async: Callable[[str], Awaitable[bool]] | None = None
