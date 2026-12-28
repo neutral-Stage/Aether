@@ -41,8 +41,8 @@ _REPLIES = {
 
 _COMMAND_MAX_CHARS = 40
 _COMMAND = re.compile(
-    r"(?:please )?(?:(?:switch to|go to|turn on|enable|use) )?(?:please )?"
-    r"(?P<name>dry run|dry-run|dryrun|background|drive|guide) mode(?: please)?")
+    r"(?:please,? )?(?:(?:switch to|go to|turn on|enable|use) )?(?:please,? )?"
+    r"(?P<name>dry run|dry-run|dryrun|background|drive|guide) mode(?:,? please)?")
 _OUTER = " \t\r\n.,;:!\"'()[]-\u2026\u201c\u201d\u2018\u2019"
 
 # The configured ``agent.mode`` of this process, told once at start.

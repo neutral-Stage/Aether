@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import Iterator
 
@@ -187,11 +188,44 @@ def test_switch_to_guide_stops_tasks_and_lifts_stop(
 
 def test_a_run_still_winding_down_keeps_its_stop(
         sidecar_client, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """The flag stays up while the run needs it, and is lifted once the run has returned."""
     monkeypatch.setattr(server, "STOP_FINISH_SECONDS", 0.1)
+    state = running()
+    release = threading.Event()
+
+    @server._tracks_unfinished
+    async def slow_run(_run_id: str) -> None:
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    task = sidecar_client.portal.start_task_soon(slow_run, "r1")
+    try:
+        deadline = time.monotonic() + 5
+        while "r1" not in server._unfinished_runs and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sidecar_client.put("/mode", json={"mode": "guide"}).status_code == 200
+        assert state.status == "stopped" and stop_ctl.is_set()
+    finally:
+        release.set()
+    task.result(timeout=5)
+    assert not stop_ctl.is_set()
+
+
+@pytest.mark.parametrize("new,expected_stops", [
+    ("guide", ["live"]), ("dry_run", ["live"]), ("background", [])])
+def test_a_mode_that_cannot_be_stored_still_stops_the_tasks(
+        sidecar_client, monkeypatch: pytest.MonkeyPatch, audit: FakeAudit, queues,
+        stops: list[str], new: str, expected_stops: list[str]) -> None:  # noqa: ANN001
+    def broken(_mode: str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mode, "store", broken)
     running()
-    server._unfinished_runs.add("r1")
-    assert sidecar_client.put("/mode", json={"mode": "guide"}).status_code == 200
-    assert stop_ctl.is_set()
+    with pytest.raises(OSError, match="disk full"):
+        sidecar_client.put("/mode", json={"mode": new})
+    assert stops == expected_stops
+    assert mode.current() == "drive"
+    assert drain(queues[1]) == [] and audit.records == []
 
 
 def test_a_switch_with_nothing_running_leaves_stop_alone(

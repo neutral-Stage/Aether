@@ -57,7 +57,12 @@ async def change_mode(new: str, source: str) -> dict[str, Any]:
     answer = {"mode": new, "changed": old != new, "allowed": True, "reply": mode.reply(new)}
     if old == new:
         return answer
-    mode.store(new)
+    try:
+        mode.store(new)
+    except Exception:
+        if not mode.acts(new):     # the user wants it to stop, whether or not this can be kept
+            await _hooks.stop_tasks()
+        raise
     try:
         _hooks.audit().record("mode_change", extra={"old": old, "new": new, "source": source})
     except Exception:  # noqa: BLE001 — a switch to a mode that does not act must still stop

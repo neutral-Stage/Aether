@@ -1193,7 +1193,7 @@ async def _stop_for_mode() -> None:
     if not _busy():
         return
     await _stop_for_live()
-    _clear_stop_if_idle()
+    _clear_stop()     # at once, or when the runs that are still winding down have returned
 
 
 mode_api.configure(send=_send_events_only, stop_tasks=_stop_for_mode, audit=lambda: _audit())
