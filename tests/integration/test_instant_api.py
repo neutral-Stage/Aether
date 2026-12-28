@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -117,15 +118,48 @@ def test_a_spoken_intent_keeps_its_result(sidecar_client, registry: FakeRegistry
     assert done["result"] == "ok" and done["instant"] is True
 
 
-def test_an_instant_command_starts_no_conversation(
+def test_an_instant_command_without_a_session_starts_no_conversation(
         sidecar_client, registry: FakeRegistry, monkeypatch) -> None:
     def fail(*_a, **_kw):  # noqa: ANN202
         raise AssertionError("the session store was used")
 
     for name in ("exists", "create_session", "ensure_session", "add_turn"):
         monkeypatch.setattr(session_store, name, fail)
-    resp = sidecar_client.post("/run", json={"goal": "scroll down", "session_id": "s1"})
+    resp = sidecar_client.post("/run", json={"goal": "scroll down"})
+    assert events(resp)[-1]["type"] == "done"
     assert all("session_id" not in e for e in events(resp))
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_an_instant_command_is_a_turn_of_its_conversation(
+        sidecar_client, registry: FakeRegistry, stream: bool) -> None:
+    sid = session_store.create_session("hello")
+    for goal in ("scroll down", "volume 30"):
+        resp = sidecar_client.post("/run", json={"goal": goal, "session_id": sid,
+                                                 "stream": stream})
+        assert resp.status_code == 200
+    turns = session_store.get_session(sid)["turns"]
+    assert [(t["goal"], t["result"], t["actions"], t["status"]) for t in turns] == [
+        ("scroll down", "Scrolled down", [], "idle"), ("volume 30", "ok", [], "idle")]
+    assert all(_run_registry.get(t["run_id"]) for t in turns)
+    assert session_store.history(sid)[:2] == [
+        {"role": "user", "content": "scroll down"},
+        {"role": "assistant", "content": "Scrolled down"}]
+
+
+def test_a_stopped_command_is_kept_as_stopped(sidecar_client, registry: FakeRegistry) -> None:
+    sid = session_store.create_session("hello")
+    registry.on_dispatch = lambda: stop_ctl.trigger("test")
+    sidecar_client.post("/run", json={"goal": "scroll down 3 pages", "session_id": sid})
+    [turn] = session_store.get_session(sid)["turns"]
+    assert (turn["result"], turn["status"]) == ("Stopped by user.", "stopped")
+
+
+def test_a_turn_that_cannot_be_kept_does_not_fail_the_command(
+        sidecar_client, registry: FakeRegistry) -> None:
+    resp = sidecar_client.post("/run", json={"goal": "scroll down", "session_id": "missing"})
+    assert resp.status_code == 200 and events(resp)[-1]["type"] == "done"
+    assert len(registry.calls) == 1 and not session_store.exists("missing")
 
 
 def test_a_stop_during_the_command_is_reported_and_starts_no_run(
@@ -177,6 +211,24 @@ def test_a_stale_stop_is_lifted(sidecar_client, registry: FakeRegistry) -> None:
     assert len(registry.calls) == 1 and not stop_ctl.is_set()
 
 
+@pytest.mark.parametrize("state, unfinished", [("stopped", True), ("running", False)])
+def test_the_runners_clear_stop_leaves_a_runs_stop_alone_from_any_thread(
+        no_agent, state: str, unfinished: bool) -> None:  # noqa: ANN001
+    """The run appeared after the runner had looked whether anything is busy."""
+    run = RunState(run_id="old", goal="g", status=state, finished_at=time.time())
+    _run_registry.register(run)
+    if unfinished:
+        server._unfinished_runs.add("old")
+    stop_ctl.trigger("test")
+    with ThreadPoolExecutor(1) as threads:
+        threads.submit(instant_api._hooks.clear_stop).result()      # does not raise
+        assert stop_ctl.is_set() and not server._clear_stop_when_finished
+        _run_registry._runs.clear()
+        server._unfinished_runs.clear()
+        threads.submit(instant_api._hooks.clear_stop).result()
+    assert not stop_ctl.is_set()
+
+
 # ---- its own rate limit -------------------------------------------------------------------
 
 class Limiter:
@@ -218,6 +270,9 @@ def test_over_the_instant_limit_the_normal_path_decides(
 
 # ---- nothing starts in the middle of a command --------------------------------------------
 
+FINISHING = "Aether is finishing a quick command; try again in a moment."
+
+
 def test_no_run_or_live_task_starts_while_a_command_executes(
         sidecar_client, registry: FakeRegistry, monkeypatch) -> None:
     monkeypatch.setattr(server, "_max_concurrent_runs", lambda: 3)
@@ -234,8 +289,9 @@ def test_no_run_or_live_task_starts_while_a_command_executes(
     command.start()
     try:
         assert entered.wait(5)
-        assert sidecar_client.post("/run", json={"goal": "write a poem"}).status_code == 409
-        with pytest.raises(LiveBusy):
+        refused = sidecar_client.post("/run", json={"goal": "write a poem"})
+        assert refused.status_code == 409 and FINISHING in refused.text
+        with pytest.raises(LiveBusy, match=FINISHING):
             asyncio.run(server._start_live_task("write a poem", "s1"))
     finally:
         release.set()

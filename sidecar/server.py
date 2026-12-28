@@ -390,7 +390,9 @@ def _run_gate() -> None:
     middle of an instant command."""
     if _still_stopping():
         raise HTTPException(409, "The last task is still stopping; try again shortly.")
-    if instant_api.executing() or len(_run_registry.active()) >= _max_concurrent_runs():
+    if instant_api.executing():
+        raise HTTPException(409, "Aether is finishing a quick command; try again in a moment.")
+    if len(_run_registry.active()) >= _max_concurrent_runs():
         raise HTTPException(409, "Max concurrent runs reached; try again shortly.")
 
 
@@ -1130,7 +1132,14 @@ def _busy() -> bool:
     return bool(_run_registry.active()) or _still_stopping()
 
 
-instant_api.configure(busy=_busy, clear_stop=_clear_stop)
+def _clear_stop_if_idle() -> None:
+    """Lift a STOP that nothing needs any more. Unlike `_clear_stop`, it works from any thread,
+    and does not see to it that the STOP is lifted later."""
+    if not (_unfinished_runs or _run_registry.active()) and stop_ctl.is_set():
+        stop_ctl.reset()
+
+
+instant_api.configure(busy=_busy, clear_stop=_clear_stop_if_idle)
 
 
 def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None:
@@ -1150,6 +1159,15 @@ def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None
     state.world_snapshot = {"current_step": instant.label, "last_action": instant.label,
                             "status": state.status}
     return state, instant
+
+
+async def _keep_instant_turn(state: RunState, session_id: str) -> None:
+    """Add the command to its conversation, so that a follow-up there knows of it."""
+    try:
+        await asyncio.to_thread(session_store.add_turn, session_id, state.run_id, state.goal,
+                                state.result, status=state.status)
+    except Exception:  # noqa: BLE001 — the command has run
+        log.warning("could not save turn to session %s", session_id, exc_info=True)
 
 
 async def _broadcast_instant(state: RunState, instant: instant_api.InstantResult) -> None:
@@ -1711,11 +1729,14 @@ async def run_agent(
         state, instant = ran
         _run_registry.register(state)
         _persist_run(state)
+        session_id = (body.session_id or "").strip() or None
+        if session_id:
+            await _keep_instant_turn(state, session_id)
         if streams:
             return StreamingResponse(_sse_stream(lambda _queue: _broadcast_instant(state, instant)),
                                      media_type="text/event-stream")
         await _broadcast_instant(state, instant)
-        return _run_response(state.run_id, (body.session_id or "").strip() or None)
+        return _run_response(state.run_id, session_id)
 
     _check_rate_limit(request, "run")
     _run_gate()

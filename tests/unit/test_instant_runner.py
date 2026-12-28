@@ -288,6 +288,49 @@ def test_a_task_does_not_wait_for_a_command_but_a_command_does(world: World) -> 
     assert [args["direction"] for _, args, _ in world.registry.calls] == ["down", "up"]
 
 
+def broken(*_a, **_kw):  # noqa: ANN002, ANN003, ANN201
+    raise RuntimeError("no display")
+
+
+@pytest.mark.parametrize("step", ["_front_bundle", "_front_app", "_pointer", "_busy",
+                                  "_policy", "_clear_stop"])
+def test_an_error_while_deciding_falls_through(world: World, monkeypatch, caplog,
+                                               step: str) -> None:
+    if step == "_policy":
+        monkeypatch.setattr(world.policy, "requires_confirm", broken)
+    else:
+        monkeypatch.setattr(world.runner, step, broken)
+    if step == "_clear_stop":
+        stop_ctl.trigger("test")
+    assert world.run("scroll down") is None
+    assert world.registry.calls == [] and not instant_api.executing()
+    assert "no display" in caplog.text
+    monkeypatch.undo()
+    stop_ctl.reset()
+    assert world.run("scroll down") is not None         # it let go of the lock
+
+
+def test_an_error_in_the_last_check_before_acting_falls_through(world: World, monkeypatch) -> None:
+    answers = iter([lambda: False, broken])
+    monkeypatch.setattr(world.runner, "_busy", lambda: next(answers)())
+    assert world.run("scroll down") is None
+    assert world.registry.calls == [] and not instant_api.executing()
+
+
+def test_an_error_while_another_command_runs_falls_through(world: World, monkeypatch) -> None:
+    monkeypatch.setattr(world.runner, "_front_bundle", broken)
+    with instant_api._run_lock:
+        assert world.run("scroll down") is None
+
+
+def test_an_error_after_an_action_does_not_fall_through(world: World, monkeypatch) -> None:
+    """None would have the caller scroll once more."""
+    monkeypatch.setattr(world.audit, "record", broken)
+    with pytest.raises(RuntimeError):
+        world.run("scroll down 2 pages")
+    assert world.tools == ["scroll"] and not instant_api.executing()
+
+
 def test_audit_and_metrics(world: World) -> None:
     world.run("scroll down 2 pages", run_id="r1")
     assert [event for event, _ in world.audit.records] == ["action", "action"]

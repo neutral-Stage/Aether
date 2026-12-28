@@ -8,11 +8,12 @@ normal path. ``server.py`` hands over what only it knows through ``configure``.
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 from aether.core import fast_router, instant
 from aether.core import stop as stop_ctl
@@ -23,6 +24,10 @@ from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy
 from aether.core.world_model import WorldModel
 from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
+
+log = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 _MAX_CHARS = 200      # far beyond any command; the grammar has the exact limits
 _FAILED = ("ERROR", "Failed", "Unknown tool")
@@ -65,7 +70,8 @@ class InstantRunner:
                  clock: Callable[[], float] = time.monotonic,
                  front_app: Callable[[], str | None] = lambda: None) -> None:
         """``busy``: a run is active, or a stopped one is winding down. ``front_app`` is the front
-        app's name, by which the policy knows a terminal or an editor."""
+        app's name, by which the policy knows a terminal or an editor. All are called from whatever
+        thread ``try_run`` runs in."""
         self._registry = registry
         self._policy = policy
         self._ctx = ctx
@@ -84,7 +90,8 @@ class InstantRunner:
                 run_id: str | None = None) -> InstantResult | None:
         """Run ``text`` if it is an instant command. Blocks; call it in a thread.
 
-        None means that the normal path has to take it. ``run_id`` is for the audit log.
+        None means that the normal path has to take it. It raises only once an action was begun:
+        do not run the text again then. ``run_id`` is for the audit log.
         """
         started = time.perf_counter()
         generation = stop_ctl.generation()     # a STOP from here on is meant for this command
@@ -92,35 +99,51 @@ class InstantRunner:
         if not text or len(text) > _MAX_CHARS:
             return None
         if not _run_lock.acquire(blocking=False):
-            if self._match(text, source) is None:
+            if self._deciding(self._match, text, source) is None:
                 return None                    # a task does not wait for the command that runs
             _run_lock.acquire()
         try:
-            return self._try(text, source, generation, started, run_id)
+            plan = self._deciding(self._plan, text, source)
+            if plan is None:
+                return None
+            _executing.set()
+            try:
+                if not self._deciding(self._may_start, generation):
+                    return None
+                return self._run(*plan, generation, started, run_id)
+            finally:
+                _executing.clear()
         finally:
             _run_lock.release()
 
-    def _try(self, text: str, source: str, generation: int, started: float,
-             run_id: str | None) -> InstantResult | None:
+    @staticmethod
+    def _deciding(step: Callable[..., T], *args: Any) -> T | None:
+        """What ``step`` returns, or None when it raises: nothing has been done yet, so the
+        normal path can take over. From the first action on that would do it twice."""
+        try:
+            return step(*args)
+        except Exception:  # noqa: BLE001
+            log.warning("an instant command could not be decided on", exc_info=True)
+            return None
+
+    def _plan(self, text: str, source: str) -> tuple[_Command, list[tuple[str, dict]]] | None:
+        """The command and its actions. None when it is not one, or may not run now."""
         if self._busy() or self._policy.should_block_goal(text):
             return None
         command = self._match(text, source)
         if command is None or not self._allowed(command):
             return None
         actions = self._placed(command)
-        if actions is None:
-            return None
+        return None if actions is None else (command, actions)
+
+    def _may_start(self, generation: int) -> bool:
+        """The last check, once no new run can start. Lifts a STOP that is over."""
+        if self._busy():                       # a run got in before the gate was closed
+            return False
         if stop_ctl.is_set() and stop_ctl.generation() == generation:
             self._clear_stop()                 # left over from before, as when a run starts
-            if stop_ctl.is_set() and stop_ctl.generation() == generation:
-                return None
-        _executing.set()
-        try:
-            if self._busy():                   # a run got in before the gate was closed
-                return None
-            return self._run(command, actions, generation, started, run_id)
-        finally:
-            _executing.clear()
+            return not stop_ctl.is_set() or stop_ctl.generation() != generation
+        return True
 
     def _match(self, text: str, source: str) -> _Command | None:
         found = instant.match(text, source=source, front_bundle=self._front_bundle(),
@@ -220,7 +243,7 @@ _build_lock = threading.Lock()
 
 def configure(*, busy: Callable[[], bool], clear_stop: Callable[[], None]) -> None:
     """``busy()``: a run is active or a stopped one is winding down. ``clear_stop()`` lifts a
-    STOP that is over."""
+    STOP that is over, and leaves any other alone. Both have to work from any thread."""
     global _hooks, _built
     _hooks, _built = _Hooks(busy, clear_stop), None
 
