@@ -110,8 +110,9 @@ class WouldStep:
 
     step: int               # the step of the run
     tool: str
-    description: str
+    description: str        # short (Registry.describe_call)
     would_ask: bool         # it would have asked the user first
+    detail: str             # what a confirmation would show, on one line (Agent._would_detail)
 
 
 # UI tools whose effect is not visible in the accessibility tree (or that
@@ -137,12 +138,14 @@ NOT_RUN = "This did not run."
 # batch goes on to its next item.
 DRY_RESULT = "DRY RUN: would {desc}. Nothing was done."
 DRY_WOULD_ASK = " It would ask you first."
+DETAIL_MAX_CHARS = 300      # of one step in the list of a dry run
 GUIDE_RESULT = ("Guide mode: nothing was done. Point at it with point_at and tell the user "
                 "what to do.")
 # What the model is told about its mode at every step (Agent._request). The acting modes add
 # nothing.
-DRY_NOTE = ("Mode: Dry-run. Nothing you do is carried out. Plan as if each step worked, then "
-            "finish with the steps.")
+DRY_NOTE = ("Mode: Dry-run. Nothing you do is carried out. Plan as if each step worked. When "
+            "you finish, say in a sentence or two what the plan would achieve; the list of steps "
+            "is added for you.")
 GUIDE_NOTE = ("Mode: Guide. You may not act. Answer, point with point_at, or start a guide with "
               "start_guide.")
 _MODE_NOTES = {"dry_run": DRY_NOTE, "guide": GUIDE_NOTE}
@@ -461,24 +464,43 @@ class Agent:
                              or self.policy.requires_confirm(spec, args, focus)
                              or self.policy.is_rule_of_two_risk(
                                  spec, args, self._context_is_untrusted(), focus))
-            self.would_steps.append(WouldStep(step, name, desc, would_ask))
-            self.audit.record("would_action", run_id=rid, tool=name, summary=desc,
+            detail = self._would_detail(spec, args, desc, focus)
+            self.would_steps.append(WouldStep(step, name, desc, would_ask, detail))
+            self.audit.record("would_action", run_id=rid, tool=name, summary=detail,
                               extra={"would_ask": would_ask})
             self._emit({"type": "would_action", "step": step, "tool": name,
-                        "description": desc, "would_ask": would_ask})
+                        "description": desc, "detail": detail, "would_ask": would_ask})
             text = DRY_RESULT.format(desc=desc) + (DRY_WOULD_ASK if would_ask else "")
         else:
             text = GUIDE_RESULT
         print(f"   ↳ {text}")
         return CallOutcome(text)
 
+    def _would_detail(self, spec: ToolSpec, args: dict, desc: str, focus: FocusState) -> str:
+        """All of what the call would do, as a confirmation words it, on one line. ``desc``
+        leaves things out, and the user goes by this list. A cut is marked."""
+        try:
+            if spec.name == "make_tool":
+                from ..toolsmith import store
+                from ..tools import toolsmith_tools
+
+                manifest = toolsmith_tools.manifest_from_args(args)
+                text = toolsmith_tools.approval_text(
+                    manifest, replacing=store.load(manifest.name) is not None)
+            else:
+                text = self.policy.describe_operation(spec, args, focus, full=True)
+        except Exception:  # noqa: BLE001 - odd arguments: nothing runs, so the run goes on
+            log.debug("no full description of %s", spec.name, exc_info=True)
+            text = ""
+        # One line, so that a line break in a command does not look like another step.
+        text = " ".join(filter(None, (line.strip() for line in (text or desc).splitlines())))
+        return text if len(text) <= DETAIL_MAX_CHARS else f"{text[:DETAIL_MAX_CHARS]}…"
+
     def _dry_run_result(self, answer: str) -> str:
         """The answer of a dry run, then what it would have done, from the notes of the gate."""
         if self.would_steps:
-            # Each on one line: a line break in a command must not look like another step.
             would = "\n".join(["Aether would:", *(
-                f"{n}. {' '.join(s.description.splitlines())}"
-                f"{' (would ask first)' if s.would_ask else ''}"
+                f"{n}. {s.detail}{' (would ask first)' if s.would_ask else ''}"
                 for n, s in enumerate(self.would_steps, 1))])
         else:
             would = "Aether would do nothing."

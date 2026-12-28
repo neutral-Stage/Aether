@@ -297,7 +297,7 @@ def test_batch_items_are_judged_one_by_one(gated, mac, early) -> None:  # noqa: 
     wait = {"tool": "wait", "args": {"seconds": 0}}
     client = StreamingClient(Reply(batch(
         {"tool": "click", "args": {"element_index": 1}}, wait, item(2))))
-    assert drive(agent, client) == "ok\n\nAether would:\n1. click element [1]\n2. press 2"
+    assert drive(agent, client) == "ok\n\nAether would:\n1. click(element_index=1)\n2. press 2"
     assert mac.ran == ["wait"]
     lines = client.results()[0].splitlines()
     assert lines[0] == f"1. click element [1]: {DRY_CLICK}"
@@ -325,7 +325,7 @@ def test_early_actions_meet_the_gate(gated, mac) -> None:  # noqa: ANN001, F811
             time.sleep(0.005)
 
     client = StreamingClient(Reply(click(1), after={0: until_early}))
-    assert drive(agent, client) == "ok\n\nAether would:\n1. click element [1]"
+    assert drive(agent, client) == "ok\n\nAether would:\n1. click(element_index=1)"
     assert seen == [("click", DRY_CLICK)]
     assert client.results() == [DRY_CLICK]
     assert mac.ran == []
@@ -411,7 +411,7 @@ def test_run_keeps_the_mode_it_started_with(gated, mac) -> None:  # noqa: ANN001
     client = StreamingClient(Reply(click(1), after={0: lambda: mode.store("drive")}),
                              Reply(click(1)))
     assert drive(agent, client) \
-        == "ok\n\nAether would:\n1. click element [1]\n2. click element [1]"
+        == "ok\n\nAether would:\n1. click(element_index=1)\n2. click(element_index=1)"
     assert mode.current() == "drive"
     assert (agent.mode, agent.ctx.mode) == ("dry_run", "dry_run")
     assert client.results(1) == client.results(2) == [DRY_CLICK]
