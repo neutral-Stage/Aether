@@ -69,8 +69,10 @@ Good to know:
 
 ## Dry-run
 
-Nothing is clicked, typed, changed or sent, and you are asked to confirm
-nothing. Aether may still ask you a question to understand the task.
+Nothing is clicked, typed, changed or sent. A step that is held back asks for no
+confirmation. Aether may still ask you a question to understand the task. A step
+that only reads can also still ask for your OK, in every mode, if what it was
+told to read looks like it was planted by a web page or a file. That is rare.
 
 Aether still reads your screen and asks the model, so a cloud model sees your
 screen and still costs money. Aether still writes its own audit log and chat
@@ -98,8 +100,8 @@ Aether would:
 
 - "(would ask first)" marks a step that would need your OK.
 - Each step shows the fuller text a confirmation would show. It is put on one
-  line, and a step longer than 300 characters is cut and ends with "…". So a
-  command with two lines reads as one line.
+  line, and a step longer than 300 characters is cut and ends with "…". A "⏎"
+  stands for a line break, so "echo one ⏎ echo two" is two commands.
 - Typed text is shown, up to 120 characters. Aether hides secrets it can
   recognise. **A password or card number on its own is not recognised.** It is
   then shown in the list, spoken aloud if speech is on (with a cloud voice it is
@@ -114,8 +116,6 @@ Aether would:
   text leaves your Mac.
 - If you press STOP, you get "Stopped by user." and no list.
 - Nothing is learned from a dry run: no skill, memory or recipe.
-- A plugin you installed says for itself whether it only reads. Aether takes its
-  word.
 
 ## Guide
 
@@ -135,8 +135,14 @@ Aether answers questions and points at things. It does not click or type.
     keyboard. If another task is running, it is not started.
   - In **Dry-run** and **Guide**, you are asked "Switch modes to let Aether do
     it?" with **Background**, **Drive** and **Cancel**. You have to click. If a
-    confirmation or another question is open, this one is skipped, and the
-    status panel says to answer that first and ask again.
+    confirmation or another question is open, this one is not shown. The guide
+    has ended by then, so answer what is open and then start the guide again.
+    This question goes away when you switch to Background or Drive yourself,
+    ask for something else or start another guide.
+- **While a question from a running task is open**, what you say answers that
+  question, not the guide. While a confirmation is open, only a yes or a no
+  counts, and "do it for me" does nothing. A mode command, such as "guide mode",
+  still switches the mode in both cases.
 - **In Live**, a guide follows your clicks. Saying "next" or "back" for it does
   not work yet.
 - A step that you do not do within 5 minutes pauses the guide.
@@ -291,8 +297,9 @@ push-to-talk voice (`beta.realtime_voice`) cannot change the mode.
 "do it for me" question), can switch to Background or Drive.** Anything spoken, a
 suggestion chip, a trigger or a handoff can only switch to Dry-run or Guide, so that a voice in the room or text written by a
 model can never give Aether more control. If you say "drive mode", you get "Use
-the menu to switch to Drive. I can't do that by voice." (also when you are
-already in Drive). A signed-in program using the sidecar's API can set any mode.
+the menu to switch to Drive. I can't do that by voice." If you are already in
+Drive, that is not refused, and nothing changes. A signed-in program using the
+sidecar's API can set any mode.
 
 **Retry** in the chat counts as typed only if the message was typed in that chat.
 A message from a reopened conversation counts as automatic, so it cannot switch
@@ -327,6 +334,7 @@ These are you acting, not Aether, so they work in every mode:
 | Other agents calling Aether's tools (`/mcp`) | They can read. Actions get "ERROR: not done. Aether is in Dry-run mode." (or "Guide mode"). |
 | Replaying a skill directly | Refused. Through the agent, it follows the mode. |
 | Starting a coding agent or sending it text | Refused. Stopping one still works. |
+| Tools from a plugin you installed | A plugin says for itself whether a tool only reads, and Aether takes its word. A tool that says so runs. |
 
 ## Settings
 
