@@ -193,7 +193,7 @@ def click_element(query: str, role: str | None = None, app: str | None = None,
         info = ax.resolve_app(app_name)
         executor.focused_action(info["pid"], lambda: kbd.click(cx, cy, button=button, count=count))
     else:
-        with executor.HID_LOCK:
+        with executor.hid_lock():
             kbd.click(cx, cy, button=button, count=count)
     return f"Clicked {what} at ({int(cx)}, {int(cy)}).{note}"
 

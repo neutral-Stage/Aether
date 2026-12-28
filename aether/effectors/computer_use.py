@@ -118,7 +118,7 @@ def _step(instruction: str, api_key: str, model: str, ctx: Any) -> str:
     borrower = executor.borrower_of(ctx)
     if borrower is not None:
         borrower.check_still_idle()     # the model took its time
-    with executor.HID_LOCK:     # a borrower holds it already
+    with executor.hid_lock():     # a borrower holds it already
         if action in ("left_click", "right_click", "double_click", "triple_click",
                       "middle_click"):
             x, y = pt()

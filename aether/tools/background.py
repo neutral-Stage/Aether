@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 
 WRONG_APP = ("ERROR: not done. That target was read from {source}, not from {app}. "
              "Read {app} with get_app_context first.")
+RESTARTED = ("ERROR: not done. {app} was started again since that target was read. "
+             "Read {app} with get_app_context again.")
+STARTING = "{opened}. It is still starting: name it with app= or open it again before you type."
 NEEDS_FRONT = ("ERROR: not done. In Background a target by coordinates needs {app} in front. "
                "Use click_element with a name, or an element index from get_app_context.")
 NOT_RUNNING = "ERROR: app not running: {app}"
@@ -75,6 +78,8 @@ def open_app(name: str, ctx: "AgentContext") -> str:
     res = apps.open_app(name, activate=False)
     if not res.startswith("Failed"):
         work_in_opened(name, ctx)
+        if ctx.borrower.working_app is None:
+            return STARTING.format(opened=res)
     return res
 
 
@@ -96,9 +101,13 @@ def open_url(url: str, ctx: "AgentContext") -> str:
 
 def check_source(source: dict | None, app: dict) -> None:
     """Refuse a target that was read from another app than the one it is for."""
-    if source is None or source.get("pid") != app["pid"]:
-        raise executor.Refused(WRONG_APP.format(
-            source=(source or {}).get("name") or "another app", app=app["name"]))
+    if source is not None and source.get("pid") == app["pid"]:
+        return
+    if source is not None and source.get("bundle") and source["bundle"] == app.get("bundle"):
+        # The same app, started again: what was read is gone with the old one.
+        raise executor.Refused(RESTARTED.format(app=app["name"]))
+    raise executor.Refused(WRONG_APP.format(
+        source=(source or {}).get("name") or "another app", app=app["name"]))
 
 
 def check_point(app: dict) -> None:
@@ -131,7 +140,8 @@ def _element(ctx: "AgentContext", index: int, app: dict) -> dict:
 def remember_elements(data: dict, ctx: "AgentContext") -> None:
     """The element indexes of ``ax.app_context`` are what the next calls can point at."""
     ctx.elements = data.get("elements") or []
-    ctx.elements_app = {"name": data["app"], "pid": data.get("pid")}
+    ctx.elements_app = {"name": data["app"], "pid": data.get("pid"),
+                        "bundle": data.get("bundle_id") or ""}
 
 
 def screen_context(ctx: "AgentContext") -> str:
@@ -225,6 +235,7 @@ def _native(tool: str, args: dict) -> str | None:
     """The Swift effector, when it is on. It posts its input before it answers."""
     from . import registry
 
+    kbd.about_to_post()
     res = registry._try_native_effector(tool, args)  # noqa: SLF001
     if res:
         kbd.note_post()

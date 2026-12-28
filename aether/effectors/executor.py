@@ -20,9 +20,11 @@ the one action and puts everything back. Without a borrower (Drive) ``borrow`` i
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from typing import Any, Callable, TypeVar
 
 from ..core import mode as mode_ctl
@@ -36,6 +38,7 @@ HID_LOCK = threading.RLock()
 IDLE_THRESHOLD_SEC = 2.0
 POLL_SEC = 0.1              # how often a borrower looks whether the user is idle
 OWN_POST_SLACK_SEC = 0.05   # between when Aether noted a post and when the system saw it
+SAME_INPUT_SEC = 0.02       # two readings of when the latest input was are the same one
 OWN_POST_QUIET_SEC = 0.3    # after a post, before it can be told whether the user did something
 SETTLE_SEC = 0.4            # for an app to come to the front
 GIVE_BACK_SEC = 0.1         # for posted input to arrive before the front app changes again
@@ -47,10 +50,11 @@ NO_APP_TEXT = "ERROR: not done. Background mode does not know which app this is 
 LOCKED_TEXT = "ERROR: not done. Aether is busy with another action."
 NO_BORROWER_TEXT = "ERROR: not done. Background mode has no way to act here."
 
-# The value of ``input.last_post_at`` when the last borrow ended with the user idle, else None.
-# While nothing was posted since, the next borrow need not wait for the full threshold
-# (``_judge_idle``). Shared by all borrowers.
-_idle_through: float | None = None
+# Set when the last borrow ended with the user idle, else None: the ``input.last_post_at`` of that
+# moment, and when the system had seen its latest input (None: not known, something was posted
+# after the last look). While nothing was posted since, the next borrow need not wait for the full
+# threshold (``_judge_idle``). Shared by all borrowers.
+_idle_through: tuple[float | None, float | None] | None = None
 
 try:
     import Quartz
@@ -102,7 +106,7 @@ def focused_action(
         )
     from ..perception import accessibility as ax
     prev = ax.frontmost_app()
-    with HID_LOCK:
+    with hid_lock():
         if not _activate(target_pid):
             raise RuntimeError(f"could not activate pid {target_pid}")
         time.sleep(settle_sec)
@@ -133,26 +137,38 @@ class NoWorkingApp(Refused):
         super().__init__(NO_APP_TEXT)
 
 
-def _judge_idle(now: float, *, borrowed: bool = False) -> bool | None:
-    """Whether the user is idle. None: it cannot be told yet, ask again shortly.
+def _judge_idle(now: float) -> bool | None:
+    """Whether the user is idle, before a borrow. None: it cannot be told yet, ask again shortly.
 
     They are after ``IDLE_THRESHOLD_SEC`` without input. The system may count what Aether posts
-    as input too, so after a borrow that found them idle they also are as long as the latest
-    input was Aether's own. ``borrowed``: asked during a borrow, which found them idle."""
+    as input too, so after a borrow that found them idle they also are as long as there was no
+    input after that borrow's own."""
     global _idle_through
     from . import input as kbd
 
-    posted = kbd.last_post_at
     idle = user_idle_seconds()
     if idle >= IDLE_THRESHOLD_SEC:
         return True
-    if posted is None or not (borrowed or posted == _idle_through):
+    if _idle_through is None or kbd.last_post_at != _idle_through[0]:
         return False
-    since = now - posted
-    if idle < since - OWN_POST_SLACK_SEC:       # there was input after Aether's
+    posted, latest = _idle_through
+    if posted is None:
+        return now - idle <= (latest or 0.0) + SAME_INPUT_SEC
+    limit = posted + OWN_POST_SLACK_SEC if latest is None else latest + SAME_INPUT_SEC
+    if now - idle > limit:
         _idle_through = None
         return False
-    return None if since < OWN_POST_QUIET_SEC else True
+    return None if now - posted < OWN_POST_QUIET_SEC else True
+
+
+def _is_running(pid: Any) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, TypeError, ValueError, OverflowError):     # it is another user's, or unknown
+        return True
+    return True
 
 
 class Borrower:
@@ -161,33 +177,48 @@ class Borrower:
     def __init__(self, *, wait_s: float, notify: Callable[[str, str], None] | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep) -> None:
-        self.working_app: dict | None = None        # {"name", "pid", "bundle"}
+        self._working_app: dict | None = None       # {"name", "pid", "bundle"}
         self.notify = notify
         # Raises when what this borrower works for has been stopped or is over.
         self.check_stop: Callable[[], None] = stop_ctl.check
         self._wait_s = wait_s
         self._clock = clock
         self._sleep = sleep
-        self._acting: int | None = None     # the thread that is in a borrow
-        self._came_back = False             # the user did something during it
+        # Of the borrow under way:
+        self._acting: int | None = None     # its thread
+        self._app: dict | None = None       # the app it is for, which has to stay in front
+        self._came_back = False             # the user did something
+        self._latest_before = 0.0           # when the latest input was as it began
+        self._posted_before: float | None = None    # ``input.last_post_at`` as it began
 
     @property
     def may_wait(self) -> bool:
         return self._wait_s > 0
 
+    @property
+    def working_app(self) -> dict | None:
+        """{"name", "pid", "bundle"}. An app that was started again since is found by its bundle
+        id. One that is gone is the working app no longer."""
+        app = self._working_app
+        if app is not None and not _is_running(app["pid"]):
+            from ..perception import accessibility as ax
+
+            self.set_working_app(next((a for a in ax.list_running_apps()
+                                       if app["bundle"] and a["bundle"] == app["bundle"]), None))
+        return self._working_app
+
     def set_working_app(self, app: dict | None) -> None:
-        self.working_app = None if app is None else {
+        self._working_app = None if app is None else {
             key: app.get(key) for key in ("name", "pid", "bundle")}
 
     def run(self, fn: Callable[[], T], *, needs_app: bool = True, restore_pointer: bool = True,
-            app: dict | None = None, brings: str | None = None) -> T:
+            app: dict | None = None) -> T:
         """Wait for the user to pause, run ``fn`` with the working app in front, and put the
         front app and the pointer back.
 
-        ``needs_app=False``: ``fn`` finds its app itself, and ``brings`` is the bundle id of the
-        one it brings forward, when known. ``app``: use this one instead of the working app.
-        ``restore_pointer=False``: leave the pointer where it is after ``fn``.
-        Inside another ``run`` it is part of that one, and posts only if the user is still idle.
+        ``needs_app=False``: ``fn`` finds its app itself. ``app``: use this one instead of the
+        working app. ``restore_pointer=False``: leave the pointer where it is after ``fn``.
+        Inside another ``run`` it is part of that one, and goes through ``check_still_idle``.
         """
         if self._acting == threading.get_ident():
             self.check_still_idle()
@@ -206,9 +237,10 @@ class Borrower:
                     # Another action may have come between.
                     self._check(stops)
                     if _judge_idle(self._clock()):
-                        done, result = self._borrow(fn, app, brings, restore_pointer, stops)
+                        done, result = self._borrow(fn, app, restore_pointer, stops)
                         if done:
                             return result
+                        told = False        # it said "working", and now it waits again
                     idle = False
                 finally:
                     HID_LOCK.release()
@@ -222,25 +254,33 @@ class Borrower:
             self._sleep(POLL_SEC)
 
     def check_still_idle(self) -> None:
-        """For a borrow that takes long before it posts its input: raise when it was stopped or
-        the user has come back meanwhile."""
+        """For right before the input of a borrow that looked at the screen first, which can take
+        long. Raises when it was stopped, when the user did anything since the borrow began, or
+        when its app is not in front any more."""
+        from ..perception import accessibility as ax
+
         self.check_stop()
-        if not self._still_idle():
+        if self._still_idle() and self._app is not None:
+            self._came_back = ax.frontmost_app().get("pid") != self._app["pid"]
+        if self._came_back:
             raise Busy()
 
-    def _borrow(self, fn: Callable[[], T], app: dict | None, brings: str | None,
-                restore_pointer: bool, stops: int) -> tuple[bool, T | None]:
+    def _borrow(self, fn: Callable[[], T], app: dict | None, restore_pointer: bool,
+                stops: int) -> tuple[bool, T | None]:
         """One try, with the lock held and the user idle. (False, None): they came back before
         ``fn`` ran."""
         from ..perception import accessibility as ax
         from ..perception import screen
+        from . import input as kbd
 
+        self._latest_before, self._posted_before = self._latest_input(), kbd.last_post_at
+        self._came_back = False
         self._tell("working", "Borrowing your pointer")
         front = ax.frontmost_app()
         pointer = screen.cursor_position() if restore_pointer else None
-        self._came_back = False
         acted = False
-        self._acting = threading.get_ident()
+        self._acting, self._app = threading.get_ident(), app
+        kbd.before_post = self._look
         try:
             if app is not None and app["pid"] != front.get("pid"):
                 activated = _activate(app["pid"])
@@ -253,31 +293,71 @@ class Borrower:
             acted = True
             return True, fn()
         finally:
-            self._acting = None
-            self._give_back(front, pointer, app, brings, acted)
+            kbd.before_post = None
+            self._acting = self._app = None
+            if acted:
+                self._give_back(front, pointer)
+            else:
+                self._give_app_back(front, app)
 
     def _check(self, stops: int) -> None:
         self.check_stop()
         if stop_ctl.generation() != stops:      # a STOP that has been lifted again since
             raise stop_ctl.StopRequested()
 
+    def _latest_input(self) -> float:
+        """When the system saw its latest input, on this borrower's clock."""
+        now = self._clock()
+        return now - user_idle_seconds()
+
+    def _look(self) -> None:
+        """During a borrow, also right before each event that Aether posts, because that event can
+        hide what the user did: note whether they did something since the borrow began."""
+        from . import input as kbd
+
+        latest, posted = self._latest_input(), kbd.last_post_at
+        if latest <= self._latest_before + SAME_INPUT_SEC:
+            return
+        if posted == self._posted_before or latest > posted + OWN_POST_SLACK_SEC:
+            self._came_back = True
+        elif (latest < posted - SAME_INPUT_SEC
+                and self._clock() - posted >= OWN_POST_QUIET_SEC):
+            # The system does not count what Aether posts, or it would be the latest.
+            self._came_back = True
+
     def _still_idle(self) -> bool:
-        """During a borrow: whether the user has done nothing since it began."""
-        while not self._came_back:
-            idle = _judge_idle(self._clock(), borrowed=True)
-            if idle is not None:
-                self._came_back = not idle
-                break
+        """During a borrow: whether the user has done nothing since it began. That they were still
+        for a while is not enough: they can have gone to another app before."""
+        from . import input as kbd
+
+        while True:
+            self._look()
+            posted = kbd.last_post_at
+            if self._came_back or posted == self._posted_before \
+                    or self._clock() - posted >= OWN_POST_QUIET_SEC:
+                return not self._came_back
             self._sleep(POLL_SEC)
-        return not self._came_back
 
     def _tell(self, state: str, text: str) -> None:
         if self.notify is not None:
             with suppress(Exception):
                 self.notify(state, text)
 
-    def _give_back(self, front: dict, pointer: tuple[float, float] | None, app: dict | None,
-                   brings: str | None, acted: bool) -> None:
+    def _give_app_back(self, front: dict, app: dict | None) -> None:
+        """``fn`` did not run. The app that was brought up for it goes, whoever is active, unless
+        the user is in another one by now."""
+        from ..perception import accessibility as ax
+
+        global _idle_through
+        _idle_through = None
+        with suppress(Exception):
+            if app is not None and front.get("pid", -1) > 0 \
+                    and app["pid"] == ax.frontmost_app().get("pid") != front["pid"]:
+                _activate(front["pid"])
+
+    def _give_back(self, front: dict, pointer: tuple[float, float] | None) -> None:
+        """After ``fn``. When the user did nothing, what is in front and where the pointer is are
+        Aether's doing, and go back. When they did anything, both are theirs."""
         global _idle_through
         from ..perception import accessibility as ax
         from ..perception import screen
@@ -285,31 +365,32 @@ class Borrower:
 
         _idle_through = None
         try:
-            if acted:
-                self._sleep(GIVE_BACK_SEC)
-            before, now = front.get("pid", -1), ax.frontmost_app()
-            changed = before > 0 and now.get("pid", -1) > 0 and now["pid"] != before
-            # The app that Aether brought up goes back at once. Another one is the user's choice,
-            # unless they did nothing.
-            if changed and ((app is not None and now["pid"] == app["pid"])
-                            or (brings is not None and now.get("bundle") == brings)):
-                _activate(before)
-                changed = False
+            self._sleep(GIVE_BACK_SEC)
             if not self._still_idle():
                 return
-            if changed:
+            latest: float | None = self._latest_input()
+            before, now = front.get("pid", -1), ax.frontmost_app().get("pid", -1)
+            if before > 0 and now > 0 and now != before:
                 _activate(before)
-            if acted and pointer is not None:
-                here = screen.cursor_position()
-                if here is not None and not _near(here, pointer):
-                    kbd.move(*pointer)
-            _idle_through = kbd.last_post_at
+            here = screen.cursor_position() if pointer is not None else None
+            if here is not None and not _near(here, pointer):
+                kbd.move(*pointer)
+                latest = None
+            _idle_through = (kbd.last_post_at, latest)
         except Exception:  # noqa: BLE001 (the action is done, and its result counts)
             log.warning("could not put everything back", exc_info=True)
 
 
 def _near(a: tuple[float, float], b: tuple[float, float]) -> bool:
     return max(abs(a[0] - b[0]), abs(a[1] - b[1])) <= POINTER_TOLERANCE_PT
+
+
+@contextmanager
+def hid_lock() -> Iterator[None]:
+    """``HID_LOCK`` for Drive. A borrow can hold it for long, and a STOP in that time counts."""
+    with HID_LOCK:
+        stop_ctl.check()
+        yield
 
 
 def borrower_of(ctx: Any) -> Borrower | None:
@@ -333,7 +414,7 @@ def borrow(ctx: Any, fn: Callable[[], T], **options: Any) -> T:
     borrower = acting_borrower(ctx)
     if borrower is not None:
         return borrower.run(fn, **options)
-    with HID_LOCK:
+    with hid_lock():
         return fn()
 
 

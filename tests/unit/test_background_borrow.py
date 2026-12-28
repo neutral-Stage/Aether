@@ -1,6 +1,9 @@
 """Background's borrow helper: wait until the user is idle, act, put everything back."""
 from __future__ import annotations
 
+import contextlib
+import itertools
+import random
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -32,6 +35,9 @@ class FakeMac:
         self.said: list[tuple[str, str]] = []
         self.activity: list[float] = []     # when the user does something
         self.on_sleep = lambda: None
+        self.counts = True
+        self.user_input = 0.0           # when the user last did something
+        self.posts: list[tuple[float, float]] = []      # when, and how long the user was still
 
     def clock(self) -> float:
         return self.now
@@ -39,7 +45,7 @@ class FakeMac:
     def sleep(self, seconds: float) -> None:
         self.now += seconds
         while self.activity and self.activity[0] <= self.now + 1e-9:
-            self.last_input = self.activity.pop(0)
+            self.last_input = self.user_input = self.activity.pop(0)
         self.on_sleep()
 
     def idle(self) -> float:
@@ -51,9 +57,12 @@ class FakeMac:
         return True
 
     def post(self) -> None:
-        """Aether posts input. The system counts it like the user's."""
+        """Aether posts input. The system counts it like the user's, or not (``counts``)."""
+        kbd.about_to_post()
+        self.posts.append((self.now, self.now - self.user_input))
         kbd.note_post()
-        self.last_input = self.now
+        if self.counts:
+            self.last_input = self.now
 
     def move(self, x: float, y: float) -> None:
         self.log.append(("move", x, y))
@@ -89,6 +98,8 @@ def mac(monkeypatch) -> FakeMac:  # noqa: ANN001
     m = FakeMac()
     monkeypatch.setattr(ex, "user_idle_seconds", m.idle)
     monkeypatch.setattr(ex, "_activate", m.activate)
+    monkeypatch.setattr(ex, "_is_running", lambda pid: pid in APPS)
+    monkeypatch.setattr(kbd, "before_post", None)
     monkeypatch.setattr(ax, "frontmost_app", lambda: dict(m.front))
     monkeypatch.setattr(screen, "cursor_position", lambda: m.pointer)
     monkeypatch.setattr(kbd, "move", m.move)
@@ -198,6 +209,33 @@ def test_a_user_who_comes_back_while_the_app_comes_forward(mac) -> None:  # noqa
     with pytest.raises(ex.Busy):
         mac.borrower(wait_s=0).run(mac.act)
     assert mac.log == [("activate", "Notes"), ("activate", "Safari")]
+
+
+@pytest.mark.parametrize("waits_first", [True, False])
+def test_the_notices_say_what_is_going_on(mac, waits_first) -> None:  # noqa: ANN001
+    """The user comes back during each of two app switches, then is still."""
+    if waits_first:
+        mac.last_input = mac.now
+    backs = [True, True]
+
+    def user() -> None:
+        if mac.front == NOTES and backs:
+            backs.pop()
+            mac.last_input = mac.now
+
+    mac.on_sleep = user
+    mac.borrower().run(lambda: mac.said.append(("ran", "")))
+    first = [PAUSED] if waits_first else []
+    assert mac.said == [*first, WORKING, PAUSED, WORKING, PAUSED, WORKING, ("ran", "")]
+
+    # The same while it gives up in the end.
+    mac.said.clear()
+    mac.sleep(5)
+    mac.on_sleep = lambda: setattr(mac, "last_input", mac.now) if mac.front == NOTES else None
+    with pytest.raises(ex.Busy):
+        mac.borrower(wait_s=5).run(mac.act)
+    assert len(mac.said) >= 3
+    assert all(a != b for a, b in itertools.pairwise(mac.said))
 
 
 def test_gives_up_after_wait_s(mac) -> None:  # noqa: ANN001
@@ -353,6 +391,78 @@ def test_a_typing_user_stops_a_chain_after_the_first_action(mac, every, pause, a
     assert sum(1 for entry in mac.log if entry == ("activate", "Notes")) <= 1      # no flicker
 
 
+@pytest.mark.parametrize("counts", [True, False])
+@pytest.mark.parametrize("every", [0.45, 0.8, 1.5])
+@pytest.mark.parametrize("app", [SAFARI, NOTES])
+def test_slow_typing_stops_a_chain_too(mac, app, every, counts) -> None:  # noqa: ANN001
+    """20 actions in a row that each post several events, 25 times with another rhythm. What the
+    user does between two of the events must not be hidden by the later one. (Only what comes
+    within OWN_POST_SLACK_SEC of an event of Aether's cannot be told from it.)"""
+    def type_word() -> None:
+        for _ in range(4):
+            mac.post()
+            mac.sleep(0.15)
+
+    def click() -> None:
+        mac.act()
+        mac.sleep(0.02)
+        mac.post()
+
+    mac.counts = counts
+    dice = random.Random(7)
+    for _ in range(25):
+        mac.sleep(10)
+        kbd.last_post_at = ex._idle_through = None
+        mac.user_input = mac.last_input = 0.0
+        mac.front = dict(SAFARI)
+        # They begin during the first action or right after it: until then more could follow, as
+        # the user is still. A key goes down and up again, and both count.
+        first = mac.now + dice.uniform(0.01, 0.4)
+        mac.activity = [first + i * every + up for i in range(200) for up in (0.0, 0.08)]
+        b = mac.borrower(wait_s=0, app=app)
+        starts = []
+        for i in range(20):
+            own = mac.posts[-1][0] if mac.posts else -1.0
+            before = len(mac.posts)
+            with contextlib.suppress(ex.Busy):
+                b.run((type_word, mac.key, click)[i % 3])
+            if len(mac.posts) > before:
+                at, still = mac.posts[before]
+                starts.append(at)
+                # Still for 2 s, or nothing from them since Aether's last event.
+                assert still >= 2 - 1e-6 or at - still <= own + ex.OWN_POST_SLACK_SEC + 1e-6
+        mac.activity = []
+        # With another app in front they can be back before the first one.
+        assert (1 if app == SAFARI else 0) <= len(starts) <= 2, starts
+        assert sum(at > first for at in starts) <= 1, (first, starts)
+
+
+@pytest.mark.parametrize("counts", [True, False])
+def test_a_key_between_two_own_events_breaks_the_chain(mac, counts) -> None:  # noqa: ANN001
+    mac.counts = counts
+
+    def two_events() -> None:
+        mac.post()
+        mac.sleep(0.2)
+        mac.post()
+
+    mac.activity = [100.1]
+    b = mac.borrower(wait_s=0, app=SAFARI)
+    b.run(two_events)
+    mac.sleep(1)
+    with pytest.raises(ex.Busy):
+        b.run(mac.key)
+    assert len(mac.posts) == 2
+    mac.sleep(1)                # two seconds after the key it goes on
+    b.run(mac.key)
+    assert kbd.before_post is None
+
+
+def test_a_still_user_where_own_input_does_not_count(mac) -> None:  # noqa: ANN001
+    mac.counts = False
+    assert chain(mac, mac.borrower(wait_s=0), mac.act, times=10) == 10
+
+
 def test_a_waiting_chain_posts_nothing_more_while_the_user_types(mac) -> None:  # noqa: ANN001
     mac.types_every(0.2)
     assert chain(mac, mac.borrower(wait_s=3, app=SAFARI), mac.key, times=5) == 1
@@ -462,17 +572,59 @@ def _user_goes_to_mail(mac: FakeMac) -> None:
     mac.last_input = mac.now
 
 
-@pytest.mark.parametrize("options", [{}, {"needs_app": False, "restore_pointer": False},
-                                     {"needs_app": False, "brings": NOTES["bundle"]}])
-def test_a_user_who_went_to_a_third_app_stays_there(mac, options) -> None:  # noqa: ANN001
+@pytest.mark.parametrize("counts", [True, False])
+@pytest.mark.parametrize("still_after", [0, 1, 4])
+@pytest.mark.parametrize("options", [{}, {"needs_app": False}])
+def test_a_user_who_went_to_a_third_app_stays_there(mac, options, still_after, counts) -> None:  # noqa: ANN001
+    """Also when they only read there for the rest of a long script."""
+    mac.counts = counts
+
     def slow() -> None:
         mac.front = dict(NOTES)
-        mac.sleep(2)
+        mac.sleep(1)
         _user_goes_to_mail(mac)
+        mac.pointer = (77.0, 77.0)
+        mac.sleep(still_after)
 
-    mac.borrower().run(slow, **options)
-    assert mac.front == MAIL
-    assert ("activate", "Safari") not in mac.log
+    b = mac.borrower(wait_s=0)
+    b.run(slow, **options)
+    assert mac.front == MAIL and mac.pointer == (77.0, 77.0)
+    assert mac.log == ([] if options else [("activate", "Notes")])
+    if still_after < 2:
+        with pytest.raises(ex.Busy):        # and the next one waits for the full pause
+            b.run(mac.act)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_a_long_look_ends_without_a_click_when_the_user_came_back(mac, typed) -> None:  # noqa: ANN001
+    """They went to another app, or typed, and sat still for longer than the pause since."""
+    b = mac.borrower(wait_s=0)
+
+    def look_then_click() -> None:
+        mac.sleep(1)
+        mac.last_input = mac.now
+        if not typed:
+            _user_goes_to_mail(mac)
+        mac.sleep(4)
+        b.run(mac.act)
+
+    with pytest.raises(ex.Busy) as e:
+        b.run(look_then_click)
+    assert str(e.value) == ex.BUSY_TEXT
+    assert mac.log == [("activate", "Notes")] and mac.pointer == (5.0, 6.0)
+
+
+def test_a_click_needs_its_app_in_front(mac) -> None:  # noqa: ANN001
+    """Whoever changed it: a notification or another program can, without any input."""
+    b = mac.borrower(wait_s=0)
+
+    def look_then_click() -> None:
+        mac.front = dict(MAIL)
+        b.run(mac.act)
+
+    with pytest.raises(ex.Busy):
+        b.run(look_then_click)
+    assert mac.log == [("activate", "Notes")] and mac.front == MAIL
 
 
 def test_a_user_who_goes_to_a_third_app_while_the_app_comes_forward(mac) -> None:  # noqa: ANN001
@@ -486,14 +638,15 @@ def test_a_user_who_goes_to_a_third_app_while_the_app_comes_forward(mac) -> None
     assert mac.log == [("activate", "Notes")] and mac.front == MAIL
 
 
-def test_an_app_that_a_script_brought_up_goes_back_though_the_user_is_active(mac) -> None:  # noqa: ANN001
+def test_an_app_that_a_script_brought_up_stays_when_the_user_is_active(mac) -> None:  # noqa: ANN001
+    """They may be working in it by now."""
     def script() -> None:
         mac.front = dict(NOTES)
         mac.sleep(1)
         mac.last_input = mac.now
 
-    mac.borrower().run(script, needs_app=False, restore_pointer=False, brings=NOTES["bundle"])
-    assert mac.log == [("activate", "Safari")]
+    mac.borrower().run(script, needs_app=False, restore_pointer=False)
+    assert mac.log == [] and mac.front == NOTES
 
 
 def test_an_unreadable_front_app_gets_no_input(mac, monkeypatch) -> None:  # noqa: ANN001
@@ -620,13 +773,50 @@ def test_background_without_a_borrower_is_refused(mac) -> None:  # noqa: ANN001
         assert mac.log.pop() == "act" and mac.log == []
 
 
+def test_drive_looks_at_stop_once_it_has_the_lock(mac, lock_held) -> None:  # noqa: ANN001
+    """A Drive key that waited behind a long borrow must not come after a STOP."""
+    ended: list[str] = []
+
+    def press() -> None:
+        try:
+            ex.borrow(SimpleNamespace(mode="drive"), mac.act)
+        except stop_ctl.StopRequested:
+            ended.append("stopped")
+
+    t = threading.Thread(target=press)
+    t.start()
+    stop_ctl.set_flag()
+    lock_held()
+    t.join(5)
+    assert ended == ["stopped"] and mac.log == []
+    with pytest.raises(stop_ctl.StopRequested), ex.hid_lock():
+        mac.act()
+    assert mac.log == [] and _lock_is_free()
+
+
+def test_a_working_app_that_was_started_again_is_found_again(mac, monkeypatch) -> None:  # noqa: ANN001
+    b = mac.borrower()
+    again = {**NOTES, "pid": 11}
+    monkeypatch.setitem(APPS, 11, again)
+    monkeypatch.setattr(ax, "list_running_apps", lambda: list(APPS.values()))
+    monkeypatch.delitem(APPS, 10)
+    assert b.working_app == again
+    b.run(mac.act)
+    assert mac.log[0] == ("activate", "Notes") and mac.log[1] == "act"
+    monkeypatch.delitem(APPS, 11)
+    assert b.working_app is None        # it is gone
+    with pytest.raises(ex.NoWorkingApp):
+        b.run(mac.act)
+
+
 def test_a_post_is_noted_where_it_is_posted(monkeypatch) -> None:  # noqa: ANN001
     posted: list[object] = []
     monkeypatch.setattr(kbd, "CGEventPost", lambda _tap, ev: posted.append(ev), raising=False)
     monkeypatch.setattr(kbd, "kCGHIDEventTap", 0, raising=False)
     monkeypatch.setattr(kbd, "_clock", lambda: 42.0)
     monkeypatch.setattr(kbd, "last_post_at", None)
+    monkeypatch.setattr(kbd, "before_post", lambda: posted.append("looked"))
     kbd._post(None)
-    assert kbd.last_post_at is None
+    assert kbd.last_post_at is None and posted == []
     kbd._post("event")
-    assert posted == ["event"] and kbd.last_post_at == 42.0
+    assert posted == ["looked", "event"] and kbd.last_post_at == 42.0

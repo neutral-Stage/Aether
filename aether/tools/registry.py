@@ -401,7 +401,7 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
         if native:
             _set_next_settle(ctx, 0.2)
             return native
-    with executor.HID_LOCK:
+    with executor.hid_lock():
         kbd.click(x, y, button=args.get("button", "left"), count=count)
     return f"Clicked at ({int(x)}, {int(y)})."
 
@@ -460,12 +460,12 @@ def _h_type_text(args: dict, ctx: AgentContext) -> str:
         # Long or non-BMP text: paste (exact, fast), then restore the clipboard.
         from ..effectors import clipboard
 
-        with executor.HID_LOCK:
+        with executor.hid_lock():
             return clipboard.paste_text(text)
     native = _try_native_effector("type_text", args)
     if native:
         return native
-    with executor.HID_LOCK:
+    with executor.hid_lock():
         kbd.type_text(text)
     return f"Typed {len(text)} characters."
 
@@ -654,8 +654,7 @@ def _h_browser_new_tab(args: dict, ctx: AgentContext) -> str:
 def _h_browser_attach(_args: dict, ctx: AgentContext) -> str:
     from ..effectors import chrome_launcher
     result = executor.borrow_unlocked(ctx, chrome_launcher.launch_with_debug_port,
-                                      needs_app=False, restore_pointer=False,
-                                      brings="com.google.Chrome")
+                                      needs_app=False, restore_pointer=False)
     # Switch this run's session to CDP mode so subsequent browser_* attach.
     ctx.browser_attach_mode = "cdp"
     browser_fx.close_session()
@@ -690,8 +689,7 @@ def _h_finish(args: dict, _ctx: AgentContext) -> str:
 def _borrow_script(ctx: AgentContext, script: Callable[[], str], app: str | None = None) -> str:
     """Run a script that can bring an app forward, in Background as one borrow. ``app``: the
     bundle id of the one it works in, which is the working app from then on."""
-    res = executor.borrow_unlocked(ctx, script, needs_app=False, restore_pointer=False,
-                                   brings=app)
+    res = executor.borrow_unlocked(ctx, script, needs_app=False, restore_pointer=False)
     borrower = executor.borrower_of(ctx)
     if borrower is not None and app and not res.startswith("AppleScript error"):
         borrower.set_working_app(background.running_app(app))
