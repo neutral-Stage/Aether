@@ -17,6 +17,9 @@ APPS = {"safari": "Safari", "google chrome": "Google Chrome", "system settings":
         "mail": "Mail", "notes": "Notes", "finder": "Finder"}
 
 
+real_installed_apps = fr.installed_apps
+
+
 @pytest.fixture(autouse=True)
 def installed(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(fr, "installed_apps", lambda: dict(APPS))
@@ -60,15 +63,14 @@ def test_leaves_everything_else_to_the_agent(goal: str) -> None:
 
 
 def test_installed_apps_scans_app_folders(monkeypatch, tmp_path) -> None:  # noqa: ANN001
-    monkeypatch.undo()
     (tmp_path / "Foo Bar.app").mkdir()
     (tmp_path / "notes.txt").write_text("x")
-    fr.installed_apps.cache_clear()
+    real_installed_apps.cache_clear()
     monkeypatch.setattr(fr, "APP_DIRS", (str(tmp_path), str(tmp_path / "missing")))
     try:
-        assert fr.installed_apps() == {"foo bar": "Foo Bar"}
+        assert real_installed_apps() == {"foo bar": "Foo Bar"}
     finally:
-        fr.installed_apps.cache_clear()
+        real_installed_apps.cache_clear()
 
 
 # ---- tools ----------------------------------------------------------------------------

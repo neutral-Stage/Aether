@@ -131,8 +131,8 @@ def test_the_brains_keep_first_words_apart_from_typed_ones(monkeypatch) -> None:
         await rig.brain.user_text("drive mode", spoken=True)
         await rig.brain.user_text("typed")
 
-    _server, early = realtime.connect_slowly(monkeypatch, realtime_early)
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:     # not `undo`, which drops the guards of conftest too
+        _server, early = realtime.connect_slowly(patch, realtime_early)
     for sink in (early, realtime.play(both).sink, pipeline.play(both).sink):
         assert [(t.typed, t.spoken) for t in sink.turns] == [(True, True), (True, False)]
     assert Turn("said").spoken and not Turn("said").typed

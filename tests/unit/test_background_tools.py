@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -100,6 +101,11 @@ class Bench:
         self.mac.activity = [self.mac.now + i / 2 for i in range(1, 100)]
 
 
+def _with_run(run: Any) -> SimpleNamespace:
+    """The ``subprocess`` module with another ``run``."""
+    return SimpleNamespace(**{**vars(subprocess), "run": run})
+
+
 @pytest.fixture
 def bench(mac, monkeypatch, tmp_path) -> Bench:  # noqa: ANN001, F811
     b = Bench(mac)
@@ -112,12 +118,15 @@ def bench(mac, monkeypatch, tmp_path) -> Bench:  # noqa: ANN001, F811
                         b.note("script", applescript.AppleScriptResult(0, "done", "")))
     monkeypatch.setattr(chrome_launcher, "launch_with_debug_port", b.note("chrome", "Relaunched."))
 
-    def run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+    def run_command(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess:
         b.commands.append(argv)
         b.did.append((argv[0], b.borrower.inside))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    # The effectors' own ``subprocess``, not the shared module: another thread that runs a command
+    # would land in ``did``.
+    for module in (apps, clipboard, system):
+        monkeypatch.setattr(module, "subprocess", _with_run(run_command))
     # The handlers' own ``time``, not the shared module: another thread that sleeps (the fleet's
     # watchdog) would move the fake clock.
     for module in (dt, system, clipboard):
@@ -201,6 +210,15 @@ def test_the_sleep_of_another_thread_does_not_move_the_clock(bench) -> None:  # 
     t.start()
     t.join()
     assert bench.mac.now == before
+
+
+def test_a_command_of_another_thread_is_not_noted(bench) -> None:  # noqa: ANN001
+    ran: list[int] = []
+    t = threading.Thread(target=lambda: ran.append(
+        subprocess.run([sys.executable, "-c", "raise SystemExit(3)"]).returncode))  # noqa: S603
+    t.start()
+    t.join()
+    assert ran == [3] and bench.did == [] and bench.commands == []
 
 
 def _site_native(b: Bench, monkeypatch) -> None:  # noqa: ANN001
@@ -402,7 +420,7 @@ def test_open_app_does_not_activate_in_background_and_sets_the_working_app(
         raise subprocess.CalledProcessError(1, "open", stderr="no such app")
 
     bench.borrower.set_working_app(NOTES)
-    monkeypatch.setattr(subprocess, "run", fails)
+    monkeypatch.setattr(apps, "subprocess", _with_run(fails))
     assert bench.call("open_app", {"name": "Mail"}).startswith("Failed to open")
     assert bench.borrower.working_app == NOTES
 
