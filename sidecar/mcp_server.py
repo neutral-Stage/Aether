@@ -129,16 +129,19 @@ def _tool_call(cfg: dict, params: dict) -> dict:
         try:
             result = _registry().dispatch(name, args, _ctx)
         finally:
-            if _ctx.borrower is not None:
-                _working_app = _ctx.borrower.working_app
-                _ctx.borrower = None
+            # First off the context, so that no failure here leaves it to a later Drive call.
+            borrower, _ctx.borrower = _ctx.borrower, None
+            if borrower is not None:
+                _working_app = borrower.working_app
     AuditLog.get().record("mcp_tool_call", tool=name, tool_args=args, summary=result[:200])
     is_error = result.startswith("ERROR") or result.startswith("blocked:")
     return {"content": [{"type": "text", "text": result}], "isError": is_error}
 
 
 def _handle(method: str, req_id: Any, params: dict, cfg: dict) -> dict:
+    global _working_app
     if method == "initialize":
+        _working_app = None     # that of the client before
         return _ok(req_id, {
             "protocolVersion": params.get("protocolVersion", _PROTOCOL_VERSION),
             "capabilities": {"tools": {}},

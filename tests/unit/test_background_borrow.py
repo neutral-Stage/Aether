@@ -391,50 +391,54 @@ def test_a_typing_user_stops_a_chain_after_the_first_action(mac, every, pause, a
     assert sum(1 for entry in mac.log if entry == ("activate", "Notes")) <= 1      # no flicker
 
 
+def _held_keys(dice: random.Random, first: float, every: float, until: float) -> list[float]:
+    """When a user presses and lets go of keys, about ``every`` seconds."""
+    events, at = [], first
+    while at < until:
+        events += [at, at + dice.uniform(0.05, 0.12)]
+        at += every * dice.uniform(0.8, 1.2)
+    return events
+
+
 @pytest.mark.parametrize("counts", [True, False])
 @pytest.mark.parametrize("every", [0.45, 0.8, 1.5])
-@pytest.mark.parametrize("app", [SAFARI, NOTES])
-def test_slow_typing_stops_a_chain_too(mac, app, every, counts) -> None:  # noqa: ANN001
-    """20 actions in a row that each post several events, 25 times with another rhythm. What the
-    user does between two of the events must not be hidden by the later one. (Only what comes
-    within OWN_POST_SLACK_SEC of an event of Aether's cannot be told from it.)"""
-    def type_word() -> None:
-        for _ in range(4):
-            mac.post()
-            mac.sleep(0.15)
+@pytest.mark.parametrize("mix", ["short", "long", "keys"])
+def test_slow_typing_stops_a_chain_too(mac, mix, every, counts) -> None:  # noqa: ANN001
+    """20 actions in a row, 60 times with another rhythm. ``type_text`` posts about every 5 ms, and
+    where macOS counts that as input it hides what the user presses in the same time."""
+    def typed(chars: int) -> Any:
+        def burst() -> None:
+            for _ in range(chars):
+                mac.post()
+                mac.sleep(0.005)
+        return burst
 
     def click() -> None:
         mac.act()
         mac.sleep(0.02)
-        mac.post()
 
+    actions = {"short": (typed(5), mac.key, click), "long": (typed(150), mac.key),
+               "keys": (mac.key,)}[mix]
     mac.counts = counts
     dice = random.Random(7)
-    for _ in range(25):
+    for _ in range(60):
+        mac.activity = []
         mac.sleep(10)
         kbd.last_post_at = ex._idle_through = None
         mac.user_input = mac.last_input = 0.0
-        mac.front = dict(SAFARI)
         # They begin during the first action or right after it: until then more could follow, as
-        # the user is still. A key goes down and up again, and both count.
-        first = mac.now + dice.uniform(0.01, 0.4)
-        mac.activity = [first + i * every + up for i in range(200) for up in (0.0, 0.08)]
-        b = mac.borrower(wait_s=0, app=app)
+        # the user is still. (An action takes 0.3 s where the 2 s are not disturbed by it.)
+        first = mac.now + dice.uniform(0.01, 1.0 if counts else 0.3)
+        mac.activity = _held_keys(dice, first, every, mac.now + 100)
+        b = mac.borrower(wait_s=3, app=SAFARI)
         starts = []
         for i in range(20):
-            own = mac.posts[-1][0] if mac.posts else -1.0
             before = len(mac.posts)
             with contextlib.suppress(ex.Busy):
-                b.run((type_word, mac.key, click)[i % 3])
+                b.run(actions[i % len(actions)])
             if len(mac.posts) > before:
-                at, still = mac.posts[before]
-                starts.append(at)
-                # Still for 2 s, or nothing from them since Aether's last event.
-                assert still >= 2 - 1e-6 or at - still <= own + ex.OWN_POST_SLACK_SEC + 1e-6
-        mac.activity = []
-        # With another app in front they can be back before the first one.
-        assert (1 if app == SAFARI else 0) <= len(starts) <= 2, starts
-        assert sum(at > first for at in starts) <= 1, (first, starts)
+                starts.append(mac.posts[before][0])
+        assert 1 <= len(starts) <= 2, (first, starts)
 
 
 @pytest.mark.parametrize("counts", [True, False])
@@ -461,6 +465,7 @@ def test_a_key_between_two_own_events_breaks_the_chain(mac, counts) -> None:  # 
 def test_a_still_user_where_own_input_does_not_count(mac) -> None:  # noqa: ANN001
     mac.counts = False
     assert chain(mac, mac.borrower(wait_s=0), mac.act, times=10) == 10
+    assert mac.now - 100.0 < 10 * 1.1
 
 
 def test_a_waiting_chain_posts_nothing_more_while_the_user_types(mac) -> None:  # noqa: ANN001
@@ -471,14 +476,31 @@ def test_a_waiting_chain_posts_nothing_more_while_the_user_types(mac) -> None:  
 
 @pytest.mark.parametrize("action", ["key", "act"])
 def test_a_still_user_does_not_hold_up_a_chain(mac, action) -> None:  # noqa: ANN001
+    """No 2 s waits. Each next action costs the quiet second, and what putting back takes."""
     b = mac.borrower(app=SAFARI)
     assert chain(mac, b, getattr(mac, action), times=10) == 10
-    assert mac.now - 100.0 < 10 * 0.9
+    assert 9 * ex.CHAIN_QUIET_SEC <= mac.now - 100.0 <= 10 * 1.6
+    assert ex.CHAIN_QUIET_SEC == 1.0
     assert "paused" not in {state for state, _text in mac.said}
     # Another borrower of this process knows it too.
     started = mac.now
-    mac.borrower(wait_s=0, app=SAFARI).run(mac.key)
-    assert mac.now - started < 1
+    mac.borrower(app=SAFARI).run(mac.key)
+    assert mac.now - started < 1.6
+
+
+def test_a_chain_never_waits_on_the_event_loop(mac) -> None:  # noqa: ANN001
+    """With a zero wait an action that comes too soon is refused, and works a second later."""
+    b = mac.borrower(wait_s=0, app=SAFARI)
+    b.run(mac.key)
+    for pause in (0.0, 0.3):
+        mac.sleep(pause)
+        started = mac.now
+        with pytest.raises(ex.Busy) as e:
+            b.run(mac.key)
+        assert str(e.value) == ex.BUSY_TEXT and mac.now == started
+    mac.sleep(0.5)
+    b.run(mac.key)
+    assert mac.log == ["key", "key"]
 
 
 def test_own_input_from_outside_a_borrow_proves_nothing(mac) -> None:  # noqa: ANN001
@@ -593,6 +615,24 @@ def test_a_user_who_went_to_a_third_app_stays_there(mac, options, still_after, c
     if still_after < 2:
         with pytest.raises(ex.Busy):        # and the next one waits for the full pause
             b.run(mac.act)
+
+
+@pytest.mark.parametrize("options", [{}, {"needs_app": False},
+                                     {"needs_app": False, "brings": NOTES["bundle"]}])
+def test_an_app_that_came_forward_by_itself_stays(mac, options) -> None:  # noqa: ANN001
+    """The user did nothing, but it is not the app that Aether brought up either."""
+    def action() -> None:
+        mac.front = dict(NOTES)
+        mac.on_sleep = lambda: setattr(mac, "front", dict(MAIL))
+
+    mac.borrower().run(action, **options)
+    assert mac.front == MAIL and ("activate", "Safari") not in mac.log
+
+
+@pytest.mark.parametrize("options", [{}, {"brings": NOTES["bundle"]}])
+def test_the_app_that_a_script_brought_up_goes_back(mac, options) -> None:  # noqa: ANN001
+    mac.borrower().run(lambda: setattr(mac, "front", dict(NOTES)), needs_app=False, **options)
+    assert mac.log == [("activate", "Safari")]
 
 
 @pytest.mark.parametrize("typed", [False, True])

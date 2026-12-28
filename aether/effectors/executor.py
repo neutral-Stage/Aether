@@ -40,6 +40,8 @@ POLL_SEC = 0.1              # how often a borrower looks whether the user is idl
 OWN_POST_SLACK_SEC = 0.05   # between when Aether noted a post and when the system saw it
 SAME_INPUT_SEC = 0.02       # two readings of when the latest input was are the same one
 OWN_POST_QUIET_SEC = 0.3    # after a post, before it can be told whether the user did something
+CHAIN_QUIET_SEC = 1.0       # the same before the next borrow: what Aether types can hide a key,
+                            # so there has to be time to see the user's next one
 SETTLE_SEC = 0.4            # for an app to come to the front
 GIVE_BACK_SEC = 0.1         # for posted input to arrive before the front app changes again
 POINTER_TOLERANCE_PT = 2.0
@@ -158,7 +160,7 @@ def _judge_idle(now: float) -> bool | None:
     if now - idle > limit:
         _idle_through = None
         return False
-    return None if now - posted < OWN_POST_QUIET_SEC else True
+    return None if now - posted < CHAIN_QUIET_SEC else True
 
 
 def _is_running(pid: Any) -> bool:
@@ -212,12 +214,13 @@ class Borrower:
             key: app.get(key) for key in ("name", "pid", "bundle")}
 
     def run(self, fn: Callable[[], T], *, needs_app: bool = True, restore_pointer: bool = True,
-            app: dict | None = None) -> T:
+            app: dict | None = None, brings: str | None = None) -> T:
         """Wait for the user to pause, run ``fn`` with the working app in front, and put the
         front app and the pointer back.
 
-        ``needs_app=False``: ``fn`` finds its app itself. ``app``: use this one instead of the
-        working app. ``restore_pointer=False``: leave the pointer where it is after ``fn``.
+        ``needs_app=False``: ``fn`` finds its app itself, and ``brings`` is the bundle id of the
+        one it brings forward, when known. ``app``: use this one instead of the working app.
+        ``restore_pointer=False``: leave the pointer where it is after ``fn``.
         Inside another ``run`` it is part of that one, and goes through ``check_still_idle``.
         """
         if self._acting == threading.get_ident():
@@ -237,14 +240,16 @@ class Borrower:
                     # Another action may have come between.
                     self._check(stops)
                     if _judge_idle(self._clock()):
-                        done, result = self._borrow(fn, app, restore_pointer, stops)
+                        done, result = self._borrow(fn, app, brings, restore_pointer, stops)
                         if done:
                             return result
                         told = False        # it said "working", and now it waits again
                     idle = False
                 finally:
                     HID_LOCK.release()
-            # An undecided answer comes within OWN_POST_QUIET_SEC, so that is waited for always.
+            if idle is None and not self.may_wait:
+                raise Busy()
+            # An undecided answer comes within CHAIN_QUIET_SEC, so that is waited for.
             if idle is not None:
                 if self._clock() >= deadline:
                     raise Busy(LOCKED_TEXT if idle else BUSY_TEXT)
@@ -265,8 +270,8 @@ class Borrower:
         if self._came_back:
             raise Busy()
 
-    def _borrow(self, fn: Callable[[], T], app: dict | None, restore_pointer: bool,
-                stops: int) -> tuple[bool, T | None]:
+    def _borrow(self, fn: Callable[[], T], app: dict | None, brings: str | None,
+                restore_pointer: bool, stops: int) -> tuple[bool, T | None]:
         """One try, with the lock held and the user idle. (False, None): they came back before
         ``fn`` ran."""
         from ..perception import accessibility as ax
@@ -296,7 +301,9 @@ class Borrower:
             kbd.before_post = None
             self._acting = self._app = None
             if acted:
-                self._give_back(front, pointer)
+                # What a script brought up is what is in front as it ends, unless it is known.
+                ours = app or ({"bundle": brings} if brings else ax.frontmost_app())
+                self._give_back(front, ours, pointer)
             else:
                 self._give_app_back(front, app)
 
@@ -355,9 +362,10 @@ class Borrower:
                     and app["pid"] == ax.frontmost_app().get("pid") != front["pid"]:
                 _activate(front["pid"])
 
-    def _give_back(self, front: dict, pointer: tuple[float, float] | None) -> None:
-        """After ``fn``. When the user did nothing, what is in front and where the pointer is are
-        Aether's doing, and go back. When they did anything, both are theirs."""
+    def _give_back(self, front: dict, ours: dict, pointer: tuple[float, float] | None) -> None:
+        """After ``fn``. ``ours`` is the app that Aether brought up: while it is in front and the
+        user did nothing, the one before it comes back, and the pointer goes back. When they did
+        anything, both are theirs."""
         global _idle_through
         from ..perception import accessibility as ax
         from ..perception import screen
@@ -369,8 +377,9 @@ class Borrower:
             if not self._still_idle():
                 return
             latest: float | None = self._latest_input()
-            before, now = front.get("pid", -1), ax.frontmost_app().get("pid", -1)
-            if before > 0 and now > 0 and now != before:
+            before, now = front.get("pid", -1), ax.frontmost_app()
+            key = "pid" if ours.get("pid") else "bundle"
+            if before > 0 and now.get("pid", -1) not in (-1, before) and now.get(key) == ours[key]:
                 _activate(before)
             here = screen.cursor_position() if pointer is not None else None
             if here is not None and not _near(here, pointer):

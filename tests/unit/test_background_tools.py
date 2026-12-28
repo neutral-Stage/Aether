@@ -801,6 +801,8 @@ def test_mcp_keeps_its_working_app_between_calls(bench, doors, monkeypatch) -> N
     assert typed[-1] == "hello in Notes"
     bench.mac.front = dict(SAFARI)
     assert not doors.mcp("click", {"app": "Safari", **POINT})[1]
+    assert doors.mcp(*hello) == (ex.BUSY_TEXT, True)    # too soon after the click to know
+    bench.mac.sleep(1)
     doors.mcp(*hello)
     assert typed[-1] == "hello in Safari"
 
@@ -808,6 +810,28 @@ def test_mcp_keeps_its_working_app_between_calls(bench, doors, monkeypatch) -> N
     monkeypatch.delitem(APPS, SAFARI["pid"])
     bench.mac.front = dict(MAIL)
     assert doors.mcp(*hello) == (ex.NO_APP_TEXT, True)
+
+
+def test_a_new_mcp_client_starts_without_an_app(bench, doors, sidecar_client) -> None:  # noqa: ANN001
+    mode.store("background")
+    doors.mcp("open_app", {"name": "Notes"})
+    assert doors.mcp(*KEY) == ("Pressed a.", False)
+    sidecar_client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                      "params": {}})
+    bench.still()
+    assert doors.mcp(*KEY) == (ex.NO_APP_TEXT, True)
+
+
+def test_a_failure_leaves_no_borrower_for_a_later_drive_call(doors, monkeypatch) -> None:  # noqa: ANN001
+    def broken(_pid: int) -> bool:
+        raise OSError("no process list")
+
+    mode.store("background")
+    doors.mcp("open_app", {"name": "Notes"})
+    monkeypatch.setattr(ex, "_is_running", broken)
+    with pytest.raises(OSError, match="no process list"):
+        doors.mcp("open_app", {"name": "Notes"})
+    assert doors.ctx.borrower is None
 
 
 def test_replay_keeps_its_working_app_for_all_steps(bench, doors, monkeypatch) -> None:  # noqa: ANN001
@@ -1050,6 +1074,19 @@ def test_what_opens_a_url_or_file_is_the_working_app(bench, monkeypatch, tmp_pat
     bench.borrower.set_working_app(NOTES)
     assert bench.call("open_path", {"path": "/no/such/file"}).startswith("ERROR")
     assert bench.borrower.working_app == NOTES
+
+
+def test_a_slow_launch_says_what_to_do(bench, monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    from aether.effectors import system
+
+    hint = " It is still starting: name it with app= or open it again before you type."
+    monkeypatch.setattr(system, "default_app", lambda target: "com.example.slow")
+    path = str(tmp_path)
+    assert bench.call("open_path", {"path": path}) == f"Opened {path}." + hint
+    assert bench.call("open_path", {"path": path, "app": "Slow"}) == f"Opened {path} in Slow." + hint
+    assert bench.call("open_url", {"url": "https://a.b"}) == "Opened https://a.b." + hint
+    monkeypatch.setattr(system, "default_app", lambda target: "")     # not known what opened it
+    assert bench.call("open_url", {"url": "https://a.b"}) == "Opened https://a.b."
 
 
 def test_the_event_loop_does_not_wait_for_an_app(bench, monkeypatch) -> None:  # noqa: ANN001

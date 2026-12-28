@@ -67,35 +67,35 @@ def follow_app(name: str, impact: str, args: Any, ctx: Any) -> None:
         borrower.set_working_app(info)
 
 
-def work_in_opened(name: str, ctx: "AgentContext") -> None:
+def work_in_opened(name: str, res: str, ctx: "AgentContext") -> str:
     """The app that was just opened becomes the working app, once it runs. One that cannot be
-    found leaves none, so that nothing goes to the wrong app."""
+    found leaves none, so that nothing goes to the wrong app, and the result says what to do.
+    ``name`` is '' when it is not known what opened."""
     if name and ctx.borrower.may_wait:      # else this is the sidecar's event loop
         wait_until(lambda: running_app(name) is not None, timeout=OPEN_WAIT_SEC)
     ctx.borrower.set_working_app(running_app(name) if name else None)
+    if name and ctx.borrower.working_app is None:
+        return STARTING.format(opened=res.removesuffix("."))
+    return res
 
 
 def open_app(name: str, ctx: "AgentContext") -> str:
     res = apps.open_app(name, activate=False)
-    if not res.startswith("Failed"):
-        work_in_opened(name, ctx)
-        if ctx.borrower.working_app is None:
-            return STARTING.format(opened=res)
-    return res
+    return res if res.startswith("Failed") else work_in_opened(name, res, ctx)
 
 
 def open_path(path: str, app: str | None, ctx: "AgentContext") -> str:
     res = system.open_path(path, app=app, activate=False)
-    if not res.startswith("ERROR"):
-        work_in_opened(app or system.default_app(os.path.expanduser(path)), ctx)
-    return res
+    if res.startswith("ERROR"):
+        return res
+    return work_in_opened(app or system.default_app(os.path.expanduser(path)), res, ctx)
 
 
 def open_url(url: str, ctx: "AgentContext") -> str:
     res = system.open_url(url, activate=False)
-    if not res.startswith("ERROR"):
-        work_in_opened(system.default_app(url), ctx)
-    return res
+    if res.startswith("ERROR"):
+        return res
+    return work_in_opened(system.default_app(url), res, ctx)
 
 
 # ---- targets -------------------------------------------------------------------------------

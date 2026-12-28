@@ -79,7 +79,7 @@ def focus_window(app: str, title_contains: str | None = None, *, ctx: Any = None
                    f"perform action \"AXRaise\" of (first window whose name contains "
                    f"{_as_quote(title_contains)})")
     res = executor.borrow_unlocked(ctx, lambda: run_applescript(script), needs_app=False,
-                                   restore_pointer=False)
+                                   restore_pointer=False, brings=info.get("bundle"))
     return (f"Focused {name}." if res.returncode == 0
             else f"ERROR: could not focus {name}: {res.summary(200)}")
 
