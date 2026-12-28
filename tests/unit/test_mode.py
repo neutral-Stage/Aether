@@ -162,9 +162,13 @@ def test_the_shipped_config_and_schema() -> None:
         assert validate_config({"agent": bad}), bad
 
 
-@pytest.mark.parametrize("argv,expected", [([], "drive"), (["--mode", "guide"], "guide")])
-def test_the_command_line_sets_the_default(
-        monkeypatch: pytest.MonkeyPatch, argv: list[str], expected: str) -> None:
+@pytest.mark.parametrize("argv,stored,expected", [
+    ([], None, "drive"), ([], "dry_run", "dry_run"),
+    (["--mode", "guide"], None, "guide"), (["--mode", "guide"], "drive", "guide")])
+def test_the_command_line_sets_the_mode_of_the_run(
+        monkeypatch: pytest.MonkeyPatch, argv: list[str], stored: str | None,
+        expected: str) -> None:
+    """``--mode`` wins for this run; without it the stored mode applies."""
     from aether import app
 
     built: list[Config] = []
@@ -186,6 +190,8 @@ def test_the_command_line_sets_the_default(
     monkeypatch.setattr(app, "Agent", FakeAgent)
     monkeypatch.setattr(app, "HUD", FakeHUD)
     monkeypatch.setattr(app.stop_ctl, "start_hotkey_monitor", lambda **_kw: None)
+    if stored:
+        mode.store(stored)
     assert app.main(["--text", "hi", "--local-only", "--no-preflight", *argv]) == 0
     assert built[0].get("agent", "mode") == expected
-    assert mode.current() == expected
+    assert mode.current() == (stored or expected)      # the flag is not stored

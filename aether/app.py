@@ -5,7 +5,7 @@ Examples:
   python -m aether.app                # interactive text REPL
   python -m aether.app --voice        # push-to-talk voice loop
   python -m aether.app --careful ...  # confirm before every action
-  python -m aether.app --mode dry_run # default mode: dry_run, background, drive, guide
+  python -m aether.app --mode dry_run # mode of this run: dry_run, background, drive, guide
   python -m aether.app --no-hud ...   # disable overlay HUD
 """
 from __future__ import annotations
@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--careful", action="store_true",
                         help="confirm before every action")
     parser.add_argument("--mode", choices=mode_ctl.MODES,
-                        help="the default mode (a mode switched in the app still wins)")
+                        help="the mode of this run (without it: the mode set in the app)")
     parser.add_argument("--no-hud", action="store_true", help="disable the overlay HUD")
     parser.add_argument("--local-only", action="store_true",
                         help="prefer local model (Ollama); cloud fallback if needed")
@@ -71,6 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode:
         cfg.raw.setdefault("agent", {})["mode"] = args.mode
     mode_ctl.set_default(mode_ctl.default_mode(cfg))
+    if not args.mode:
+        cfg.raw.setdefault("agent", {})["mode"] = mode_ctl.current(cfg)
 
     if not cfg.has_cloud_llm() and not cfg.local_only:
         print("ERROR: No cloud LLM API key set. Copy .env.example to .env and add a provider key.")

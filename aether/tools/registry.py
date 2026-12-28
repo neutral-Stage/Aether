@@ -20,10 +20,14 @@ from ..effectors import executor
 from ..effectors.settle import wait_until
 from ..tools import delegation as delegate_fx
 from ..core import fast_router
+from ..core import mode as mode_ctl
 from ..core import stop as stop_ctl
 from ..core.policy import normalize_file_roots
 
 Handler = Callable[[dict, "AgentContext"], str]
+
+# What ``Registry.dispatch`` answers for a call that the mode does not allow.
+BACKSTOP = "ERROR: not done. Aether is in {label} mode."
 
 
 @dataclass
@@ -51,12 +55,19 @@ class AgentContext:
     # A handler whose path needs a different pause from its tool's ``settle``
     # sets this; dispatch reads and clears it.
     next_settle: float | None = None
+    # The mode of the run (core/mode.py). None: the mode that is stored when a tool is called.
+    mode: str | None = None
 
 
 def _set_next_settle(ctx: Any, seconds: float | None) -> None:
     # A context that cannot take attributes just gets the tool's own pause.
     with contextlib.suppress(AttributeError):
         ctx.next_settle = seconds
+
+
+def mode_of(ctx: Any) -> str:
+    """The mode a handler runs in: that of the run, or the stored one when ``ctx`` has none."""
+    return mode_ctl.normalize(getattr(ctx, "mode", None) or mode_ctl.current())
 
 
 @dataclass
@@ -199,6 +210,12 @@ class Registry:
             return f"Unknown tool: {name}"
         if spec.handler is None:
             return f"Tool {name} has no handler."
+        # The last stop for every caller. The agent loop has a gate of its own, which knows
+        # the impact of the single call; here only that of the tool is known.
+        mode = mode_of(ctx)
+        if not mode_ctl.acts(mode) and mode_ctl.is_acting_call(
+                name, spec.impact, args if isinstance(args, dict) else {}):
+            return BACKSTOP.format(label=mode_ctl.LABELS[mode])
         _set_next_settle(ctx, None)
         try:
             result = spec.handler(args, ctx)

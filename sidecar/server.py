@@ -536,6 +536,9 @@ async def _run_agent_task(
     cfg.raw.setdefault("hud", {})["enabled"] = False
     if narrate:
         cfg.raw.setdefault("agent", {})["narrate"] = True
+    # Read once the run is registered: a switch from here on finds the run and stops it.
+    run_mode = mode_ctl.current(cfg)
+    cfg.raw.setdefault("agent", {})["mode"] = run_mode
 
     stream_summary = percept_store.summary_for_context()
     # Per-run HUD so concurrent runs don't fight over one bound queue.
@@ -563,7 +566,7 @@ async def _run_agent_task(
     reset_stop = (len(_run_registry.active()) <= 1  # this run is already registered
                   and not _still_stopping())
     await _broadcast({"type": "run_start", "run_id": run_id, "goal": goal,
-                      "session_id": session_id})
+                      "session_id": session_id, "mode": run_mode})
 
     async def pump_events() -> None:
         while True:
@@ -1235,7 +1238,8 @@ async def _broadcast_instant(state: RunState, instant: instant_api.InstantResult
     about = {"run_id": state.run_id, "instant": True, "label": instant.label}
     if session_id:
         about["session_id"] = session_id
-    await _broadcast({"type": "run_start", "goal": state.goal, **about})
+    await _broadcast({"type": "run_start", "goal": state.goal, "mode": mode_ctl.current(),
+                      **about})
     await _broadcast({"type": "hud", **state.last_hud})
     await _broadcast({"type": "done", "result": instant.result,
                       "world": state.world_snapshot, **about})
@@ -1825,7 +1829,7 @@ async def run_agent(
 
     async def run_coro(event_queue: asyncio.Queue[dict[str, Any]]) -> None:
         event_queue.put_nowait({"type": "run_start", "run_id": run_id, "goal": goal,
-                                "session_id": session_id})
+                                "session_id": session_id, "mode": mode_ctl.current(cfg)})
         await _run_agent_task(
             run_id,
             goal,

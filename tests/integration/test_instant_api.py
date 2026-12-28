@@ -92,7 +92,7 @@ def test_run_instant_emits_run_start_hud_done_and_builds_no_agent(
     start, hud, done = events(resp)
     run_id = start["run_id"]
     assert start == {"type": "run_start", "run_id": run_id, "goal": "scroll down",
-                     "instant": True, "label": "Scrolled down"}
+                     "mode": "drive", "instant": True, "label": "Scrolled down"}
     assert hud == {"type": "hud", "step": "Scrolled down", "last_action": "Scrolled down"}
     assert done == {"type": "done", "run_id": run_id, "result": "", "instant": True,
                     "label": "Scrolled down",

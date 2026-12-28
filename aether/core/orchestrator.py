@@ -31,6 +31,7 @@ from .prompt_context import frame, with_context
 from .providers import endpoint_url, is_loopback_url
 from .planner import plan_goal, replan
 from . import drafts
+from . import mode as mode_ctl
 from . import session_grants
 from . import stop as stop_ctl
 from .audit_log import AuditLog
@@ -122,6 +123,12 @@ _SECRET_ASK_RE = re.compile(
 CUT_OFF_NOTE = ("Your reply was cut off here. Nothing after this ran. Look at the current state "
                 "before you go on.")
 NOT_RUN = "This did not run."
+# What the model gets for a call that its mode held back (Agent._mode_gate). Not failures: a
+# batch goes on to its next item.
+DRY_RESULT = "DRY RUN: would {desc}. Nothing was done."
+DRY_WOULD_ASK = " It would ask you first."
+GUIDE_RESULT = ("Guide mode: nothing was done. Point at it with point_at and tell the user "
+                "what to do.")
 REPEATED_ID = ("This did not run: its call id repeats that of an earlier call in the same reply. "
                "Make the call again if it is still needed.")
 REPLAN_NOTE = ("The last action did not produce the expected result. "
@@ -207,6 +214,8 @@ class Agent:
         hud: "HUD | None" = None,
     ):
         self.cfg = config
+        # Read once, so that a run keeps the mode it started with (core/mode.py).
+        self.mode: str = mode_ctl.normalize(config.get("agent", "mode", default="drive"))
         self.confirm_async: Callable[[str], Awaitable[bool]] | None = None
         # Outgoing messages: (description, draft fields) -> (approved, the user's edits).
         self.confirm_draft_async: Callable[[str, list[dict]],
@@ -306,6 +315,7 @@ class Agent:
             browser_headless=config.browser_headless,
             browser_attach_mode=config.browser_attach_mode,
             browser_cdp_url=config.browser_cdp_url,
+            mode=self.mode,
         )
         self.ctx.locate = self._locate
 
@@ -405,6 +415,37 @@ class Agent:
                                  (time.perf_counter() - self._first_action_from) * 1000)
             self._first_action_from = None
 
+    def _focus_for(self, name: str, args: dict) -> FocusState:
+        """Where this call's input would land, as the policy wants it."""
+        focus = self.focus.state()
+        if name in ("click", "click_mark"):
+            focus = focus.with_label(self._click_label(args, name))
+        return focus
+
+    def _held_back(self, name: str, spec: ToolSpec | None, args: dict) -> bool:
+        """Whether the mode does not let this call happen: it acts, and the mode does not."""
+        if spec is None or mode_ctl.acts(self.mode):
+            return False
+        impact = self.policy.impact_of(spec, args, self._focus_for(name, args))
+        return mode_ctl.is_acting_call(name, impact, args)
+
+    def _mode_gate(self, name: str, spec: ToolSpec, args: dict, desc: str, *,
+                   step: int, rid: str) -> CallOutcome | None:
+        """What an acting call gives in Dry-run and Guide, where it does not happen; None when
+        the call may go on. Asks nothing and leaves the grants alone."""
+        if not self._held_back(name, spec, args):
+            return None
+        if self.mode == "dry_run":
+            focus = self._focus_for(name, args)
+            would_ask = (self.policy.requires_confirm(spec, args, focus)
+                         or self.policy.is_rule_of_two_risk(
+                             spec, args, self._context_is_untrusted(), focus))
+            text = DRY_RESULT.format(desc=desc) + (DRY_WOULD_ASK if would_ask else "")
+        else:
+            text = GUIDE_RESULT
+        print(f"   ↳ {text}")
+        return CallOutcome(text)
+
     async def _execute_call(self, name: str, args: dict, *, step: int, rid: str,
                             in_batch: bool = False) -> CallOutcome:
         """Validate, gate, dispatch and verify ONE tool call.
@@ -418,18 +459,24 @@ class Agent:
         self._tool_began = False
         self._check_stop(over)
         args = args if isinstance(args, dict) else {}
-        self.world.record_tool_call(name, args)
+        spec = self.registry.get(name)
+        # A call that the mode holds back does not happen, so nothing keeps, shows or says it
+        # as an action. Of a batch, the items that do run speak for themselves.
+        held_back = self._held_back(name, spec, args) or (
+            name == BATCH_TOOL and not mode_ctl.acts(self.mode))
+        if not held_back:
+            self.world.record_tool_call(name, args)
         desc = self.registry.describe_call(name, args)
         print(f"→ step {step}: {desc}")
-        self.world.record_action(desc)
-        self._hud_update(step=desc, last_action=desc)
+        if not held_back:
+            self.world.record_action(desc)
+            self._hud_update(step=desc, last_action=desc)
 
-        if self.cfg.narrate and name not in (
+        if self.cfg.narrate and not held_back and name not in (
             "get_screen_context", "finish", "analyze_screen", BATCH_TOOL,
         ):
             await self.say_async(desc)
 
-        spec = self.registry.get(name)
         # A batch with a broken tail still runs its good leading items.
         broken_batch = (name == BATCH_TOOL and INVALID_ARGS_KEY in args
                         and bool(batch_items(args)[0]))
@@ -455,6 +502,9 @@ class Agent:
         if name == "point_at":
             return await self._point_at(args, step=step)
         if name == "make_tool" and spec:
+            gated = self._mode_gate(name, spec, args, desc, step=step, rid=rid)
+            if gated is not None:
+                return gated
             return await self._make_tool(spec, args, step=step, rid=rid)
 
         from ..tools import integration_tools
@@ -473,10 +523,12 @@ class Agent:
                                "(policy.approved_file_roots).", error=True)
 
         untrusted = self._context_is_untrusted()
-        focus = self.focus.state()
-        if spec and name in ("click", "click_mark"):
-            focus = focus.with_label(self._click_label(args, name))
+        focus = self._focus_for(name, args)
         ro2 = bool(spec and self.policy.is_rule_of_two_risk(spec, args, untrusted, focus))
+        if spec:
+            gated = self._mode_gate(name, spec, args, desc, step=step, rid=rid)
+            if gated is not None:
+                return gated
         # Ask once per identical payload per run, or not at all when the user
         # approved it for the whole conversation. Applies ONLY to rule-of-two
         # confirmations — never to destructive or careful mode, and never to
@@ -566,7 +618,9 @@ class Agent:
         self.ctx.pending_images = []
         self._mark_first_action()
         self._tool_began = True
-        if name.startswith("my_") and self.toolsmith.enabled:
+        # Without a spec the gate had nothing to judge, and this looks in the store by name.
+        if (name.startswith("my_") and self.toolsmith.enabled
+                and (spec or mode_ctl.acts(self.mode))):
             observation = await self._run_my_tool(name, args, step=step, rid=rid)
         else:
             observation = await asyncio.to_thread(self._dispatch, name, args, over)
@@ -674,7 +728,7 @@ class Agent:
         """``_execute_call`` for a call of a reply that is still being written."""
         self._check_stop()
         self.metrics.inc("early_actions")
-        if in_batch and self._batch_record is None:
+        if in_batch and self._batch_record is None and mode_ctl.acts(self.mode):
             # The batch itself comes before its actions in the traces, as in _execute_call.
             print(f"→ step {step}: actions in a row, as they are written")
             self._batch_record = self.world.reserve_call(BATCH_TOOL, "actions in a row")
@@ -1481,7 +1535,8 @@ class Agent:
             self.metrics.end_run("blocked")
             return msg
 
-        self.audit.record("run_start", run_id=rid, summary=goal[:500])
+        self.audit.record("run_start", run_id=rid, summary=goal[:500],
+                          extra={"mode": self.mode})
 
         # Immediate ack shrinks perceived voice latency (Phase 3);
         # ref kept on self so the fire-and-forget task isn't GC'd mid-flight
@@ -1490,9 +1545,10 @@ class Agent:
                 self.say_async(str(self.cfg.get("voice", "ack_text", default="On it.")))
             )
 
-        fast_final = await self._try_fast_route(goal, rid)
-        if fast_final is not None:
-            return fast_final
+        if mode_ctl.acts(self.mode):
+            fast_final = await self._try_fast_route(goal, rid)
+            if fast_final is not None:
+                return fast_final
 
         explicit_planner = bool(self.cfg.get("agent", "explicit_planner", default=False))
         planner_use_llm = bool(self.cfg.get("agent", "planner_use_llm", default=True))

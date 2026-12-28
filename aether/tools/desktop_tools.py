@@ -13,6 +13,7 @@ import subprocess
 import time
 from typing import TYPE_CHECKING
 
+from ..core import mode as mode_ctl
 from ..effectors import clipboard, executor, files, menus, system, windows
 from ..effectors import input as kbd
 from ..perception import accessibility as ax
@@ -164,8 +165,11 @@ def _h_set_window_frame(args: dict, _ctx: "AgentContext") -> str:
         height=args.get("height"), title_contains=args.get("title_contains"))
 
 
-def _h_get_selected_text(_args: dict, _ctx: "AgentContext") -> str:
-    text = system.get_selected_text()
+def _h_get_selected_text(_args: dict, ctx: "AgentContext") -> str:
+    from .registry import mode_of
+
+    # The fallback presses ⌘C, which is acting.
+    text = system.get_selected_text(copy_fallback=mode_ctl.acts(mode_of(ctx)))
     if not text:
         return "Nothing is selected (or the focused field does not expose a selection)."
     shown = text if len(text) <= 4000 else text[:4000] + "\n…(truncated)"
