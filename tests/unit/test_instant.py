@@ -239,6 +239,31 @@ def test_live_is_stricter(text):
     assert one(text, source="run") is not None
 
 
+@pytest.mark.parametrize("text", ["press space", "press shift space", "press command space"])
+def test_space_is_not_instant_in_live(text):
+    # space presses a focused button, so a stray voice could send
+    assert one(text, source="live") is None
+    assert one(text, source="run")[0][0][1]["key"] == "space"
+
+
+@pytest.mark.parametrize("text,key,mods", [
+    ("press Command-T", "t", ["cmd"]),
+    ("press command-shift-t", "t", ["cmd", "shift"]),
+    ("press cmd-t", "t", ["cmd"]),
+    ("press control-option-left", "left", ["ctrl", "option"]),
+])
+def test_hyphenated_chords(text, key, mods):
+    assert one(text) == ((("press_key", {"key": key, "modifiers": mods}),), False)
+
+
+@pytest.mark.parametrize("text", [
+    "press command-q", "press Command-Shift-W", "press command-delete", "press cmd-return",
+    "press command-", "press -t", "press command--t", "press t-command",
+])
+def test_hyphenated_refused_or_broken_chord_does_not_match(text):
+    assert one(text) is None
+
+
 def test_unknown_source_is_treated_as_live():
     assert one("click", source="wake") is None
     assert one("type hello", source="") is None

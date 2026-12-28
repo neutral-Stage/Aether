@@ -105,7 +105,7 @@ _SPOKEN_KEYS = {
     "right arrow": "right",
 }
 _MODIFIER = "|".join(_MODIFIERS)
-_JOIN = r"(?:\s*\+\s*| plus | )"
+_JOIN = r"(?:\s*\+\s*| plus |-| )"
 _PRESS_RE = re.compile(
     rf"press (?P<mods>(?:(?:{_MODIFIER}){_JOIN})*)"
     rf"(?P<key>{'|'.join(_SPOKEN_KEYS)}|[a-z0-9])")
@@ -145,7 +145,8 @@ def match(text: str, *, source: str = "run", front_bundle: str | None = None,
     """The command ``text`` is, or None to leave it to the model.
 
     ``source`` is "run" for a deliberate request; anything else is treated as
-    "live" (an open microphone), where clicks, return and typing are refused.
+    "live" (an open microphone), where clicks, return, space and typing are
+    refused.
     """
     if front_bundle == AETHER_BUNDLE:
         return None
@@ -183,8 +184,9 @@ def _press(m: re.Match, live: bool) -> Instant | None:
     key = _SPOKEN_KEYS.get(m["key"], m["key"])
     spoken = {_MODIFIERS[word] for word in _MODIFIER_RE.findall(m["mods"])}
     modifiers = tuple(mod for mod in _MODIFIER_ORDER if mod in spoken)
-    # In live, return with any modifier: several apps send on ctrl or shift+return.
-    if chord_refused(key, list(modifiers)) or (live and key == "return"):
+    # In live, return and space with any modifier: several apps send on ctrl or
+    # shift+return, and space presses a focused button.
+    if chord_refused(key, list(modifiers)) or (live and key in ("return", "space")):
         return None
     symbols = "".join(symbol for mod, symbol in _SYMBOLS.items() if mod in modifiers)
     name = key.upper() if len(key) == 1 else key.capitalize()
