@@ -53,6 +53,15 @@ class GuideControl(BaseModel):
     action: str
 
 
+class GuideError(Exception):
+    """Why a guide could not start: ``detail`` for the user, ``status`` for HTTP."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
 def _screen_summary(redact) -> tuple[str, str]:  # noqa: ANN001
     """(what is on screen, pack notes for the front app)."""
     from aether.knowledge import loader as knowledge
@@ -71,11 +80,12 @@ def _screen_summary(redact) -> tuple[str, str]:  # noqa: ANN001
     return summary, hint
 
 
-@router.post("/guide")
-async def start_guide(body: GuideRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
-    goal = plan.guide_goal(" ".join((body.goal or "").split()))
+async def begin_guide(goal: str) -> dict[str, Any]:
+    """Plan the steps for ``goal`` and start guiding, in place of any other guide. Raises
+    GuideError. For the event loop, where the guide then goes on by itself."""
+    goal = plan.guide_goal(" ".join((goal or "").split()))
     if not goal:
-        raise HTTPException(400, "goal is required")
+        raise GuideError(400, "goal is required")
     cfg = load_config()
     for other in list(_GUIDES.values()):          # one guide at a time
         other.control("stop")
@@ -84,8 +94,8 @@ async def start_guide(body: GuideRequest, _auth: None = Depends(require_auth)) -
     if not steps:
         source = "model"
         if not cfg.has_cloud_llm():
-            raise HTTPException(400, "Guide mode needs a cloud model key "
-                                     "(see configs/router.yaml).")
+            raise GuideError(400, "Guide mode needs a cloud model key "
+                                  "(see configs/router.yaml).")
         policy = Policy(PolicyConfig(redact_secrets=True))
         try:
             summary, hint = await asyncio.to_thread(_screen_summary, policy.redact_text)
@@ -94,10 +104,10 @@ async def start_guide(body: GuideRequest, _auth: None = Depends(require_auth)) -
                                             screen_summary=summary, pack_hint=hint)
         except Exception as e:  # noqa: BLE001
             log.warning("guide planning failed", exc_info=True)
-            raise HTTPException(502, "Could not plan the guide: "
-                                     f"{redact_error_message(str(e))}") from e
+            raise GuideError(502, "Could not plan the guide: "
+                                  f"{redact_error_message(str(e))}") from e
     if not steps:
-        raise HTTPException(422, "Couldn't work out the steps for that. Try asking Aether to do it.")
+        raise GuideError(422, "Couldn't work out the steps for that. Try asking Aether to do it.")
     clicks = ClickWatcher()
     await asyncio.to_thread(clicks.start)
     session = GuideSession(goal, steps, emit=_emit, clicks=clicks)
@@ -110,6 +120,14 @@ async def start_guide(body: GuideRequest, _auth: None = Depends(require_auth)) -
     except Exception:  # noqa: BLE001
         pass
     return {**session.state(), "click_detection": clicks.running, "source": source}
+
+
+@router.post("/guide")
+async def start_guide(body: GuideRequest, _auth: None = Depends(require_auth)) -> dict[str, Any]:
+    try:
+        return await begin_guide(body.goal)
+    except GuideError as e:
+        raise HTTPException(e.status, e.detail) from e
 
 
 @router.post("/guide/{guide_id}")
