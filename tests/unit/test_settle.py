@@ -181,3 +181,72 @@ def test_app_window_ready(monkeypatch, front, title, frame, ready) -> None:  # n
     monkeypatch.setattr(reg.ax, "focused_window_title", lambda pid: title)
     monkeypatch.setattr(reg.ax, "focused_window_frame", lambda: frame)
     assert reg._app_window_ready("notes") is ready  # noqa: SLF001
+
+
+# ---- each click path keeps the pause it had -----------------------------------
+
+_ELEMENT = {"idx": 0, "x": 10, "y": 20, "w": 4, "h": 4}
+
+
+def _click_rig(monkeypatch, *, axpress: bool = False,  # noqa: ANN001
+               native: str | None = None) -> tuple[Registry, list[float]]:
+    def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"handler slept {seconds}")
+
+    r = build_default_registry()
+    pauses: list[float] = []
+    r.settle_sleep = pauses.append
+    monkeypatch.setattr(reg.time, "sleep", no_sleep)
+    monkeypatch.setattr(reg.kbd, "click", lambda *a, **k: None)
+    monkeypatch.setattr(reg, "_try_native_effector", lambda tool, args: native)
+    monkeypatch.setattr(reg.ax_actions, "can_press", lambda i: axpress)
+    monkeypatch.setattr(reg.ax_actions, "press_element", lambda i: "AXPress on element [0].")
+    monkeypatch.setattr(reg.ax_actions, "app_handle", lambda app, i: "handle")
+    monkeypatch.setattr(reg.ax_actions, "press_handle", lambda h, label="": "AXPress (background).")
+    monkeypatch.setattr(reg.ax, "resolve_app", lambda app: {"pid": 7, "name": app})
+    monkeypatch.setattr(reg.executor, "focused_action", lambda pid, action: action())
+    return r, pauses
+
+
+@pytest.mark.parametrize(("args", "rig", "said", "paused"), [
+    ({"x": 1, "y": 2}, {}, "Clicked at", [0.3]),
+    ({"element_index": 0}, {}, "Clicked at", [0.3]),
+    ({"element_index": 0}, {"axpress": True}, "AXPress on element", []),
+    ({"app": "Mail", "element_index": 3}, {}, "(background)", []),
+    ({"app": "Mail", "x": 1, "y": 2}, {}, "focus switch", []),
+    ({"x": 1, "y": 2}, {"native": "native ok"}, "native ok", [0.2]),
+], ids=["coordinates", "element-center", "axpress-index", "background-axpress",
+        "background-focus-switch", "native-effector"])
+def test_click_path_keeps_its_old_pause(monkeypatch, args, rig, said, paused) -> None:  # noqa: ANN001
+    r, pauses = _click_rig(monkeypatch, **rig)
+    out = r.dispatch("click", args, AgentContext(elements=[_ELEMENT]))
+    assert said in out
+    assert pauses == paused
+
+
+def test_next_settle_does_not_leak_into_the_next_call(monkeypatch) -> None:  # noqa: ANN001
+    r, pauses = _click_rig(monkeypatch, axpress=True)
+    ctx = AgentContext(elements=[_ELEMENT])
+    r.dispatch("click", {"element_index": 0}, ctx)
+    assert ctx.next_settle is None
+    r.dispatch("click", {"x": 1, "y": 2}, ctx)
+    assert pauses == [0.3]
+    ctx.next_settle = 5.0  # a stale value from a direct handler call
+    r.dispatch("click", {"x": 1, "y": 2}, ctx)
+    assert pauses == [0.3, 0.3]
+
+
+def test_no_pause_with_settle_false_despite_an_override(monkeypatch) -> None:  # noqa: ANN001
+    r, pauses = _click_rig(monkeypatch, native="native ok")
+    ctx = AgentContext()
+    r.dispatch("click", {"x": 1, "y": 2}, ctx, settle=False)
+    assert pauses == []
+    assert ctx.next_settle is None
+
+
+@pytest.mark.parametrize("ctx", [None, object()], ids=["none", "bare-object"])
+def test_click_and_dispatch_accept_a_context_without_the_attribute(monkeypatch, ctx) -> None:  # noqa: ANN001
+    r, pauses = _click_rig(monkeypatch)
+    out = r.dispatch("click", {"app": "Mail", "element_index": 3}, ctx)
+    assert "(background)" in out
+    assert pauses == [0.3]  # nowhere to record the override, so the tool's own pause

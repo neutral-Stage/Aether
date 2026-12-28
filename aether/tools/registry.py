@@ -1,6 +1,7 @@
 """Formal tool registry (§12.1) with ToolSpec + dispatch."""
 from __future__ import annotations
 
+import contextlib
 import os
 
 import time
@@ -46,6 +47,15 @@ class AgentContext:
     # (description) -> perception.locate.Located | None; set by the agent loop,
     # which owns the vision clients (click_described, point_at(description=)).
     locate: Any = None
+    # A handler whose path needs a different pause from its tool's ``settle``
+    # sets this; dispatch reads and clears it.
+    next_settle: float | None = None
+
+
+def _set_next_settle(ctx: Any, seconds: float | None) -> None:
+    # A context that cannot take attributes just gets the tool's own pause.
+    with contextlib.suppress(AttributeError):
+        ctx.next_settle = seconds
 
 
 @dataclass
@@ -188,15 +198,19 @@ class Registry:
             return f"Unknown tool: {name}"
         if spec.handler is None:
             return f"Tool {name} has no handler."
+        _set_next_settle(ctx, None)
         try:
             result = spec.handler(args, ctx)
         except stop_ctl.StopRequested:
             raise
         except Exception as e:  # noqa: BLE001
             return f"ERROR running {name}: {e}"
-        if (settle and spec.settle > 0
+        override = getattr(ctx, "next_settle", None)
+        _set_next_settle(ctx, None)
+        pause = spec.settle if override is None else override
+        if (settle and pause > 0
                 and not result.startswith(("ERROR", "Failed", "Unknown tool"))):
-            self.settle_sleep(spec.settle)
+            self.settle_sleep(pause)
         return result
 
 
@@ -280,9 +294,11 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
             return f"ERROR: {e}"
         args = {**args, "x": x, "y": y, "space": "screen"}
     if app:
+        _set_next_settle(ctx, 0.0)  # AX works without the screen settling
         return _background_click(app, args)
     if idx is not None and ax_actions.can_press(int(idx)) and not args.get("double"):
         if args.get("button", "left") == "left":
+            _set_next_settle(ctx, 0.0)
             return ax_actions.press_element(int(idx))
     x, y = _resolve_click_target(args, ctx)
     count = 2 if args.get("double") else 1
@@ -291,7 +307,7 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
         # gets resolved coordinates (never a bare element_index).
         native = _try_native_effector("click", {"x": x, "y": y})
         if native:
-            time.sleep(0.2)
+            _set_next_settle(ctx, 0.2)
             return native
     with executor.HID_LOCK:
         kbd.click(x, y, button=args.get("button", "left"), count=count)
