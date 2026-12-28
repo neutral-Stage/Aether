@@ -652,11 +652,14 @@ final class AppState: ObservableObject {
                 self.lastRunEnded = Date()
                 self.questionPanel.hide()
                 self.pendingQuestionId = nil
-                self.lastResult = result
                 self.world.apply(world: snap)
                 self.world.status = "idle"
-                self.world.currentStep = result
-                Task { await self.speakWithBargeIn(result) }
+                // An instant command ("scroll down") has no result: its label stays, unspoken.
+                if !result.isEmpty {
+                    self.lastResult = result
+                    self.world.currentStep = result
+                    Task { await self.speakWithBargeIn(result) }
+                }
             case .error(let msg):
                 self.lastRunEnded = Date()
                 self.questionPanel.hide()

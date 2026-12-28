@@ -83,7 +83,11 @@ struct ChatTranscript: Equatable {
         case let .question(_, question, _):
             messages[i].waitingOn = "Waiting for your answer: \(question)"
         case let .done(result, _):
-            finish(i, text: result, status: .done)
+            if result.isEmpty && messages[i].steps.isEmpty && messages[i].narration.isEmpty {
+                messages.remove(at: i)     // an instant command: nothing to say or show
+            } else {
+                finish(i, text: result, status: .done)
+            }
         case .error(let message):
             finish(i, text: message, status: .failed)
         case .stopped:

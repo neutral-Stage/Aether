@@ -128,6 +128,19 @@ final class SidecarEventParseTests: XCTestCase {
         XCTAssertEqual(result, "ok")
     }
 
+    func testDoneOfAnInstantCommandHasAnEmptyResultAndALabel() {
+        let events = SidecarEvent.parse(
+            ["type": "done", "run_id": "x", "result": "",
+             "world": ["current_step": "Scrolled down", "last_action": "Scrolled down",
+                       "status": "idle"]],
+            fallbackGoal: "")
+        XCTAssertEqual(events.count, 1)
+        guard case let .done(result, world)? = events.first else { return XCTFail("no done") }
+        XCTAssertEqual(result, "")
+        XCTAssertEqual(world?.currentStep, "Scrolled down")
+        XCTAssertEqual(world?.lastAction, "Scrolled down")
+    }
+
     func testStepsAndUnknownTypes() {
         let events = SidecarEvent.parse(["type": "tool_call", "description": "click 'Save'"],
                                         fallbackGoal: "")
@@ -320,6 +333,19 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertFalse(t.isWorking)
         t.apply(.done(result: "ignored", world: nil))      // nothing is working any more
         XCTAssertEqual(t.messages.count, 2)
+    }
+
+    func testAnInstantCommandLeavesNoEmptyReply() {
+        var t = ChatTranscript()
+        t.send("scroll down")
+        t.apply(.done(result: "", world: nil))
+        XCTAssertFalse(t.isWorking)
+        XCTAssertEqual(t.messages.map(\.text), ["scroll down"])
+        t.send("x")
+        t.apply(.step(["type": "tool_call", "tool": "click", "description": "click OK"]))
+        t.apply(.done(result: "", world: nil))
+        XCTAssertEqual(t.messages.count, 3)     // a reply with steps stays
+        XCTAssertEqual(t.messages[2].status, .done)
     }
 
     func testFailuresStopsAndHistory() {
