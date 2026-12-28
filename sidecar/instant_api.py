@@ -27,6 +27,14 @@ from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
 _MAX_CHARS = 200      # far beyond any command; the grammar has the exact limits
 _FAILED = ("ERROR", "Failed", "Unknown tool")
 
+_run_lock = threading.Lock()       # the actions of two commands must not interleave
+_executing = threading.Event()     # set only by the command that holds the lock
+
+
+def executing() -> bool:
+    """Whether a command is acting right now. No run may start in the middle of it."""
+    return _executing.is_set()
+
 
 @dataclass
 class InstantResult:
@@ -71,7 +79,6 @@ class InstantRunner:
         self._clock = clock
         self._focus = FocusTracker()
         self._last: instant.LastScroll | None = None
-        self._lock = threading.Lock()      # the actions of two commands must not interleave
 
     def try_run(self, text: str, *, source: str = "run",
                 run_id: str | None = None) -> InstantResult | None:
@@ -84,20 +91,36 @@ class InstantRunner:
         text = (text or "").strip()
         if not text or len(text) > _MAX_CHARS:
             return None
-        with self._lock:
-            if self._busy() or self._policy.should_block_goal(text):
-                return None
-            command = self._match(text, source)
-            if command is None or not self._allowed(command):
-                return None
-            actions = self._placed(command)
-            if actions is None:
-                return None
+        if not _run_lock.acquire(blocking=False):
+            if self._match(text, source) is None:
+                return None                    # a task does not wait for the command that runs
+            _run_lock.acquire()
+        try:
+            return self._try(text, source, generation, started, run_id)
+        finally:
+            _run_lock.release()
+
+    def _try(self, text: str, source: str, generation: int, started: float,
+             run_id: str | None) -> InstantResult | None:
+        if self._busy() or self._policy.should_block_goal(text):
+            return None
+        command = self._match(text, source)
+        if command is None or not self._allowed(command):
+            return None
+        actions = self._placed(command)
+        if actions is None:
+            return None
+        if stop_ctl.is_set() and stop_ctl.generation() == generation:
+            self._clear_stop()                 # left over from before, as when a run starts
             if stop_ctl.is_set() and stop_ctl.generation() == generation:
-                self._clear_stop()             # left over from before, as when a run starts
-                if stop_ctl.is_set() and stop_ctl.generation() == generation:
-                    return None
+                return None
+        _executing.set()
+        try:
+            if self._busy():                   # a run got in before the gate was closed
+                return None
             return self._run(command, actions, generation, started, run_id)
+        finally:
+            _executing.clear()
 
     def _match(self, text: str, source: str) -> _Command | None:
         found = instant.match(text, source=source, front_bundle=self._front_bundle(),

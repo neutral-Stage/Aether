@@ -386,10 +386,11 @@ def _max_concurrent_runs() -> int:
 
 
 def _run_gate() -> None:
-    """Raise 409 when the concurrency cap is reached, or while a STOP still takes effect."""
+    """Raise 409 when the concurrency cap is reached, while a STOP still takes effect, or in the
+    middle of an instant command."""
     if _still_stopping():
         raise HTTPException(409, "The last task is still stopping; try again shortly.")
-    if len(_run_registry.active()) >= _max_concurrent_runs():
+    if instant_api.executing() or len(_run_registry.active()) >= _max_concurrent_runs():
         raise HTTPException(409, "Max concurrent runs reached; try again shortly.")
 
 
@@ -1136,15 +1137,19 @@ def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None
     state.finished_at = time.time()
     state.result = instant.result or instant.label     # the history says what a silent one did
     state.last_hud = {"step": instant.label, "last_action": instant.label}
+    state.world_snapshot = {"current_step": instant.label, "last_action": instant.label,
+                            "status": state.status}
     return state, instant
 
 
 async def _broadcast_instant(state: RunState, instant: instant_api.InstantResult) -> None:
-    """The events of a run. The app speaks the result, so that of a silent command is empty."""
+    """The events of a run. The app speaks the result, so that of a silent command is empty; the
+    label in ``world`` is what its HUD goes on showing."""
     about = {"run_id": state.run_id, "instant": True, "label": instant.label}
     await _broadcast({"type": "run_start", "goal": state.goal, **about})
     await _broadcast({"type": "hud", **state.last_hud})
-    await _broadcast({"type": "done", "result": instant.result, **about})
+    await _broadcast({"type": "done", "result": instant.result,
+                      "world": state.world_snapshot, **about})
 
 
 @app.post("/stop")
@@ -1681,15 +1686,17 @@ async def run_agent(
     request: Request,
     _auth: None = Depends(require_auth),
 ):
-    _check_rate_limit(request, "run")
     goal = (body.goal or "").strip()
     if not goal:
         raise HTTPException(400, "goal is required")
 
     streams = body.stream or "text/event-stream" in request.headers.get("accept", "")
 
+    # Instant commands have their own limit; over it, the request is a run like any other.
     # Careful for this run only: the runner's policy does not know, and it asks about everything.
-    ran = None if body.careful else await asyncio.to_thread(_try_instant, goal)
+    ran = None
+    if not body.careful and get_limiter().allow("instant", _client_key(request))[0]:
+        ran = await asyncio.to_thread(_try_instant, goal)
     if ran is not None:
         state, instant = ran
         _run_registry.register(state)
@@ -1700,6 +1707,7 @@ async def run_agent(
         await _broadcast_instant(state, instant)
         return _run_response(state.run_id, (body.session_id or "").strip() or None)
 
+    _check_rate_limit(request, "run")
     _run_gate()
 
     cfg = load_config()

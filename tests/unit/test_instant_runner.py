@@ -240,6 +240,54 @@ def test_again_repeats_the_last_scroll_and_expires(world: World) -> None:
     assert world.run("again") is None
 
 
+def test_again_after_several_pages_repeats_one_page(world: World) -> None:
+    world.run("scroll down 3 pages")
+    world.registry.calls.clear()
+    assert world.run("again") is not None
+    assert world.registry.calls == [scroll("down", 30)]
+
+
+def test_executing_only_while_the_actions_run(world: World) -> None:
+    seen: list[bool] = []
+    world.registry.on_dispatch = lambda: seen.append(instant_api.executing())
+    assert not instant_api.executing()
+    world.run("scroll down 2 pages")
+    assert seen == [True, True] and not instant_api.executing()
+    world.registry.results = ["ERROR no"]
+    world.run("scroll down")
+    assert not instant_api.executing()
+
+
+def test_a_run_that_began_meanwhile_wins(world: World, monkeypatch) -> None:
+    """It became active after the first check, but before `executing` could hold it back."""
+    answers = iter([False, True])
+    monkeypatch.setattr(world.runner, "_busy", lambda: next(answers))
+    assert world.run("scroll down") is None
+    assert world.registry.calls == [] and not instant_api.executing()
+
+
+def test_a_task_does_not_wait_for_a_command_but_a_command_does(world: World) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        entered.set()
+        assert release.wait(5)
+
+    world.registry.on_dispatch = hold
+    first = threading.Thread(target=world.run, args=("scroll down",))
+    first.start()
+    assert entered.wait(5)
+    assert world.run("write a poem") is None           # returns although the first still runs
+    second = threading.Thread(target=world.run, args=("scroll up",))
+    second.start()
+    second.join(0.05)
+    assert second.is_alive() and len(world.registry.calls) == 1
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert [args["direction"] for _, args, _ in world.registry.calls] == ["down", "up"]
+
+
 def test_audit_and_metrics(world: World) -> None:
     world.run("scroll down 2 pages", run_id="r1")
     assert [event for event, _ in world.audit.records] == ["action", "action"]

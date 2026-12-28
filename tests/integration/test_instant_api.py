@@ -1,7 +1,9 @@
 """POST /run with an instant command: no agent, and what the app gets to see."""
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 
 import pytest
@@ -9,6 +11,7 @@ import pytest
 from aether.core import stop as stop_ctl
 from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy, PolicyConfig
+from aether.live.session import LiveBusy
 from sidecar import instant_api, run_store, server, session_store
 from sidecar.instant_api import InstantRunner
 from sidecar.rate_limit import get_limiter
@@ -41,9 +44,11 @@ def registry(monkeypatch: pytest.MonkeyPatch, tmp_path) -> FakeRegistry:
     _run_registry._runs.clear()
     _run_registry._order.clear()
     server._unfinished_runs.clear()
-    get_limiter().reset("run")
+    for bucket in ("run", "instant"):
+        get_limiter().reset(bucket)
     yield fake
-    get_limiter().reset("run")
+    for bucket in ("run", "instant"):
+        get_limiter().reset(bucket)
     _run_registry._runs.clear()
     _run_registry._order.clear()
     server._unfinished_runs.clear()
@@ -64,7 +69,9 @@ def test_run_instant_emits_run_start_hud_done_and_builds_no_agent(
                      "instant": True, "label": "Scrolled down"}
     assert hud == {"type": "hud", "step": "Scrolled down", "last_action": "Scrolled down"}
     assert done == {"type": "done", "run_id": run_id, "result": "", "instant": True,
-                    "label": "Scrolled down"}
+                    "label": "Scrolled down",
+                    "world": {"current_step": "Scrolled down", "last_action": "Scrolled down",
+                              "status": "idle"}}
     assert [name for name, _, _ in registry.calls] == ["scroll"]
 
     run = sidecar_client.get(f"/runs/{run_id}").json()
@@ -143,3 +150,70 @@ def test_a_stale_stop_is_lifted(sidecar_client, registry: FakeRegistry) -> None:
     stop_ctl.trigger("test")
     assert events(sidecar_client.post("/run", json={"goal": "scroll down"}))[-1]["result"] == ""
     assert len(registry.calls) == 1 and not stop_ctl.is_set()
+
+
+# ---- its own rate limit -------------------------------------------------------------------
+
+class Limiter:
+    """Says no for the buckets in ``empty``, and notes what was asked."""
+
+    def __init__(self, *empty: str) -> None:
+        self.empty = empty
+        self.asked: list[str] = []
+
+    def allow(self, bucket: str, _key: str) -> tuple[bool, float]:
+        self.asked.append(bucket)
+        return bucket not in self.empty, 1.0
+
+
+def test_twenty_quick_commands_all_run(sidecar_client, registry: FakeRegistry) -> None:
+    codes = [sidecar_client.post("/run", json={"goal": "scroll down"}).status_code
+             for _ in range(20)]
+    assert codes == [200] * 20 and len(registry.calls) == 20
+
+
+def test_an_instant_command_does_not_use_up_the_run_limit(
+        sidecar_client, registry: FakeRegistry, monkeypatch) -> None:
+    limiter = Limiter("run")
+    monkeypatch.setattr(server, "get_limiter", lambda: limiter)
+    assert sidecar_client.post("/run", json={"goal": "scroll down"}).status_code == 200
+    assert limiter.asked == ["instant"]
+    assert sidecar_client.post("/run", json={"goal": "write a poem"}).status_code == 429
+
+
+def test_over_the_instant_limit_the_normal_path_decides(
+        sidecar_client, registry: FakeRegistry, monkeypatch) -> None:
+    limiter = Limiter("instant")
+    monkeypatch.setattr(server, "get_limiter", lambda: limiter)
+    with pytest.raises(NoAgent):
+        sidecar_client.post("/run", json={"goal": "scroll down", "local_only": True,
+                                          "stream": False})
+    assert registry.calls == [] and limiter.asked == ["instant", "run"]
+
+
+# ---- nothing starts in the middle of a command --------------------------------------------
+
+def test_no_run_or_live_task_starts_while_a_command_executes(
+        sidecar_client, registry: FakeRegistry, monkeypatch) -> None:
+    monkeypatch.setattr(server, "_max_concurrent_runs", lambda: 3)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        entered.set()
+        assert release.wait(5)
+
+    registry.on_dispatch = hold
+    codes: list[int] = []
+    command = threading.Thread(target=lambda: codes.append(
+        sidecar_client.post("/run", json={"goal": "scroll down"}).status_code))
+    command.start()
+    try:
+        assert entered.wait(5)
+        assert sidecar_client.post("/run", json={"goal": "write a poem"}).status_code == 409
+        with pytest.raises(LiveBusy):
+            asyncio.run(server._start_live_task("write a poem", "s1"))
+    finally:
+        release.set()
+        command.join(5)
+    assert codes == [200]
+    server._run_gate()          # open again

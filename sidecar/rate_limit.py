@@ -85,6 +85,8 @@ class RateLimiter:
 
 _default_limiter = RateLimiter()
 _default_limiter.configure("run", rate_per_minute=12.0, capacity=6.0)
+# Tried before "run", and does not use it up: "scroll down", "again", "again" come quickly.
+_default_limiter.configure("instant", rate_per_minute=120.0, capacity=20.0)
 _default_limiter.configure("feedback", rate_per_minute=6.0, capacity=3.0)
 _default_limiter.configure("fleet_spawn", rate_per_minute=12.0, capacity=6.0)
 
