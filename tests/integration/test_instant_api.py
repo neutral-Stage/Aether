@@ -162,6 +162,18 @@ def test_a_turn_that_cannot_be_kept_does_not_fail_the_command(
     assert len(registry.calls) == 1 and not session_store.exists("missing")
 
 
+def test_a_command_that_fails_part_way_is_finished_and_starts_no_agent(
+        sidecar_client, registry: FakeRegistry) -> None:
+    registry.results = ["ok", "ERROR no"]
+    sid = session_store.create_session("hello")
+    _start, hud, done = events(sidecar_client.post(
+        "/run", json={"goal": "scroll down 3 pages", "session_id": sid}))
+    assert hud["step"] == done["label"] == "Scrolled down 1 page of 3"
+    assert done["type"] == "done" and done["result"] == ""
+    assert len(registry.calls) == 2
+    assert session_store.get_session(sid)["turns"][0]["result"] == "Scrolled down 1 page of 3"
+
+
 def test_a_stop_during_the_command_is_reported_and_starts_no_run(
         sidecar_client, registry: FakeRegistry) -> None:
     registry.on_dispatch = lambda: stop_ctl.trigger("test")

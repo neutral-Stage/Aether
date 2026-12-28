@@ -48,6 +48,7 @@ class InstantResult:
     silent: bool           # True for the new action commands
     tools: list[str] = field(default_factory=list)
     stopped: bool = False  # a STOP ended it; the caller must not go on to the normal path
+    partial: bool = False  # a later action failed; the label says how far it got
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,7 @@ class InstantRunner:
                 run_id: str | None = None) -> InstantResult | None:
         """Run ``text`` if it is an instant command. Blocks; call it in a thread.
 
-        None means that the normal path has to take it. It raises only once an action was begun:
+        None means that the normal path has to take it: nothing was done. It raises only once an action was begun:
         do not run the text again then. ``run_id`` is for the audit log.
         """
         started = time.perf_counter()
@@ -209,7 +210,11 @@ class InstantRunner:
             self._audit.record("action", run_id=run_id, tool=name, tool_args=args,
                                summary=_first_line(observation)[:120], extra={"instant": True})
             if failed:
-                return stopped_result() if stopped() else None
+                if stopped():
+                    return stopped_result()
+                if not done:
+                    return None
+                break                          # what ran must not run again
             done.append(name)
 
         ms = ((finished if actions else time.perf_counter()) - started) * 1000
@@ -221,7 +226,11 @@ class InstantRunner:
             args = actions[-1][1]
             self._last = instant.LastScroll(args["direction"], args["amount"], self._clock())
         result = "" if command.silent else _first_line(observation) or "Done."
-        return InstantResult(result, command.label, command.silent, done)
+        partial = len(done) < len(actions)
+        label = command.label
+        if partial:                            # only scrolling by pages has several actions
+            label += f" {len(done)} page{'s' * (len(done) > 1)} of {len(actions)}"
+        return InstantResult(result, label, command.silent, done, partial=partial)
 
 
 def _first_line(text: str) -> str:

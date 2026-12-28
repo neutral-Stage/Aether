@@ -9,7 +9,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-STOPPED = "<stopped>"     # in place of a label: the command is over, and nothing is to follow
+STOPPED = "<stopped>"     # in place of a label: it was begun and then ended, by STOP or an error
+
+
+class Partial(str):
+    """The label of a command of which only the first part ran."""
 
 
 class InstantCommands:
@@ -34,5 +38,19 @@ class InstantCommands:
 
 
 def told(text: str, label: str) -> str:
-    """What the brain gets to know about a turn it was not asked about."""
-    return f"The user said: {text.strip().rstrip('.')}. Done without you: {label}."
+    """What the brain gets to know about a turn it was not asked about. Its history has the
+    user's words, which without this would look like something still to do."""
+    said = f"The user said: {text.strip().rstrip('.')}."
+    if label == STOPPED:
+        return f"{said} It was started and then stopped. Do not do it again."
+    return f"{said} Done without you: {_outcome(label)}"
+
+
+def task_output(label: str) -> str:
+    """What `do_task` answers when the goal was an instant command."""
+    return "Stopped." if label == STOPPED else f"Done: {_outcome(label)}"
+
+
+def _outcome(label: str) -> str:
+    rest = " The rest did not run. Do not do it again unless asked."
+    return f"{label}.{rest if isinstance(label, Partial) else ''}"

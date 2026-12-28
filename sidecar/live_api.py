@@ -29,7 +29,7 @@ from aether.core.paths import data_dir
 from aether.core.providers import is_loopback_url
 from aether.live.approval import voice_ok
 from aether.live.brain import Brain, Destination
-from aether.live.instant import STOPPED
+from aether.live.instant import STOPPED, Partial
 from aether.live.pipeline_brain import PipelineBrain
 from aether.live.realtime_brain import RealtimeBrain
 from aether.live.session import LiveBusy, LiveDeps, LiveSession, LiveSettings, TaskHandle
@@ -249,7 +249,9 @@ def _run_instant(text: str) -> str | None:
         return None
     if ran.stopped:
         return STOPPED
-    return ran.label if ran.silent else None
+    if not ran.silent:
+        return None
+    return Partial(ran.label) if ran.partial else ran.label
 
 
 # ---- a session and its socket ----------------------------------------------------------------------

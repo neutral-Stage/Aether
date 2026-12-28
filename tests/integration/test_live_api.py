@@ -415,6 +415,26 @@ def test_do_task_runs_an_instant_command_without_a_task(world, instant_tools) ->
         assert not world.handles and len(instant_tools.calls) == 2
 
 
+def test_a_command_that_fails_part_way_is_not_done_again(world, instant_tools) -> None:
+    world.consent()
+    with world.connect() as ws:
+        world.start(ws)
+        instant_tools.results = ["ok", "ERROR no"]
+        world.run(world.brains[0].user_text, "scroll down 3 pages")
+        assert ws.receive_json()["detail"] == "Scrolled down 1 page of 3"
+        until(lambda: world.calls("add_context"))
+        assert world.calls("add_context") == [(
+            "The user said: scroll down 3 pages. Done without you: Scrolled down 1 page of 3. "
+            "The rest did not run. Do not do it again unless asked.", False)]
+        instant_tools.results = ["ok", "ERROR no"]
+        assert world.run(world.brains[0].sink.on_tool_call, "do_task",
+                         {"goal": "scroll down 3 pages"}) == (
+            "Done: Scrolled down 1 page of 3. The rest did not run. "
+            "Do not do it again unless asked.")
+        assert not world.calls("respond") and not world.handles
+        assert len(instant_tools.calls) == 4
+
+
 def test_a_command_that_breaks_after_acting_is_not_done_again(
         world, instant_tools, monkeypatch) -> None:
     def broken(*_a, **_kw) -> None:

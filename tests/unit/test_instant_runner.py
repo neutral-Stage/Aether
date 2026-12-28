@@ -181,10 +181,25 @@ def test_failed_tool_falls_through_after_trying(world: World, result: str) -> No
     assert world.run("again") is None           # it did not scroll, so nothing to repeat
 
 
-def test_multi_action_stops_at_the_first_failure(world: World) -> None:
-    world.registry.results = ["ok", "ERROR no", "ok"]
+@pytest.mark.parametrize("results, label", [
+    (["ok", "ERROR no", "ok"], "Scrolled down 1 page of 3"),
+    (["ok", "ok", "ERROR no"], "Scrolled down 2 pages of 3")])
+def test_a_later_failure_ends_the_command_and_is_not_a_fall_through(
+        world: World, results: list[str], label: str) -> None:
+    """None would have the caller scroll the first pages once more."""
+    ran = results.index("ERROR no")
+    world.registry.results = results
+    res = world.run("scroll down 3 pages")
+    assert (res.label, res.partial, res.silent, res.result, res.stopped) == (
+        label, True, True, "", False)
+    assert res.tools == ["scroll"] * ran and len(world.registry.calls) == ran + 1
+    assert world.run("again").partial is False      # it did scroll, so there is a last scroll
+
+
+def test_a_first_step_that_fails_falls_through(world: World) -> None:
+    world.registry.results = ["ERROR no"]
     assert world.run("scroll down 3 pages") is None
-    assert world.tools == ["scroll", "scroll"]
+    assert world.tools == ["scroll"]
 
 
 def test_stale_stop_flag_is_cleared_before_acting(world: World) -> None:

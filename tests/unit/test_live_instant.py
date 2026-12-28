@@ -9,9 +9,13 @@ from aether.live.approval import PendingConfirm
 from aether.live.brain import Turn
 from aether.live.instant import STOPPED
 
-from tests.unit.test_live_session import run, settle
+from tests.unit.test_live_session import PASSWORDS, run, settle
 
 TOLD = "The user said: scroll down. Done without you: Scrolled down."
+
+
+GONE = ("The user said: scroll down 3 pages. It was started and then stopped. "
+        "Do not do it again.")
 
 
 def wire(rig, answer="Scrolled down") -> list[str]:  # noqa: ANN001
@@ -216,11 +220,90 @@ def test_a_typed_command_leaves_the_reply_going() -> None:
     run(scenario)
 
 
+def test_a_reply_that_cuts_another_off_comes_with_what_was_held() -> None:
+    """Without it "paste" would look unanswered, and the brain might paste again."""
+    async def scenario(rig, s) -> None:
+        await say(s, "tell me a story")
+        await s.on_audio(b"\0\0" * 2400, "item-1")
+        wire(rig, "Pasted")
+        await s.input_text("paste")
+        wire(rig, None)
+        await say(s, "what time is it")
+        note = "The user said: paste. Done without you: Pasted."
+        assert rig.calls("respond") == [(None, ""), (None, note)]
+        await s.on_reply_done()
+        await settle()
+        assert not rig.calls("add_context")     # told once
+    run(scenario)
+
+
+def test_what_is_said_during_a_command_is_answered_with_its_note() -> None:
+    async def scenario(rig, s) -> None:
+        gate = asyncio.Event()
+
+        async def slow() -> str:
+            await gate.wait()
+            return "Scrolled down"
+        wire(rig, slow)
+        rig.window = PASSWORDS     # which has a note of its own
+        command = asyncio.create_task(s.on_turn(Turn("scroll down")))
+        await settle()
+        await s.on_speech_start()
+        gate.set()
+        await command
+        wire(rig, None)
+        await s.on_turn(Turn("what time is it"))
+        [(_, note)] = rig.calls("respond")
+        assert note.startswith(TOLD + "\n") and "password manager" in note
+        assert not rig.calls("add_context")
+    run(scenario)
+
+
+def test_noise_that_asks_again_brings_what_was_held() -> None:
+    async def scenario(rig, s) -> None:
+        await say(s, "what is the weather")
+        wire(rig)
+        await s.input_text("scroll down")       # the reply to come goes on
+        await say(s, "")                        # cuts it, and asks for it again
+        assert rig.calls("respond") == [(None, ""), (None, TOLD)]
+    run(scenario)
+
+
+def test_a_task_result_is_not_spoken_before_what_was_held() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        await say(s, "tell me a story")
+        rig.handles[0].done.set_result("Notes is open.")
+        await settle()
+        wire(rig)
+        await s.input_text("scroll down")
+        assert not rig.calls("add_context")
+        await s.on_reply_done()
+        await settle()
+        assert rig.calls("add_context") == [
+            (TOLD, False), ("Task finished: Notes is open.", True)]
+    run(scenario)
+
+
+def test_what_was_held_is_kept_when_the_reply_cannot_be_asked_for() -> None:
+    async def scenario(rig, s) -> None:
+        await say(s, "tell me a story")
+        await s.on_audio(b"\0\0" * 2400, "item-1")
+        wire(rig)
+        await s.input_text("scroll down")
+        wire(rig, None)
+        rig.brain.fail = "respond"
+        await say(s, "what time is it")
+        assert rig.calls("add_context") == [(TOLD, False)]
+    run(scenario)
+
+
 def test_a_command_ended_by_stop_is_over_without_a_word() -> None:
     async def scenario(rig, s) -> None:
         wire(rig, STOPPED)
         await say(s, "scroll down 3 pages")
-        assert not rig.calls("respond") and not rig.calls("add_context")
+        assert not rig.calls("respond")
+        assert rig.calls("add_context") == [(GONE, False)]
         assert s.state == "listening" and rig.states[-1] == "listening"
         assert all("detail" not in e for e in rig.of("live.state"))
     run(scenario)

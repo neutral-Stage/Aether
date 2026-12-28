@@ -20,7 +20,7 @@ from . import phrases
 from .approval import PendingConfirm
 from .brain import Brain, Turn
 from .confirm import ConfirmGate, Open
-from .instant import STOPPED, InstantCommands, told
+from .instant import STOPPED, InstantCommands, task_output, told
 from .reply import ReplyTracker
 from .screen_source import ScreenSource
 
@@ -347,9 +347,21 @@ class LiveSession:
             return
         if not await self._begin_reply():
             return
-        await self.brain.respond(screen_png=png, note=note)
+        await self._respond(png, note)
         if png:
             self._screen.mark_sent()
+
+    async def _respond(self, png: str | None = None, note: str = "") -> None:
+        """Ask the brain for a reply, and tell it what is still held for it to know. With the
+        request, as `add_context` may not come while an earlier reply is still being cut."""
+        held = [update for update in self._updates if not update[1]]
+        self._updates = deque(update for update in self._updates if update[1])
+        notes = [text for text, _ in held] + ([note] if note else [])
+        try:
+            await self.brain.respond(screen_png=png, note="\n".join(notes))
+        except Exception:
+            self._updates.extendleft(reversed(held))
+            raise
 
     async def _answered(self, turn: Turn, open_: Open) -> bool:
         """Whether the turn was the answer to a waiting confirmation or question. Not once the
@@ -383,7 +395,7 @@ class LiveSession:
             return await self._run_command(text)
         # Only noise. If it cost an earlier turn its reply, ask for that one again.
         if self._reply.unanswered and not self._talked_over(speech) and await self._begin_reply():
-            await self.brain.respond()
+            await self._respond()
         return True
 
     async def _run_command(self, text: str, *, cut_reply: bool = True) -> bool:
@@ -407,8 +419,8 @@ class LiveSession:
         label = await self._instants.run(text)
         if label is None:
             return self.ended
+        self._updates.append((told(text, label), False))
         if label != STOPPED:
-            self._updates.append((told(text, label), False))
             await self._show_state(label)
         return True
 
@@ -510,7 +522,7 @@ class LiveSession:
         try:
             label = None if self._stops else await self._instants.run(goal)
             if label:
-                return "Stopped." if label == STOPPED else f"Done: {label}."
+                return task_output(label)
             handle = await self.deps.start_task(goal, self.session_id)
         except LiveBusy as exc:
             return f"Aether is busy, so the task was not started: {exc}"
@@ -557,7 +569,10 @@ class LiveSession:
         self._delivering = True
         try:
             while self._updates and self._quiet:     # a spoken one starts a reply: not quiet
-                text, speak = self._updates.popleft()
+                # The silent ones first: a reply should know all of them.
+                update = next((u for u in self._updates if not u[1]), self._updates[0])
+                self._updates.remove(update)
+                text, speak = update
                 try:
                     if speak and not await self._begin_reply():
                         if not self.ended:     # the user started talking: keep it for later

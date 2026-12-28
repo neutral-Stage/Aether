@@ -87,7 +87,9 @@ Safari, Chrome, Edge, Brave, Firefox or Arc.
   when no key is set up. Everything else still needs one, or a local model.
 - **Same safety.** An instant command uses the same tools, policy check, audit
   log and STOP as a task. If the policy would ask you first (careful mode, for
-  example), or the tool fails, the request goes to the model as usual.
+  example), or the tool fails, the request goes to the model as usual. If a
+  later page of "scroll down 3 pages" fails, the command ends there and the HUD
+  says how far it got.
 
 ### Instant commands in Live
 
@@ -102,6 +104,8 @@ app does not show it in Live yet.
   brain, and so do the one-step requests and questions like "what app is this".
 - **Your words come first for other things.** An answer to a waiting
   confirmation or question, "stop" and "goodbye" are never taken as a command.
+- **Stopping one.** A spoken "stop" is handled once the running command has ended
+  (commands are short). The STOP hotkey and button act at once.
 - **Not while a task runs.** The brain gets the command then. It also does when
   you went on talking, or when an earlier question still waits for its answer.
 - **The two brains differ.** The pipeline brain has your words before it answers,
