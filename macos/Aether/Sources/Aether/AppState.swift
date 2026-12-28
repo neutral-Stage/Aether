@@ -24,6 +24,12 @@ final class AppState: ObservableObject {
     @Published var ambientActive = false
     @Published var feedbackText = ""
     @Published var fleetSessionStates: [String: String] = [:]
+    /// How much Aether may do. The sidecar keeps it and enforces it.
+    @Published private(set) var mode: AgentMode = .drive
+    /// Counts the requests to change the mode, to tell the answer to the latest one.
+    private var modeRequests = 0
+    /// Counts the times STOP was pressed.
+    private var stops = 0
 
     var fleetActiveCount: Int {
         fleetSessionStates.values.filter {
@@ -95,6 +101,10 @@ final class AppState: ObservableObject {
     let confirmation = ConfirmationPanel()
     let questionPanel = QuestionPanel()
     let overlay = OverlayController()
+    private let companion = CompanionController()
+    /// What the companion shows. Its rest point is set before it is first drawn.
+    private var companionModel = CompanionModel(rest: .zero)
+    private var companionTicker: Task<Void, Never>?
     private let talkHotkey = ModifierHoldController()
     @Published var isTalkHeld = false
     private var talkPointer: CGPoint?
@@ -205,6 +215,7 @@ final class AppState: ObservableObject {
 
     init() {
         showOnboarding = !AetherConfig.hasCompletedOnboarding
+        overlay.fliesArrow = !companion.isVisible
         voice.configure(energyThreshold: 0.02)
         voice.onMetrics = { [weak self] sttMs, ttsMs, voiceRttMs in
             Task { await self?.client.reportVoiceMetrics(sttMs: sttMs, ttsMs: ttsMs, voiceRttMs: voiceRttMs) }
@@ -267,6 +278,7 @@ final class AppState: ObservableObject {
                 Task { @MainActor in self?.handleBackgroundEvent(event) }
             }
         }
+        startCompanionTicker()
         nativeEffector.start()  // loopback capture endpoint for the sidecar
         stopController.isActive = { [weak self] in
             guard let self else { return false }
@@ -313,6 +325,7 @@ final class AppState: ObservableObject {
         stt.refreshAuthorization()
         Task {
             await client.checkHealth()
+            await loadMode()
             if let settings = await client.fetchVoiceConfig() {
                 voiceSettings = settings
                 bargeInEnabled = settings.bargeIn
@@ -396,7 +409,7 @@ final class AppState: ObservableObject {
         commandBar.toggle(
             goalText: binding,
             isRunning: client.isRunning,
-            onSubmit: { [weak self] goal in self?.submitGoal(goal) }
+            onSubmit: { [weak self] goal in self?.submitGoal(goal, origin: .typed) }
         )
     }
 
@@ -411,10 +424,164 @@ final class AppState: ObservableObject {
             fleetActiveCount: fleetActiveCount,
             liveState: live.state,
             liveSummary: live.summary,
+            mode: mode,
             onStop: { [weak self] in self?.handleStop() }
         )
         hud.setClickThrough(!client.isRunning && !audio.isRecording && pendingConfirmId == nil
                             && !live.isOn)
+        updateCompanion()
+    }
+
+    // MARK: - The mode (docs/superpowers/specs/2026-12-28-companion-modes-design.md)
+
+    /// The mode the sidecar has kept. When it can't be asked, the first event of /events tells it.
+    private func loadMode() async {
+        do {
+            adoptMode(try await client.getMode())
+        } catch {
+            NSLog("[Aether] could not load the mode: %@", error.localizedDescription)
+        }
+    }
+
+    /// Change the mode, for `source`: menu, typed, voice or auto. A failure shows in the HUD.
+    func setMode(_ mode: AgentMode, source: String) {
+        Task { await changeMode(mode, source: source) }
+    }
+
+    /// As `setMode`, to wait for. Returns why it was not changed, nil when it was.
+    @discardableResult
+    func changeMode(_ new: AgentMode, source: String) async -> String? {
+        modeRequests += 1
+        let request = modeRequests
+        do {
+            let answer = try await client.setMode(new, source: source)
+            // The answer to a switch that stops a task can come after that to a later switch.
+            if request == modeRequests { adoptMode(answer) }
+            return nil
+        } catch {
+            showStatus(error.localizedDescription)
+            return error.localizedDescription
+        }
+    }
+
+    /// `new` is in effect.
+    private func adoptMode(_ new: AgentMode) {
+        guard new != mode else { return }
+        mode = new
+        if !new.acts {
+            // The sidecar stopped what was running and answered no to what it asked.
+            if pendingConfirmId != nil {
+                pendingConfirmId = nil
+                confirmation.hide()
+            }
+            if pendingQuestionId != nil {
+                pendingQuestionId = nil
+                questionPanel.hide()
+            }
+        }
+        refreshHUD()
+    }
+
+    /// "Guide mode": a request that only sets the mode. It starts no run and leaves a running
+    /// one to the sidecar. `observer` gets the answer as the end of a run.
+    private func runModeCommand(_ new: AgentMode, origin: GoalOrigin,
+                                observer: ((SidecarEvent) -> Void)? = nil) {
+        Task {
+            let problem = await changeMode(new, source: origin.modeSource)
+            let answer = problem ?? new.announcement
+            if problem == nil {
+                observer?(.done(result: answer, world: nil))
+            } else {
+                observer?(.error(answer))
+            }
+            showStatus(answer)
+            if origin == .spoken { await speakWithBargeIn(answer) }
+        }
+    }
+
+    /// "Do it for me" in a guide, in a mode in which Aether can't. A goal without a guide (a
+    /// trigger's) never asks.
+    nonisolated static func handoffNeedsPrompt(mode: AgentMode, guideId: String?) -> Bool {
+        guideId != nil && !mode.acts
+    }
+
+    /// The mode picked in the handoff question. Nil: none, so nothing runs.
+    nonisolated static func handoffChoice(_ answer: String?) -> AgentMode? {
+        AgentMode.allCases.first { $0.acts && $0.label == answer }
+    }
+
+    private func askToSwitchModes(for goal: String) {
+        let question = "Switch modes to let Aether do it?"
+        // The guide is over: what is said now is not for it.
+        activeGuideId = nil
+        overlay.clear()
+        world.status = "idle"
+        showStatus(question)
+        questionPanel.show(question: question,
+                           options: AgentMode.allCases.filter(\.acts).map(\.label),
+                           choicesOnly: true) { [weak self] answer in
+            guard let self else { return }
+            self.showStatus("")
+            guard let chosen = Self.handoffChoice(answer) else { return }
+            let stopsBefore = self.stops
+            Task {
+                // The user clicked, which may set any mode.
+                guard await self.changeMode(chosen, source: "menu") == nil,
+                      self.stops == stopsBefore else { return }
+                guard !self.client.isRunning else {
+                    self.showStatus("Not done, something else is running.")
+                    return
+                }
+                self.submitGoal(goal, origin: .auto)
+            }
+        }
+    }
+
+    // MARK: - The companion
+
+    /// Show or hide the companion. Nothing else in the app depends on it, but that the pointer
+    /// overlay's own arrow flies only without it.
+    var showsCompanion: Bool {
+        get { companion.isVisible }
+        set {
+            objectWillChange.send()
+            companion.isVisible = newValue
+            overlay.fliesArrow = !newValue
+        }
+    }
+
+    /// Whether the app hears the user now, by whichever way.
+    nonisolated static func companionListening(pttHeld: Bool, talkHeld: Bool, recording: Bool,
+                                               live: LiveState) -> Bool {
+        pttHeld || talkHeld || recording || live == .listening || live == .hearing
+    }
+
+    /// Some of what the companion shows runs out, and the user can drag the HUD it rests beside.
+    private func startCompanionTicker() {
+        guard companionTicker == nil else { return }
+        companionTicker = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self else { return }
+                self.updateCompanion()
+            }
+        }
+    }
+
+    /// Seconds from a fixed start, for everything that `companionModel` is told.
+    private var companionClock: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Tell the model what the app knows and draw what comes of it. Every change to what counts
+    /// as listening is followed by `refreshHUD`, which calls this.
+    private func updateCompanion() {
+        let now = companionClock
+        if let rest = companion.restPoint(beside: hud.frame) { companionModel.setRest(rest) }
+        companionModel.setListening(
+            Self.companionListening(pttHeld: isPTTHeld, talkHeld: isTalkHeld,
+                                    recording: audio.isRecording, live: live.state),
+            now: now)
+        companionModel.tick(now: now)
+        companion.render(companionModel.display, mode: mode)
     }
 
     /// Triple-tap Control: listen for "Hey Aether …" until tapped again. The on-device
@@ -612,11 +779,16 @@ final class AppState: ObservableObject {
 
     /// Run a request. The chat window passes its conversation and an observer
     /// that receives every run event; other callers continue the last
-    /// conversation when it ended recently.
-    func submitGoal(_ goal: String, chatSession: String? = nil,
+    /// conversation when it ended recently. `origin` has no default, so that every
+    /// caller says where the goal came from: only a typed one may raise the mode.
+    func submitGoal(_ goal: String, chatSession: String? = nil, origin: GoalOrigin,
                     observer: ((SidecarEvent) -> Void)? = nil) {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if let new = ModeCommand.parse(trimmed) {
+            runModeCommand(new, origin: origin, observer: observer)
+            return
+        }
         if GuideIntent.isGuideRequest(trimmed), activeGuideId == nil {
             startGuide(trimmed)
             return
@@ -628,6 +800,7 @@ final class AppState: ObservableObject {
         refreshHUD()
 
         var options = RunOptions()
+        options.origin = origin
         if observer != nil {
             options.sessionId = chatSession
         } else if let sid = sessionId, let ended = lastRunEnded,
@@ -828,8 +1001,23 @@ final class AppState: ObservableObject {
             } else {
                 markSpeculationDone(id: id)
             }
-        case let .runRequest(goal, _, _):
-            if !client.isRunning { submitGoal(goal) }
+        case let .runRequest(goal, _, guideId):
+            guard !client.isRunning else { return }
+            if Self.handoffNeedsPrompt(mode: mode, guideId: guideId) {
+                askToSwitchModes(for: goal)
+            } else {
+                submitGoal(goal, origin: .auto)
+            }
+        case .companion(let event):
+            companionModel.apply(event, now: companionClock)
+            updateCompanion()
+        case let .modeChanged(new, _):
+            adoptMode(new)
+        case .eventsStreamOpened:
+            companionModel.streamReconnected()
+        case .eventsStreamClosed:
+            companionModel.streamLost()
+            updateCompanion()
         case let .guideStep(id, index, total, say, target):
             activeGuideId = id
             world.status = "guiding"
@@ -999,6 +1187,7 @@ final class AppState: ObservableObject {
 
     func handleStop() {
         let started = Date()
+        stops += 1
         Task {
             _ = await client.stop()
         }
@@ -1129,9 +1318,13 @@ final class AppState: ObservableObject {
         routeSpokenText(text)
     }
 
-    /// What to do with something the user said: answer a pending confirmation or
-    /// question, steer a guide, stop, or run it as a request.
+    /// What to do with something the user said: set the mode, answer a pending confirmation
+    /// or question, steer a guide, stop, or run it as a request.
     private func routeSpokenText(_ text: String) {
+        if let new = ModeCommand.parse(text) {
+            runModeCommand(new, origin: .spoken)
+            return
+        }
         if pendingConfirmId != nil {
             handleVoiceConfirmation(text)
             return
@@ -1153,7 +1346,7 @@ final class AppState: ObservableObject {
             handleStop()
             return
         }
-        submitGoal(text)
+        submitGoal(text, origin: .spoken)
     }
 
     private func transcribe(_ wav: Data) async throws -> String {
@@ -1414,7 +1607,7 @@ final class AppState: ObservableObject {
                 self?.showStatus($0)
             }
         case "execute":
-            submitGoal(chip.prompt)
+            submitGoal(chip.prompt, origin: .auto)     // a model wrote it
         default:        // understand, ideate
             do {
                 try await askTalk(chip.prompt, at: pointer)
@@ -1475,7 +1668,7 @@ struct MainWindowView: View {
                 .font(.title.bold())
             TextField("What should I do?", text: $app.goalText)
                 .textFieldStyle(.roundedBorder)
-                .onSubmit { app.submitGoal(app.goalText) }
+                .onSubmit { app.submitGoal(app.goalText, origin: .typed) }
 
             Toggle("Barge-in (interrupt speech)", isOn: $app.bargeInEnabled)
 
@@ -1521,7 +1714,7 @@ struct MainWindowView: View {
             }
 
             HStack {
-                Button("Run") { app.submitGoal(app.goalText) }
+                Button("Run") { app.submitGoal(app.goalText, origin: .typed) }
                     .disabled(app.client.isRunning || app.goalText.isEmpty)
                 Button(app.isPTTHeld ? "Release to send" : "Hold to talk") {
                     if app.isPTTHeld {

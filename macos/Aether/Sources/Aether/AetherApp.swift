@@ -23,6 +23,10 @@ struct AetherApp: App {
                 Button("Command Bar (⌥Space)") { app.toggleCommandBar() }
                 Button("New Conversation") { app.newConversation() }
                 Button("Refresh sidecar") { Task { await app.client.checkHealth(); app.refreshHUD() } }
+                ModeMenu(mode: app.mode, client: app.client,
+                         showsCompanion: $app.showsCompanion) { mode in
+                    await app.changeMode(mode, source: "menu")
+                }
                 Divider()
                 Button("STOP", role: .destructive) { app.handleStop() }
                 Button("Quit") { NSApplication.shared.terminate(nil) }

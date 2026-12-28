@@ -93,11 +93,11 @@ final class ChatStore: ObservableObject {
         guard let app else { return }
         if GuideIntent.isGuideRequest(text) {
             transcript.note("Showing you how on screen, one step at a time…")
-            app.submitGoal(text)
+            app.submitGoal(text, origin: .typed)
             return
         }
         transcript.send(text)
-        app.submitGoal(text, chatSession: selected) { [weak self] event in
+        app.submitGoal(text, chatSession: selected, origin: .typed) { [weak self] event in
             guard let self else { return }
             if case .session(let sid) = event, self.selected == nil {
                 self.selected = sid

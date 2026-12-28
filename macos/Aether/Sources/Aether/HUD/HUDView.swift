@@ -11,6 +11,7 @@ struct HUDView: View {
     var liveState: LiveState = .off
     /// Where the microphone and the screen go while Live is on.
     var liveSummary: String = ""
+    var mode: AgentMode = .drive
     var onStop: () -> Void
 
     var body: some View {
@@ -26,6 +27,13 @@ struct HUDView: View {
                         .font(.caption)
                         .foregroundStyle(.cyan)
                         .help("\(fleetActiveCount) agent session(s) active")
+                }
+                if mode != .drive {
+                    Label(mode.label, systemImage: "slider.horizontal.3")
+                        .font(.caption)
+                        .foregroundStyle(.teal)
+                        .lineLimit(1)
+                        .help(mode.blurb)
                 }
                 Spacer()
                 if audio.isRecording {

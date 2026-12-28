@@ -114,6 +114,17 @@ enum AetherConfig {
         set { UserDefaults.standard.set(newValue, forKey: "aether.onboarding.done") }
     }
 
+    /// Whether the companion shows (the toggle in the menu bar menu). On until turned off.
+    static var companionVisible: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "companion.visible") == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: "companion.visible")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "companion.visible") }
+    }
+
     /// Matches sidecar ``AETHER_SIDECAR_TOKEN``. Prefers the Keychain-managed
     /// token (auth-on-by-default, Phase 7); falls back to an env override.
     static var sidecarBearerToken: String? {

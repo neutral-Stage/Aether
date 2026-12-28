@@ -5,6 +5,8 @@ import SwiftUI
 struct QuestionView: View {
     let question: String
     let options: [String]
+    /// Only a click on an option is an answer: there is no text field.
+    let choicesOnly: Bool
     let onAnswer: (String?) -> Void
 
     @State private var text = ""
@@ -22,17 +24,21 @@ struct QuestionView: View {
             if !options.isEmpty {
                 FlowButtons(options: options) { onAnswer($0) }
             }
-            TextField("Type an answer, or hold the talk key and speak", text: $text)
-                .textFieldStyle(.roundedBorder)
-                .focused($fieldFocused)
-                .onSubmit(submit)
+            if !choicesOnly {
+                TextField("Type an answer, or hold the talk key and speak", text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($fieldFocused)
+                    .onSubmit(submit)
+            }
             HStack {
-                Button("Skip") { onAnswer(nil) }
+                Button(choicesOnly ? "Cancel" : "Skip") { onAnswer(nil) }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Answer", action: submit)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if !choicesOnly {
+                    Button("Answer", action: submit)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
         }
         .padding(18)
@@ -78,9 +84,11 @@ final class QuestionPanel: NSObject {
 
     var isVisible: Bool { panel != nil }
 
-    func show(question: String, options: [String], onAnswer: @escaping (String?) -> Void) {
+    func show(question: String, options: [String], choicesOnly: Bool = false,
+              onAnswer: @escaping (String?) -> Void) {
         hide()
-        let view = QuestionView(question: question, options: options) { [weak self] answer in
+        let view = QuestionView(question: question, options: options,
+                                choicesOnly: choicesOnly) { [weak self] answer in
             onAnswer(answer)
             self?.hide()
         }

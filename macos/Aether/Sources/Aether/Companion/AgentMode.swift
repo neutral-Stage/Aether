@@ -32,6 +32,9 @@ enum AgentMode: String, CaseIterable {
     }
 
     var acts: Bool { self == .background || self == .drive }
+
+    /// What to tell the user once a typed or spoken command has set the mode.
+    var announcement: String { "\(label) mode. \(blurb)" }
 }
 
 /// Why the mode was not changed.

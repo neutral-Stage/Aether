@@ -83,6 +83,14 @@ final class AgentModeTests: XCTestCase {
         XCTAssertEqual(AgentMode(reported: "turbo"), .dryRun)
         XCTAssertEqual(AgentMode(reported: nil), .dryRun)
     }
+
+    func testAnnouncementNamesTheMode() {
+        XCTAssertEqual(AgentMode.guide.announcement,
+                       "Guide mode. Never acts. Points and tells you what to do.")
+        for mode in AgentMode.allCases {
+            XCTAssertTrue(mode.announcement.hasPrefix(mode.label + " mode. "), mode.rawValue)
+        }
+    }
 }
 
 final class CompanionTests: XCTestCase {
@@ -409,5 +417,174 @@ final class CompanionTests: XCTestCase {
         model.apply(try event(2, "idle"), now: 2)
         model.tick(now: 4)
         XCTAssertEqual(model.display.tip, rest)
+    }
+}
+
+/// What the app decides around the companion and the mode (`AppState`, `ModeMenu`).
+final class CompanionAppTests: XCTestCase {
+    func testHandoffNeedsPromptOnlyWhenTheModeDoesNotAct() {
+        XCTAssertTrue(AppState.handoffNeedsPrompt(mode: .guide, guideId: "g1"))
+        XCTAssertTrue(AppState.handoffNeedsPrompt(mode: .dryRun, guideId: "g1"))
+        XCTAssertFalse(AppState.handoffNeedsPrompt(mode: .background, guideId: "g1"))
+        XCTAssertFalse(AppState.handoffNeedsPrompt(mode: .drive, guideId: "g1"))
+    }
+
+    func testHandoffWithoutGuideIdNeverPrompts() {
+        for mode in AgentMode.allCases {
+            XCTAssertFalse(AppState.handoffNeedsPrompt(mode: mode, guideId: nil), mode.rawValue)
+        }
+    }
+
+    func testHandoffChoiceIsAnActingModeOrNothing() {
+        XCTAssertEqual(AppState.handoffChoice("Background"), .background)
+        XCTAssertEqual(AppState.handoffChoice("Drive"), .drive)
+        XCTAssertNil(AppState.handoffChoice(nil))           // Cancel
+        XCTAssertNil(AppState.handoffChoice("Guide"))
+        XCTAssertNil(AppState.handoffChoice(""))
+    }
+
+    func testCompanionListeningTable() {
+        func listening(ptt: Bool = false, talk: Bool = false, recording: Bool = false,
+                       live: LiveState = .off) -> Bool {
+            AppState.companionListening(pttHeld: ptt, talkHeld: talk, recording: recording,
+                                        live: live)
+        }
+        XCTAssertFalse(listening())
+        XCTAssertTrue(listening(ptt: true))
+        XCTAssertTrue(listening(talk: true))
+        XCTAssertTrue(listening(recording: true))
+        let states: [(state: LiveState, hears: Bool)] = [
+            (.off, false), (.connecting, false), (.listening, true), (.hearing, true),
+            (.thinking, false), (.speaking, false), (.working, false),
+        ]
+        for row in states {
+            XCTAssertEqual(listening(live: row.state), row.hears, row.state.rawValue)
+            XCTAssertTrue(listening(ptt: true, live: row.state), row.state.rawValue)
+        }
+    }
+
+    func testMenuSaysWhenAChoiceAppliesLater() {
+        for mode in AgentMode.allCases {
+            XCTAssertEqual(ModeMenu.appliesLater(isRunning: true, selected: mode), mode.acts,
+                           mode.rawValue)
+            XCTAssertFalse(ModeMenu.appliesLater(isRunning: false, selected: mode), mode.rawValue)
+        }
+    }
+
+    func testCompanionShowsUntilTurnedOff() {
+        let key = "companion.visible"
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertTrue(AetherConfig.companionVisible)
+        AetherConfig.companionVisible = false
+        XCTAssertFalse(AetherConfig.companionVisible)
+        AetherConfig.companionVisible = true
+        XCTAssertTrue(AetherConfig.companionVisible)
+    }
+}
+
+/// Where the companion is drawn, and how it gets there.
+final class CompanionLayoutTests: XCTestCase {
+    private func look(_ state: CompanionState, would: Bool = false,
+                      mode: AgentMode = .drive) -> CompanionLook {
+        CompanionLook(CompanionDisplay(state: state, label: "", tip: .zero, atRest: false,
+                                       would: would), mode: mode)
+    }
+
+    func testScreenThatHoldsTheTip() {
+        let frames = [CGRect(x: 0, y: 0, width: 1440, height: 900),
+                      CGRect(x: 1440, y: -100, width: 1920, height: 1080)]
+        let table: [(tip: CGPoint, index: Int, local: CGPoint)] = [
+            (CGPoint(x: 700, y: 400), 0, CGPoint(x: 700, y: 400)),
+            (CGPoint(x: 1500, y: 50), 1, CGPoint(x: 60, y: 150)),
+            // On no screen: the nearest one, at its edge.
+            (CGPoint(x: -20, y: 300), 0, CGPoint(x: 0, y: 300)),
+            (CGPoint(x: 2000, y: 2000), 1, CGPoint(x: 560, y: 1080)),
+        ]
+        for row in table {
+            let place = CompanionLayout.screen(for: row.tip, frames: frames)
+            XCTAssertEqual(place?.index, row.index, "\(row.tip)")
+            XCTAssertEqual(place?.local, row.local, "\(row.tip)")
+        }
+        XCTAssertNil(CompanionLayout.screen(for: .zero, frames: []))
+    }
+
+    func testRestPointIsBelowTheStatusPanel() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 875)
+        func rest(_ panel: CGRect?) -> CGPoint {
+            CompanionLayout.rest(panel: panel, visible: visible, primaryHeight: 900)
+        }
+        XCTAssertEqual(rest(CGRect(x: 1080, y: 700, width: 340, height: 160)),
+                       CGPoint(x: 1090, y: 204))
+        XCTAssertEqual(rest(nil), CGPoint(x: 1406, y: 49))      // top right
+        // At the lower left edge the marker stays in sight.
+        XCTAssertEqual(rest(CGRect(x: -50, y: 0, width: 340, height: 160)),
+                       CGPoint(x: 10, y: 872))
+    }
+
+    func testLabelStaysInsideTheVisibleFrame() {
+        let visible = CGRect(x: 0, y: 25, width: 1440, height: 835)
+        func pill(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CompanionLayout.pill(tip: CGPoint(x: x, y: y), size: CGSize(width: 100, height: 23),
+                                 visible: visible)
+        }
+        XCTAssertEqual(pill(700, 400), CGPoint(x: 700, y: 444.5))     // under the marker
+        XCTAssertEqual(pill(700, 830), CGPoint(x: 700, y: 813.5))     // no room there: above
+        XCTAssertEqual(pill(5, 400).x, 58)
+        XCTAssertEqual(pill(1438, 400).x, 1382)
+    }
+
+    func testFliesToANewPlaceAndLandsOnTargetsOnly() {
+        func next(_ old: CompanionContent?, _ x: CGFloat, atRest: Bool = false,
+                  label: String = "", reduceMotion: Bool = false) -> CompanionContent {
+            CompanionLayout.content(after: old, tip: CGPoint(x: x, y: 0), atRest: atRest,
+                                    label: label, pill: .zero, look: look(.working),
+                                    reduceMotion: reduceMotion)
+        }
+        let first = next(nil, 1000, atRest: true)       // just appears
+        XCTAssertEqual(first.flight, 0)
+        XCTAssertEqual(first.landing, 0)
+
+        let target = next(first, 400)
+        XCTAssertEqual(target.flight, CompanionModel.flightDuration(distance: 600))
+        XCTAssertEqual(target.landing, 1)
+        XCTAssertEqual(target.spot, first.spot)
+
+        let labelled = next(target, 400, label: "Click")    // same place: goes on as it was
+        XCTAssertEqual(labelled.label, "Click")
+        XCTAssertEqual(labelled.flight, target.flight)
+        XCTAssertEqual(labelled.landing, 1)
+
+        let back = next(labelled, 1000, atRest: true)
+        XCTAssertGreaterThan(back.flight, 0)
+        XCTAssertEqual(back.landing, 1)
+        XCTAssertEqual(next(back, 400).landing, 2)
+
+        // Reduce Motion: no flight, it fades in at another spot.
+        let still = next(back, 400, reduceMotion: true)
+        XCTAssertEqual(still.flight, 0)
+        XCTAssertNotEqual(still.spot, back.spot)
+        XCTAssertTrue(still.still)
+    }
+
+    func testEveryStateHasItsOwnLook() {
+        let states: [CompanionState] = [.idle, .listening, .thinking, .working, .waiting, .paused,
+                                        .error, .done]
+        for (i, a) in states.enumerated() {
+            for b in states[(i + 1)...] {
+                XCTAssertNotEqual(look(a), look(b), "\(a) and \(b)")
+            }
+        }
+        XCTAssertFalse(look(.working).dashed)
+        XCTAssertTrue(look(.working, would: true).dashed)
+        XCTAssertTrue(look(.idle, mode: .dryRun).dashed)
+        XCTAssertFalse(look(.idle, mode: .guide).dashed)
+    }
+
+    func testPhaseRunsFromZeroToOne() {
+        XCTAssertEqual(CompanionLook.phase(at: 0, period: 2), 0, accuracy: 1e-9)
+        XCTAssertEqual(CompanionLook.phase(at: 5, period: 2), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(CompanionLook.phase(at: -0.5, period: 2), 0.75, accuracy: 1e-9)
     }
 }
