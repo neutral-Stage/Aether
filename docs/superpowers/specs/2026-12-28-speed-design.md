@@ -89,7 +89,7 @@ of this.
 ## Constraints
 
 - No Swift toolchain in the build session; Swift is checked only by macOS CI.
-  Keep Swift changes tiny.
+  This piece changes no Swift.
 - No real Mac and no real model here. Real timings come from the user's Mac.
   The offline benchmark uses a fake streaming model and fake tools.
 - The work lands on `claude/serene-clarke-5id9wr`, which has an open pull
@@ -184,12 +184,14 @@ On a match it records the action in the audit log and emits the usual
 (refused while a stopped run winds down) and, like a run starting with nothing
 else active, clears a stale stop flag before acting.
 
-**What is silent.** Action commands carry `"instant": true` on `run_start`
-and `done`; the app shows the label in the HUD and does not speak the result.
-"What app is this" is a question: its answer is not marked instant and is
-spoken as today. The "On it." acknowledgement is a sidecar `say` event from
-the agent, so skipping the agent already removes it. The only Swift change is
-honoring `"instant": true` on `done`.
+**What is silent.** For the new action commands the `done` event carries an
+empty `result` (the app speaks a run's result, and speaks nothing for an empty
+one) and the label goes out as a `hud` event, which the app already shows.
+`"instant": true` and `"label"` are added to `run_start` and `done` for other
+clients. The existing fast intents keep their result text, so "open Safari"
+and "what app is this" are spoken as today. The "On it." acknowledgement is a
+sidecar `say` event from the agent, so skipping the agent already removes it.
+No Swift change is needed.
 
 **Live.** `LiveSession` tries the instant runner (`LiveDeps.instant`, source
 `"live"`) on a turn's text after the stop and end checks and before asking the
@@ -319,7 +321,6 @@ agent:
   start, stream failure, STOP, switch off), `wait_until`, the stable prompt
   (same prefix across steps, context only in the request, redacted), warm-up
   only for loopback, the metrics, the benchmark runs.
-- Swift: one XCTest for parsing `instant` on the two events.
 - Manual checklist in `docs/SPEED.md` for the user's Mac.
 
 ## Left to the builder
@@ -340,7 +341,8 @@ user, and are open to change:
 2. They do not run while a task is running.
 3. In Live, "click", "press return" and "type" are not instant.
 4. Send chords join the refused list.
-5. Action commands are silent; "what app is this" is still spoken.
+5. The new action commands are silent (an empty result and a HUD line, with
+   no Swift change); the existing fast intents are spoken as today.
 6. Settle pauses move from the tool handlers to the agent loop.
 7. A batch now runs its well-formed leading items (at most 5) and reports the
    rest, where it used to run nothing.
