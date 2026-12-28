@@ -280,6 +280,12 @@ class LiveSession:
         if self.ended:
             return "The Live session is over."
         self._reply.progress()
+        output = await self._run_tool(name, args)
+        self._reply.progress()
+        # The brain goes on with its reply by itself, so this is the way to tell it now.
+        return "\n".join([output, *(f"[note] {text}" for text, _ in self._take_silent())])
+
+    async def _run_tool(self, name: str, args: dict[str, Any]) -> str:
         try:
             if name == "look_at_screen":
                 return await self._look_at_screen()
@@ -295,8 +301,6 @@ class LiveSession:
         except Exception as exc:  # noqa: BLE001 - the model hears the failure
             log.warning("Live tool %s failed: %s", name, exc)
             return f"That failed: {exc}"
-        finally:
-            self._reply.progress()
 
     def take_tool_image(self) -> str | None:
         """The frame `look_at_screen` just captured. Hands it over once."""
@@ -354,14 +358,19 @@ class LiveSession:
     async def _respond(self, png: str | None = None, note: str = "") -> None:
         """Ask the brain for a reply, and tell it what is still held for it to know. With the
         request, as `add_context` may not come while an earlier reply is still being cut."""
-        held = [update for update in self._updates if not update[1]]
-        self._updates = deque(update for update in self._updates if update[1])
+        held = self._take_silent()
         notes = [text for text, _ in held] + ([note] if note else [])
         try:
             await self.brain.respond(screen_png=png, note="\n".join(notes))
         except Exception:
             self._updates.extendleft(reversed(held))
             raise
+
+    def _take_silent(self) -> list[tuple[str, bool]]:
+        """The held updates that start no reply. The caller passes them on."""
+        silent = [update for update in self._updates if not update[1]]
+        self._updates = deque(update for update in self._updates if update[1])
+        return silent
 
     async def _answered(self, turn: Turn, open_: Open) -> bool:
         """Whether the turn was the answer to a waiting confirmation or question. Not once the

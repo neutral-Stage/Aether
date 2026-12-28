@@ -938,3 +938,28 @@ def test_conversation_goes_on_after_a_speech_that_was_never_committed() -> None:
 
     rig, _server = converse(scenario)
     assert not rig.of("error")
+
+
+def test_a_command_typed_during_a_reply_is_known_when_the_reply_goes_on() -> None:
+    """The server has the typed words at once. The model must not take them for a request."""
+    async def scenario(rig, server) -> None:
+        async def instant(text: str) -> str | None:
+            return "Pasted" if text == "paste" else None
+        rig.session.deps.instant = instant
+        server.started("u1")
+        server.committed("u1")
+        server.heard("u1", "what is on my screen")
+        await until(lambda: "response.create" in server.kinds())
+        server.created("r1")
+        server.audio("r1", "a1", 1000)
+        await until(lambda: rig.session.state == "speaking")
+        await rig.session.input_text("paste")
+        server.call("r1", "c1", "look_at_screen")
+        server.done("r1")
+        await until(lambda: server.kinds().count("response.create") == 2)
+
+    _rig, server = converse(scenario)
+    assert server.kinds() == ["response.create", "user:input_text", "function_call_output",
+                              "response.create"]
+    assert server.outputs()["c1"].endswith(
+        "\n[note] The user said: paste. Done without you: Pasted.")

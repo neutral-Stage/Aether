@@ -338,6 +338,73 @@ def test_instant_error_is_no_match(caplog) -> None:  # noqa: ANN001
     run(scenario)
 
 
+# ---- held notes ride on tool outputs ---------------------------------------------------------
+
+async def paste_during_a_reply(rig, s) -> None:  # noqa: ANN001
+    await say(s, "tell me a story")
+    await s.on_audio(b"\0\0" * 2400, "item-1")
+    wire(rig, "Pasted")
+    await s.input_text("paste")
+    wire(rig, None)
+
+
+PASTED = "The user said: paste. Done without you: Pasted."
+
+
+@pytest.mark.parametrize("name, args, begins", [
+    ("look_at_screen", {}, "The screen could not be captured"),
+    ("do_task", {"goal": "open notes"}, "The task has started"),
+    ("stop_task", {}, "Stopped."),
+    ("no_such_tool", {}, "Unknown tool")])
+def test_a_tool_output_brings_what_was_held(name: str, args: dict, begins: str) -> None:
+    """The brain goes on with its reply after a tool, without another `respond`."""
+    async def scenario(rig, s) -> None:
+        await paste_during_a_reply(rig, s)
+        output = await s.on_tool_call(name, args)
+        assert output.startswith(begins) and output.endswith(f"\n[note] {PASTED}")
+        assert "[note]" not in await s.on_tool_call("look_at_screen", {})
+        await s.on_reply_done()
+        await settle()
+        await say(s, "what time is it")
+        assert rig.calls("respond")[1:] == [(None, "")] and not rig.calls("add_context")
+    run(scenario)
+
+
+def test_a_tool_that_fails_brings_what_was_held_too() -> None:
+    async def scenario(rig, s) -> None:
+        await paste_during_a_reply(rig, s)
+        rig.png = RuntimeError("no display")
+        output = await s.on_tool_call("look_at_screen", {})
+        assert "no display" in output and output.endswith(f"\n[note] {PASTED}")
+    run(scenario)
+
+
+def test_a_tool_output_has_a_line_for_each_note() -> None:
+    async def scenario(rig, s) -> None:
+        await paste_during_a_reply(rig, s)
+        wire(rig)
+        await s.input_text("scroll down")
+        output = await s.on_tool_call("look_at_screen", {})
+        assert output.splitlines()[1:] == [f"[note] {PASTED}", f"[note] {TOLD}"]
+    run(scenario)
+
+
+def test_a_task_result_waits_for_its_own_reply_and_not_for_a_tool() -> None:
+    async def scenario(rig, s) -> None:
+        await s.on_tool_call("do_task", {"goal": "open notes"})
+        await say(s, "tell me a story")
+        rig.handles[0].done.set_result("Notes is open.")
+        await settle()
+        wire(rig)
+        await s.input_text("scroll down")
+        output = await s.on_tool_call("look_at_screen", {})
+        assert TOLD in output and "Notes is open" not in output
+        await s.on_reply_done()
+        await settle()
+        assert rig.calls("add_context") == [("Task finished: Notes is open.", True)]
+    run(scenario)
+
+
 # ---- do_task ---------------------------------------------------------------------------------
 
 def test_do_task_tries_instant_first() -> None:

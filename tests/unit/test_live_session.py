@@ -605,11 +605,15 @@ def test_results_wait_for_a_reply_the_stop_tool_silenced() -> None:
         await s.on_tool_call("stop_task", {})
         rig.handles[0].done.set_result("Stopped")
         await settle()
-        await finish_task(rig, s, "Opened")
+        # The silent one comes with the next tool output, the other waits for its own reply.
+        output = await s.on_tool_call("do_task", {"goal": "open mail"})
+        assert "started" in output and output.endswith("\n[note] Task finished: Stopped")
+        rig.handles[1].done.set_result("Opened")
+        await settle()
         assert not rig.calls("add_context")
         await s.on_reply_done()
         await settle()
-        assert rig.calls("add_context") == [("Task finished: Stopped", False), ("Task finished: Opened", True)]
+        assert rig.calls("add_context") == [("Task finished: Opened", True)]
     run(scenario)
 
 
