@@ -36,6 +36,10 @@ the first start asks for your consent.
   again." and Live listens again. That is after 60 seconds in which nothing new came
   and nothing was playing.
 
+You can change the [mode](COMPANION.md#changing-the-mode) by voice in Live, but
+only to Dry-run or Guide. Switching to one of those while a task runs stops the
+task, but Live stays on.
+
 Ending Live does not stop a task that is running. It finishes, and its result
 shows in the HUD and in chat. A confirmation that is waiting stays on its
 panel and needs a click.
@@ -210,6 +214,7 @@ The realtime brain also uses `voice.realtime_model` and
   from the pipeline brain stay silent until it has, or until Aether gives up on
   it.
 - A task that Live started does not show its steps in the HUD, only its result.
+  The [companion](COMPANION.md) does show what it is doing, and where.
 - Groq's speech has to arrive as 16-bit WAV. A sentence in another format is
   shown but not spoken, and the sidecar log says so.
 

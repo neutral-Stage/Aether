@@ -36,6 +36,9 @@ Default bind: `http://127.0.0.1:8765`
 | POST | `/run` | Start agent (`{"goal":"..."}`); SSE when `stream: true` |
 | POST | `/stop` | Global STOP (mirrors Python `stop_ctl`) |
 | POST | `/stt` | Transcribe base64 WAV (`{"audio_base64":"..."}`) |
+| GET | `/mode` | The [mode](../docs/COMPANION.md) in effect |
+| PUT | `/mode` | Change the mode |
+| GET | `/events` | Stream of events that belong to no one request, with `mode` and `companion` |
 
 ### Example
 
@@ -49,6 +52,62 @@ curl -N -X POST http://127.0.0.1:8765/run \
 
 curl -X POST http://127.0.0.1:8765/stop
 ```
+
+## Mode
+
+`GET /mode` answers:
+
+```json
+{"mode": "drive", "modes": ["dry_run", "background", "drive", "guide"], "default": "drive"}
+```
+
+`default` is `agent.mode` from the config, read when the sidecar started.
+
+`PUT /mode` takes `{"mode": "guide", "source": "menu"}`. `source` is `menu`,
+`typed`, `voice`, `auto` or `api` (the default). It answers:
+
+```json
+{"mode": "guide", "changed": true, "allowed": true, "reply": "Guide mode. I'll point, you click."}
+```
+
+- Only `menu`, `typed` and `api` may set `background` or `drive`. `voice` and
+  `auto` may only set `dry_run` or `guide`. Otherwise the answer is HTTP 403, and
+  the error message says to use the menu.
+- An unknown mode or source is HTTP 400.
+- A change to `dry_run` or `guide` stops what is running, if a run is active.
+- In `dry_run` and `guide`, `POST /fleet/spawn`, `POST /fleet/{id}/send` and
+  `POST /skills/{id}/replay` without `via_orchestrator` answer HTTP 409.
+
+`POST /run` takes `origin`: `typed`, `spoken` or `auto`. Absent means `typed`. It
+matters when the goal is a mode command such as "guide mode": `spoken` and `auto`
+cannot set `background` or `drive`. A client that sends speech or text written by
+a model must say so. A refused command through `/run` answers 200 with the
+refusal as its result.
+
+## Events on `/events`
+
+A new listener first gets a `mode` event and the latest `companion` event
+(`seq` 0 when there was none). After that, a `mode` event follows each change:
+
+```json
+{"type": "mode", "mode": "guide", "source": "menu"}
+```
+
+A `companion` event says what Aether does and where. These go out only on
+`/events`:
+
+```json
+{"type": "companion", "seq": 3, "state": "working", "label": "Click 'Save' (button)", "target": {"x": 812.0, "y": 440.0, "w": 64.0, "h": 22.0}, "would": false, "mode": "background", "run_id": "3f2a9c1b7d10"}
+```
+
+- `state` is `idle`, `thinking`, `working`, `waiting`, `paused`, `error` or `done`.
+- `seq` rises by one per event and starts again when the sidecar restarts. Drop
+  an event that is not newer than the last on the same connection.
+- `x`, `y` is the centre of the target, in global screen points from the top left
+  of the main display. `w` and `h` are 0 when only a point is known. A `target`
+  of `null` on `working` means the place is not known.
+- `would` is true in a dry run. `mode` is that of the run. `run_id` is `null` for
+  what belongs to no run.
 
 ## SSE event types
 

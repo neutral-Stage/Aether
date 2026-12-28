@@ -574,3 +574,27 @@ text above, this section wins.**
 Everything visual, the feel of Background on a real Mac (how often it has to
 borrow, whether putting the pointer back feels right), and guide sessions
 started from `start_guide`. `docs/COMPANION.md` carries the checklist.
+
+## Decided while building
+
+Where this list differs from the text above, this list and the code win.
+
+- The companion is one small window that moves in a straight line, not one panel per screen with an arc.
+- In a chain of Background actions the user must have been quiet for a full second since Aether's last input, and any sign of the user ends the chain (replaces the 0.25 s tolerance of correction 10).
+- The wait to borrow does not hold the input lock. The lock is taken for the last check and the action.
+- Inside a borrow, any input since it began stops what has not been posted yet. The front app and pointer go back only if the user did nothing.
+- In Background a target must come from the working app, and a click by bare coordinates needs that app in front.
+- The working app is matched by exact name or bundle id, and reading an app does not change it. Opening a file or link sets it to the default handler, or to none.
+- `/mcp` and direct skill replay start with no working app and keep it between calls or steps.
+- The dry-run list shows the fuller text a confirmation would show, cut past 300 characters. Typed text is shown redacted and cut at 120 characters, and the audit record and event keep only the short form.
+- Outside Drive, reading the browser does not bring a tab forward or open one. In Dry-run and Guide, notes and mail searches do not start the app.
+- On the command line, `--mode` wins for that run.
+- A switch to Dry-run or Guide stops things only when a run is active, and then everything STOP stops. With no run active, coding agents and task graphs go on, and a graph may start its next agents.
+- A guide ends only on a STOP that came after it started.
+- Quick skills the user starts are outside the mode, even one that writes a file.
+- Suggestion chips that start a task count as automatic, and every caller of a goal in the app states its origin.
+- The handoff question reads "Switch modes to let Aether do it?" and is answered by click only.
+- A switch to Dry-run or Guide also closes an open confirmation or question in the app.
+- Pointing from talk mode is a one-off in the feed. A guide's pointing lasts until that guide ends. With several runs, the feed shows the one still waiting or last active.
+- The first event after a reconnect is not shown if it is done, error or idle, and a lost stream puts the companion at rest.
+

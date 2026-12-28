@@ -99,12 +99,21 @@ Safari, Chrome, Edge, Brave, Firefox or Arc.
   later page of "scroll down 3 pages" fails, the command ends there and the HUD
   says how far it got.
 
+### Instant commands and the modes
+
+In Drive and Background mode, instant commands act at once. In Background they do
+not wait for you to pause, because you asked for it just now. In Dry-run and
+Guide only questions, such as "what app is this", are answered instantly.
+Everything else goes to the model, which answers in that mode's way. In Live,
+questions already go to Live's brain. See
+[the companion and the modes](COMPANION.md).
+
 ### Instant commands in Live
 
 The first table also works in Live, except for what is listed below. The command
 runs at once, nothing is spoken, and the brain is told what was done, so you can
 refer to it later. The sidecar sends the app the label of what was done, but the
-app does not show it in Live yet.
+HUD does not show it in Live yet. The [companion](COMPANION.md) does.
 
 - **Refused in Live.** Live's microphone is open, so a stray voice must not act:
   "click" in any form, "press return", "press enter", "press space", "type", and
