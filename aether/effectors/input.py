@@ -123,8 +123,19 @@ def _post(ev):
         CGEventPost(kCGHIDEventTap, ev)
 
 
+# Where Aether's own input last put the pointer. Background compares it with where the pointer
+# is, to see whether the user has moved it since (executor.Borrower).
+pointer_put: tuple[float, float] | None = None
+
+
+def note_pointer(x: float, y: float) -> None:
+    global pointer_put
+    pointer_put = (x, y)
+
+
 def move(x: float, y: float) -> None:
     _post(CGEventCreateMouseEvent(None, kCGEventMouseMoved, (x, y), kCGMouseButtonLeft))
+    note_pointer(x, y)
 
 
 def click(x: float, y: float, button: str = "left", count: int = 1) -> None:
@@ -195,6 +206,7 @@ def drag(x0: float, y0: float, x1: float, y1: float,
                                       kCGMouseButtonLeft))
         time.sleep(max(duration, 0.0) / steps)
     _post(CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, (x1, y1), kCGMouseButtonLeft))
+    note_pointer(x1, y1)
 
 
 def key_down(key: str, modifiers: list[str] | None = None) -> None:
