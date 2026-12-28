@@ -15,13 +15,12 @@ to try on your Mac.
   the app is in front and has a window (held for 0.2 s), and waits at most 1 s.
 - **Numbers.** `/dashboard` has a Speed section, and there is an offline
   benchmark.
-
 - **A faster local brain.** A model on your Mac no longer reads the whole
   conversation again at every step, and it is loaded before your first request.
   See [A local brain](#a-local-brain).
-
-One more thing arrives with a later change in this release: acting while the
-model is still writing (`agent.early_actions`).
+- **Acting while the model writes.** When a reply holds several actions, the
+  first one starts while the model is still writing the others. See
+  [Acting while the model writes](#acting-while-the-model-writes).
 
 ## Instant commands
 
@@ -124,9 +123,42 @@ In `config.yaml`, under `agent`:
 | Switch | Default | What it does |
 |---|---|---|
 | `fast_router` | `true` | Instant commands and one-step requests. Off sends everything to the model. |
-| `early_actions` | `true` | Start tool calls while the reply is still streaming. Arrives with a later change in this release; it does nothing yet. |
+| `early_actions` | `true` | Start a reply's tool calls while the model is still writing the rest of it. Off waits for the whole reply. |
 | `stable_prompt` | `"auto"` | Keep the system prompt the same through a run so a local model reuses its cache: `"auto"` (only when the brain runs on this Mac), `"on"` or `"off"`. |
 | `warm_local` | `true` | Load a local model when the sidecar starts and when Live starts. Does nothing for a cloud model. |
+
+## Acting while the model writes
+
+A model writes its reply bit by bit. Before, the agent waited for the whole reply and
+then ran its tool calls. With `agent.early_actions`, each call starts as soon as it is
+completely written, and so does each action inside a `batch_actions` call.
+
+**When it helps.** On replies with several calls, or with a batch such as "click the
+field, type, press return". The more there is still to write, the bigger the gain.
+
+**When it does nothing, or next to nothing:**
+
+- A reply with one call. That call is usually the last thing the model writes.
+- A model or provider that does not stream, or that sends its calls whole at the end.
+- `finish`, `ask_user` and `make_tool`. They wait for the whole reply, and so does
+  everything written after them. Calls after a batch wait too.
+
+**What stays the same.** Calls run one at a time, in the order written, with the same
+policy check, confirmations, audit log and STOP. A call that waits for your answer
+holds up the ones after it. After a call that fails, is blocked or is declined, nothing
+more starts early: the rest is handled when the reply is complete, as before. The
+model gets the same results either way.
+
+**When the connection breaks in the middle of a reply.** If an action had already
+started, the request is not sent again, to any model, so nothing is done twice. The
+agent goes on with the next step and tells the model what ran and what did not. If
+nothing had started, it works as before.
+
+In the audit log and the step list, the first actions of a reply can now come before
+the model's decision or text, because those are recorded when the reply is complete.
+
+With the switch on, replies stream even when nothing shows the text, such as in
+command-line runs.
 
 ## A local brain
 
@@ -194,7 +226,7 @@ curl -s -H "Authorization: Bearer $AETHER_SIDECAR_TOKEN" http://127.0.0.1:8765/m
 | `agent_init_ms` | Setting up the agent before a task starts. |
 | `model_first_token_ms` | From asking the model to its first piece of text. A reply with no text (only tool calls), or from a model that does not stream, counts the whole call. |
 | `model_total_ms` | One whole model call. A call that fails or is stopped is not counted. |
-| `early_actions` | Tool calls started before the reply ended. Stays 0 until that change arrives. |
+| `early_actions` | Tool calls, and actions inside a batch, started before the reply was complete. If it stays 0, the model does not stream its calls. A single call that is the last thing in a reply can count too, though it saves almost nothing. |
 | `stable_prompt_steps` | Model steps that used the stable prompt. Stays 0 with a cloud brain. A call that fails or is stopped is not counted. |
 
 `model_first_token_ms` is recorded only when something is listening for tokens
@@ -277,7 +309,7 @@ action and to the end for:
 - `instant`: "scroll down"
 - `one_action`: a task with one tool call
 - `batch_of_three_off` and `batch_of_three_on`: three actions in one reply, with
-  early actions off and on (the two match until early actions arrive)
+  early actions off and on (with it on, the first action starts much sooner)
 
 Use it to compare the scenarios and to catch regressions. It does not tell you
 what your Mac will do. It leaves out reading the screen, the settle pauses and
@@ -307,5 +339,11 @@ building the agent.
    (a canvas or a game), so that screenshots are sent. Watch the sidecar log and the
    model server's log for a chat template error, such as "roles must alternate". If
    there is one, set `agent.stable_prompt: "off"` and report it.
-9. Read the Speed section again and compare `first_action_ms`,
+9. Check acting while the model writes. In a text editor, ask for something that takes
+   a few sure steps, for example "select all, copy it, open a new document and paste".
+   `early_actions` should go up on `/dashboard`, and each action should happen once. Do
+   it again and press STOP after the first action: nothing more should happen. Then set
+   `agent.early_actions: false`, restart the sidecar, run the first task again and
+   compare `first_action_ms`.
+10. Read the Speed section again and compare `first_action_ms`,
    `model_first_token_ms`, `model_total_ms` and `instant_ms` for the two models.

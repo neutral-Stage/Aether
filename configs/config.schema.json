@@ -29,6 +29,7 @@
         "cost_cap_usd": { "type": "number", "minimum": 0 },
         "context_budget_chars": { "type": "integer", "minimum": 0 },
         "fast_router": { "type": "boolean" },
+        "early_actions": { "type": "boolean" },
         "stable_prompt": { "enum": ["auto", "on", "off", true, false] },
         "warm_local": { "type": "boolean" },
         "careful": { "type": "boolean" },

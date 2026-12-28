@@ -14,14 +14,14 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .batch_stream import leading_items
+from .batch_stream import BATCH_TOOL, leading_items
 from .config import Config, ROOT
-from .llm import (INVALID_ARGS_KEY, LLM, TokenGate, collapse_tool_results, prune_images,
-                  step_with_tokens)
+from .llm import (INVALID_ARGS_KEY, LLM, LLMResponse, TokenGate, collapse_tool_results,
+                  prune_images, step_with_tokens)
 from .router import Router, RouteTier, RouterConfig
 from .world_model import VerificationExpectation, WorldModel
 from .focus import FocusState, FocusTracker
@@ -43,6 +43,7 @@ from ..core.metrics import MetricsCollector
 
 if TYPE_CHECKING:
     from ..hud.overlay import HUD
+    from .early import EarlyExecutor
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +92,14 @@ class CallOutcome:
     correction: str | None = None
     gui_changed: bool = False
     error: bool = False
+    # A batch_actions call begun while the reply streamed (early.py): the items that ran. The
+    # rest of the outcome is empty until the loop has run the others.
+    batch_items: list[tuple[dict, CallOutcome]] = field(default_factory=list)
+
+    @property
+    def failed(self) -> bool:
+        """It ended in an error, was blocked or was declined: do not go on blindly."""
+        return self.error or self.content.startswith(("ERROR", "User declined", "Blocked"))
 
 
 # UI tools whose effect is not visible in the accessibility tree (or that
@@ -109,8 +118,17 @@ _SECRET_ASK_RE = re.compile(
     r"seed\s+phrase|recovery\s+(?:phrase|key)|private\s+key|api\s+key)\b", re.I)
 
 
+CUT_OFF_NOTE = ("Your reply was cut off here. Nothing after this ran. Look at the current state "
+                "before you go on.")
+NOT_RUN = "This did not run."
 REPLAN_NOTE = ("The last action did not produce the expected result. "
                "Re-plan and try a different approach.")
+
+
+def batch_items(args: dict) -> tuple[list[dict], str]:
+    """``leading_items`` of a batch_actions input, also when its JSON was broken."""
+    broken_text = args.get(INVALID_ARGS_KEY)
+    return leading_items(args if broken_text is None else str(broken_text))
 
 
 def clean_history(history: list[dict] | None, max_turns: int = 20) -> list[dict]:
@@ -170,6 +188,8 @@ class Agent:
     _first_action_from: float | None = None
     # The system prompt of a run that keeps it the same (_stable_prompt_on), else None.
     _stable_system: str | None = None
+    # Completes the trace of a batch that began while the reply streamed (_early_executor).
+    _batch_record: Callable[[dict, str], None] | None = None
 
     def __init__(
         self,
@@ -398,7 +418,7 @@ class Agent:
         spec = self.registry.get(name)
         # A batch with a broken tail still runs its good leading items.
         broken_batch = (name == "batch_actions" and INVALID_ARGS_KEY in args
-                        and bool(leading_items(str(args[INVALID_ARGS_KEY]))[0]))
+                        and bool(batch_items(args)[0]))
         if INVALID_ARGS_KEY in args and not broken_batch:
             return CallOutcome(
                 f"ERROR: the arguments for {name} were not valid JSON "
@@ -580,12 +600,17 @@ class Agent:
                         "total": self.redacted_count})
         return clean
 
-    async def _execute_batch(self, args: dict, *, step: int, rid: str) -> CallOutcome:
+    async def _execute_batch(self, args: dict, *, step: int, rid: str,
+                             ran: Sequence[tuple[dict, CallOutcome]] = (),
+                             cut_off: bool = False) -> CallOutcome:
         """Run the well-formed leading actions (at most 5, reversible UI actions) in a
         row, each through the full gate; stop at the first one that fails, is blocked or
-        is declined. The result says what was not run."""
-        broken_text = args.get(INVALID_ARGS_KEY)
-        actions, note = leading_items(args if broken_text is None else str(broken_text))
+        is declined. The result says what was not run. ``ran`` are the first actions with
+        their outcomes, when they ran already; with ``cut_off`` no others run."""
+        actions, note = batch_items(args)
+        if cut_off:
+            note = "The rest of the batch did not run." if len(actions) > len(ran) else note
+            actions = actions[:len(ran)]
         if not actions:
             return CallOutcome(f"ERROR: {note}", error=True)
         lines: list[str] = []
@@ -594,17 +619,18 @@ class Agent:
         correction = None
         for n, action in enumerate(actions, 1):
             tool, sub_args = action["tool"], action.get("args", {})
-            if tool not in BATCHABLE_TOOLS:
+            if n > len(ran) and tool not in BATCHABLE_TOOLS:
                 lines.append(f"{n}. {tool or '?'}: ERROR not allowed in a batch "
                              f"(allowed: {', '.join(sorted(BATCHABLE_TOOLS))}). Stopped.")
                 break
-            out = await self._execute_call(tool, sub_args, step=step, rid=rid, in_batch=True)
+            out = ran[n - 1][1] if n <= len(ran) else await self._execute_call(
+                tool, sub_args, step=step, rid=rid, in_batch=True)
             first = out.content.splitlines()[0][:160] if out.content else ""
             lines.append(f"{n}. {self.registry.describe_call(tool, sub_args)}: {first}")
             images = out.images or images
             gui = gui or out.gui_changed
             correction = out.correction or correction
-            if out.error or out.content.startswith(("ERROR", "User declined", "Blocked")):
+            if out.failed:
                 lines.append(f"Stopped after action {n}; the rest did not run.")
                 return CallOutcome("\n".join(lines), images=images, correction=correction,
                                    gui_changed=gui, error=True)
@@ -613,6 +639,58 @@ class Agent:
                 lines.append(note)
         return CallOutcome("\n".join(lines), images=images, correction=correction,
                            gui_changed=gui)
+
+    # ---- acting while the model writes (early.py) ----------------------------------------
+
+    def _early_executor(self, step: int, rid: str) -> EarlyExecutor | None:
+        """What runs this step's calls while the reply streams; None when that is off."""
+        if not bool(self.cfg.get("agent", "early_actions", default=True)):
+            return None
+        from .early import EarlyExecutor
+
+        self._batch_record = None
+        return EarlyExecutor(self._execute_early, loop=asyncio.get_running_loop(),
+                             step=step, rid=rid)
+
+    async def _execute_early(self, name: str, args: dict, *, step: int, rid: str,
+                             in_batch: bool = False) -> CallOutcome:
+        """``_execute_call`` for a call of a reply that is still being written."""
+        self._check_stop()
+        self.metrics.inc("early_actions")
+        if in_batch and self._batch_record is None:
+            # The batch itself comes before its actions in the traces, as in _execute_call.
+            print(f"→ step {step}: actions in a row, as they are written")
+            self._batch_record = self.world.reserve_call(BATCH_TOOL, "actions in a row")
+        return await self._execute_call(name, args, step=step, rid=rid, in_batch=in_batch)
+
+    async def _finish_call(self, call: dict, early: CallOutcome | None, *, cut_off: bool,
+                           step: int, rid: str) -> CallOutcome:
+        """The outcome of one call of the finished reply, of which ``early`` ran already.
+        Only what has not run is run now, and nothing when the reply was cut off."""
+        name, args = call["name"], call["input"]
+        if early is None:
+            if cut_off:
+                return CallOutcome(NOT_RUN)
+            return await self._execute_call(name, args, step=step, rid=rid)
+        if not early.batch_items:
+            return early
+        if self._batch_record is not None:
+            self._batch_record(args, self.registry.describe_call(name, args))
+            self._batch_record = None
+        return await self._execute_batch(args, step=step, rid=rid, ran=early.batch_items,
+                                         cut_off=cut_off)
+
+    @staticmethod
+    async def _received_reply(early: EarlyExecutor, resp: LLMResponse) -> LLMResponse:
+        """``resp`` with only the calls that were handed over: some ran, so they stand.
+        Raises what a call raised, as the loop would have."""
+        await early.finish([])
+        early.cut_off = True
+        resp.tool_calls = early.received()
+        texts = [b for b in resp.raw_content or [] if isinstance(b, dict)
+                 and b.get("type") == "text"]
+        resp.raw_content = [*texts, *({"type": "tool_use", **c} for c in resp.tool_calls)]
+        return resp
 
     async def _point_at(self, args: dict, *, step: int) -> CallOutcome:
         """Resolve a target and send it to the app's overlay (a pointer event)."""
@@ -1166,8 +1244,10 @@ class Agent:
         ax_miss: bool = False,
         correction: str | None = None,
         budget_note: str | None = None,
+        early: EarlyExecutor | None = None,
     ):
-        """Route and call the appropriate LLM backend (dual-loop entry)."""
+        """Route and call the appropriate LLM backend (dual-loop entry). ``early`` runs the
+        reply's calls as they come; once one has started, no model is asked again."""
         force_local = self.cfg.only_local_brain
         decision = self.router.route(
             self.world,
@@ -1188,13 +1268,21 @@ class Agent:
         abort = stop_ctl.abort_event()
         gate = self._token_gate(step)
         try:
-            resp = await self._call_model(client, system, request, abort, gate)
+            resp = await self._call_model(client, system, request, abort, gate, early)
         except stop_ctl.StopRequested:
             raise
-        except RuntimeError as e:
+        except Exception as e:  # noqa: BLE001 - raised again below unless something ran
+            if early is not None:
+                await early.cancel()     # first, so that nothing starts from here on
+            if early is not None and early.started:
+                log.warning("The model's reply was cut off after a call had started: %s", e)
+                resp = await self._received_reply(early, LLMResponse(
+                    text="", tool_calls=[], raw_content=[], stop_reason="cut_off",
+                    backend=getattr(client, "backend", "unknown")))
             # Local unavailable → fallback to cloud
-            if decision.tier == RouteTier.LOCAL_FAST:
+            elif isinstance(e, RuntimeError) and decision.tier == RouteTier.LOCAL_FAST:
                 print(f"⚠️  {e} — falling back to cloud.")
+                early = None     # its calls belong to the reply that failed
                 self.router.invalidate_local_cache()
                 decision = self.router.route(
                     self.world, careful=True, force_tier=RouteTier.CLOUD_FRONTIER,
@@ -1205,19 +1293,27 @@ class Agent:
             else:
                 raise
         self._check_stop()     # its flag may be gone again
+        if early is not None and not early.cut_off and not early.matches(resp.tool_calls):
+            log.warning("The finished reply does not begin with the calls that were handed over.")
+            await early.cancel()
+            if early.started:
+                resp = await self._received_reply(early, resp)
         if gate is not None:
             gate.flush()
             if not resp.tool_calls:
                 self._emit({"type": "token_end", "step": step})
-        if self._stable_system is not None:
+        if self._stable_system is not None and resp.stop_reason != "cut_off":
             self.metrics.inc("stable_prompt_steps")
         record_usage_for_response(self.metrics, resp)
         return resp, decision.tier.value
 
     async def _call_model(self, client, system: str, messages: list[dict],  # noqa: ANN001
-                          abort, gate: TokenGate | None):  # noqa: ANN001
+                          abort, gate: TokenGate | None,  # noqa: ANN001
+                          early: EarlyExecutor | None = None):
         """One model call, timed. With nobody listening for tokens, only the total is
         known: measuring must not turn streaming on."""
+        batch = self.registry.get(BATCH_TOOL)
+        may_batch = batch is None or self.policy.allows_tool(batch)     # as in _execute_call
         first_token: list[float] = []
 
         def on_token(chunk: str) -> None:
@@ -1235,6 +1331,8 @@ class Agent:
                 self._schemas(),
                 abort_event=abort,
                 on_token=None if gate is None else on_token,
+                on_tool_call=None if early is None else early.on_tool_call,
+                on_batch_item=early.on_batch_item if early is not None and may_batch else None,
             ),
             abort,
         )
@@ -1425,20 +1523,28 @@ class Agent:
             collapse_tool_results(
                 messages, int(self.cfg.get("agent", "context_budget_chars", default=60000) or 0))
             prune_images(messages, keep=2)
+            early = self._early_executor(step, rid)
             try:
                 resp, route_tier = await self._reason_step(
                     goal, messages, step,
                     ax_miss=ax_miss or correction is not None,
                     correction=correction,
                     budget_note=self._budget_note(step, cost, cap),
+                    early=early,
                 )
             except stop_ctl.StopRequested:
+                if early is not None:
+                    await early.cancel()
                 final = "Stopped by user."
                 self.world.mark_stopped()
                 self._hud_update(status="stopped", step=final)
                 self.say(final)
                 self.metrics.end_run("stopped")
                 break
+            except BaseException:     # the run ends here, or is being cancelled
+                if early is not None:
+                    early.abandon()
+                raise
             step_ms = (time.time() - step_start) * 1000
             self.metrics.record_step(route_tier, step_ms)
             self.metrics.warn_if_slow("step_latency_ms", step_ms)
@@ -1478,10 +1584,16 @@ class Agent:
 
             if resp.text:
                 self._emit({"type": "text", "step": step, "text": resp.text[:2000]})
+            ran_early: dict[str, CallOutcome] | None = None
+            cut_off = early is not None and early.cut_off
             for call in resp.tool_calls:
                 try:
-                    outcome = await self._execute_call(
-                        call["name"], call["input"], step=step, rid=rid)
+                    if ran_early is None:
+                        ran_early = {} if early is None else await early.finish(resp.tool_calls)
+                    outcome = await self._finish_call(call, ran_early.get(call["id"]),
+                                                      cut_off=cut_off, step=step, rid=rid)
+                    if call["id"] in ran_early:     # should the id come again: it is done
+                        ran_early[call["id"]] = outcome
                 except stop_ctl.StopRequested:
                     final = "Stopped by user."
                     self.world.mark_stopped()
@@ -1502,6 +1614,8 @@ class Agent:
                     done = True
                     task_success = True
 
+            if cut_off and results:
+                results[-1]["content"] += f"\n\n{CUT_OFF_NOTE}"
             if gui_changed and not step_images and results and not done:
                 shot = await asyncio.to_thread(self._verification_screenshot)
                 if shot:

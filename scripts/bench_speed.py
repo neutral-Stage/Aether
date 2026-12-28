@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from aether.core import orchestrator  # noqa: E402
+from aether.core.batch_stream import BATCH_TOOL, BatchItems  # noqa: E402
 from aether.core.config import Config  # noqa: E402
 from aether.core.llm import LLMResponse  # noqa: E402
 from aether.core.metrics import MetricsCollector  # noqa: E402
@@ -48,7 +49,7 @@ class Reply:
 
 class FakeStreamingClient:
     """Plays scripted replies the way a model writes them: the text first, then each tool call,
-    one token every ``token_delay_ms``."""
+    one token every ``token_delay_ms``. Finished calls and batch items go to the callbacks."""
 
     def __init__(self, replies: list[Reply], *, token_delay_ms: float) -> None:
         self._replies = list(replies)
@@ -56,7 +57,9 @@ class FakeStreamingClient:
         self._turn = 0
 
     def step(self, system, messages, tools, *, abort_event=None,  # noqa: ANN001
-             on_token: Callable[[str], None] | None = None) -> LLMResponse:
+             on_token: Callable[[str], None] | None = None,
+             on_tool_call: Callable[[dict], None] | None = None,
+             on_batch_item: Callable[[str, int, dict], None] | None = None) -> LLMResponse:
         self._turn += 1
         reply = self._replies.pop(0) if self._replies else Reply("Done.")
         for token in re.findall(r"\s*\S+", reply.text):
@@ -67,7 +70,9 @@ class FakeStreamingClient:
         calls = []
         for n, (name, args) in enumerate(reply.calls):
             call = {"id": f"call{self._turn}_{n}", "name": name, "input": args}
-            self._write_call(call)
+            self._write_call(call, on_batch_item)
+            if on_tool_call is not None:
+                on_tool_call(call)
             calls.append(call)
             blocks.append({"type": "tool_use", **call})
         return LLMResponse(text=reply.text, tool_calls=calls, raw_content=blocks,
@@ -77,12 +82,19 @@ class FakeStreamingClient:
         if self._delay:
             time.sleep(self._delay)
 
-    def _write_call(self, call: dict) -> None:
-        """The time it takes to write one call's arguments, about four characters a token.
-        This is where a client that hands calls over while streaming would report them."""
+    def _write_call(self, call: dict,
+                    on_batch_item: Callable[[str, int, dict], None] | None) -> None:
+        """The time it takes to write one call's arguments, about four characters a token."""
         written = json.dumps(call["input"])
+        items, sent = BatchItems(), 0
         for start in range(0, len(written), 4):
-            self._write(written[start:start + 4])
+            token = written[start:start + 4]
+            self._write(token)
+            if on_batch_item is None or call["name"] != BATCH_TOOL:
+                continue
+            for item in items.feed(token):
+                on_batch_item(call["id"], sent, item)
+                sent += 1
 
 
 # ---- the fake Mac -------------------------------------------------------------------------
