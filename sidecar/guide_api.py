@@ -42,10 +42,12 @@ def set_broadcaster(fn) -> None:  # noqa: ANN001
 
 
 async def _emit(event: dict) -> None:
-    if str(event.get("type")).startswith("guide_"):
-        # A step without a target, or the end of the guide: it no longer points at the last one.
+    kind, guide_id = event.get("type"), event.get("guide_id", "")
+    if kind == "guide_step":
         target = event.get("target")
-        companion.tell(lambda feed: feed.pointing([target] if target else []))
+        companion.tell(lambda feed: feed.guide_pointing(guide_id, [target] if target else []))
+    elif kind in ("guide_done", "guide_handoff"):
+        companion.tell(lambda feed: feed.guide_ended(guide_id))
     if _broadcast is not None:
         await _broadcast(event)
 
@@ -131,7 +133,10 @@ async def begin_guide(goal: str, *, stop_generation: int | None = None) -> dict[
                            stop_generation=stop_generation)
     _stop_guides()                                # one may have started in the meantime
     _GUIDES[session.id] = session
-    _TASKS[session.id] = asyncio.create_task(session.run())
+    task = _TASKS[session.id] = asyncio.create_task(session.run())
+    # Also when it broke off and could not say so.
+    task.add_done_callback(
+        lambda _: companion.tell(lambda feed: feed.guide_ended(session.id)))
     try:
         audit_cfg = cfg.get("audit") or {}
         AuditLog.get(path=audit_cfg.get("path"), enabled=bool(audit_cfg.get("enabled", True))) \

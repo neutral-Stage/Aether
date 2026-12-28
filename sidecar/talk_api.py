@@ -161,7 +161,7 @@ async def talk_endpoint(body: TalkRequest, _auth: None = Depends(require_auth)) 
         await _broadcast({"type": "talk_done", "talk_id": talk_id, "answer": reply.answer,
                           "session_id": reply.session_id})
     if reply.targets:
-        companion.tell(lambda feed: feed.pointing(data["targets"]))
+        companion.tell(lambda feed: feed.talk_pointing(data["targets"]))
     if _broadcast is not None and reply.targets:
         await _broadcast({"type": "pointer", "source": "talk", "targets": data["targets"],
                           "answer": reply.answer})

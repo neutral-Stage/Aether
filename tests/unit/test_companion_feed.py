@@ -173,7 +173,8 @@ def test_instant_is_working_then_done(feed: Feed) -> None:
 
 
 def test_pointing_uses_the_first_target(feed: Feed) -> None:
-    feed.pointing([{**SPOT, "kind": "point", "label": "Bluetooth"}, {**OTHER, "label": "no"}])
+    feed.guide_pointing("g1", [{**SPOT, "kind": "point", "label": "Bluetooth"},
+                               {**OTHER, "label": "no"}])
     assert feed.last("state", "label", "target", "would", "run_id") == (
         "working", "Bluetooth", SPOT, False, None)
 
@@ -185,26 +186,151 @@ def test_a_pointer_event_of_a_run_points_for_that_run(feed: Feed) -> None:
         "working", "Save", SPOT, "guide", "r1")
 
 
-def test_pointing_at_nothing_ends_the_pointing_and_nothing_else(feed: Feed) -> None:
-    feed.pointing([])
+# ---- pointing: a talk points once, a guide until it is over ---------------------------------
+
+def test_a_talk_answer_points_once(feed: Feed) -> None:
+    feed.talk_pointing([{**SPOT, "label": "Bluetooth"}, {**OTHER, "label": "no"}])
+    assert [(e["state"], e["label"], e["target"], e["run_id"]) for e in feed.sent] == [
+        ("working", "Bluetooth", SPOT, None), ("done", "Bluetooth", SPOT, None)]
+    assert feed.snapshot()["state"] == "done"
+    feed.talk_pointing([])
+    assert len(feed.sent) == 2
+
+
+def test_a_talk_during_a_run_is_over_with_it(feed: Feed) -> None:
+    feed.run_started("r1", "drive")
+    feed.call()
+    feed.aim()
+    feed.talk_pointing([{**OTHER, "label": "Bluetooth"}])
+    assert feed.states()[-3:] == ["working", "done", "working"]
+    assert feed.last("label", "target", "run_id") == ("Click 'Save' (button)", SPOT, "r1")
+    feed.run_ended("r1", "done")
+    assert feed.last("state", "run_id") == ("done", "r1")
+
+
+def test_after_a_talk_the_guide_points_again(feed: Feed) -> None:
+    feed.guide_pointing("g1", [{**SPOT, "label": "Save"}])
+    feed.talk_pointing([{**OTHER, "label": "Bluetooth"}])
+    feed.instant("Scrolled down")
+    for sent in (feed.sent[3], feed.sent[-1]):
+        assert (sent["state"], sent["label"], sent["target"]) == ("working", "Save", SPOT)
+    assert len(feed.sent) == 7
+
+
+def test_an_old_guide_does_not_end_or_replace_the_new_one(feed: Feed) -> None:
+    feed.guide_pointing("old", [{**OTHER, "label": "Add"}])
+    feed.guide_pointing("new", [{**SPOT, "label": "Save"}])
+    before = list(feed.sent)
+    feed.guide_pointing("old", [{**OTHER, "label": "Late"}])     # it was still looking for it
+    feed.guide_ended("old")
+    feed.guide_ended("old")
+    assert feed.sent == before and feed.last("label") == ("Save",)
+    feed.guide_ended("new")
+    assert feed.last("state", "target") == ("idle", None)
+
+
+def test_a_guide_step_without_a_target_ends_the_last_pointing(feed: Feed) -> None:
+    feed.guide_pointing("g1", [])
+    feed.guide_ended("g1")
     assert feed.sent == []
-    feed.pointing([{**SPOT, "label": "Save"}])
-    feed.pointing([])
+    feed.guide_pointing("g1", [{**SPOT, "label": "Save"}])
+    feed.guide_pointing("g1", [])
     assert feed.states() == ["working", "idle"]
+    feed.guide_ended("g1")
+    assert len(feed.sent) == 2
+
+
+def test_the_end_of_a_guide_leaves_a_run_alone(feed: Feed) -> None:
+    feed.guide_pointing("g1", [{**SPOT, "label": "Save"}])
     feed.run_started("r1", "drive")
     feed.call()
     before = list(feed.sent)
-    feed.pointing([])
+    feed.guide_ended("g1")
     assert feed.sent == before
 
 
-def test_a_guide_keeps_pointing_after_the_run_that_started_it(feed: Feed) -> None:
+@pytest.mark.parametrize("status,states", [
+    ("done", ["done", "working"]), ("error", ["error", "working"]), ("stopped", [])])
+def test_a_guide_keeps_pointing_after_a_run(feed: Feed, status: str, states: list[str]) -> None:
     """The first step can come just before the run that started the guide is over."""
     feed.run_started("r1", "guide")
-    feed.pointing([{**SPOT, "label": "Save"}])
-    feed.run_ended("r1", "done")
-    assert feed.states() == ["thinking", "working", "done", "working"]
+    feed.guide_pointing("g1", [{**SPOT, "label": "Save"}])
+    feed.run_ended("r1", status)
+    assert feed.states() == ["thinking", "working", *states]      # never idle
     assert feed.last("label", "target", "run_id") == ("Save", SPOT, None)
+
+
+# ---- what shows when something is over ------------------------------------------------------
+
+def test_a_run_that_ends_beside_another_gives_way_to_it(feed: Feed) -> None:
+    feed.run_started("a", "background")
+    feed.waiting("a", True, "Waiting for your OK")
+    feed.run_started("b", "drive")
+    feed.call("b")
+    feed.aim("b")
+    feed.run_ended("b", "done")
+    assert feed.last("state", "label", "target", "mode", "run_id") == (
+        "waiting", "Waiting for your OK", None, "background", "a")
+    feed.waiting("a", False)
+    feed.run_ended("a", "done")
+    assert feed.states()[-2:] == ["thinking", "done"]
+
+
+def test_the_other_run_comes_back_where_it_was(feed: Feed) -> None:
+    feed.run_started("a", "dry_run")
+    feed.run_event("a", {"type": "would_action", "description": CLICK})
+    feed.aim("a", would=True)
+    shown = feed.last("state", "label", "target", "would", "mode", "run_id")
+    feed.run_started("b", "drive")
+    feed.run_ended("b", "error")
+    assert feed.last("state", "label", "target", "would", "mode", "run_id") == shown
+
+
+@pytest.mark.parametrize("first,second", [("a", "b"), ("b", "a"), (None, "a"), ("a", None)])
+def test_the_other_open_confirmation_still_waits(feed: Feed, first, second) -> None:  # noqa: ANN001
+    feed.run_started("a", "drive")
+    feed.run_started("b", "drive")
+    for run_id in ("a", "b", None):
+        if run_id in (first, second):
+            feed.waiting(run_id, True, f"OK for {run_id}")
+    feed.waiting(first, False)
+    assert feed.last("state", "label", "run_id") == ("waiting", f"OK for {second}", second)
+    feed.waiting(second, False)
+    assert feed.last("state") == ("thinking",)
+
+
+def test_two_questions_of_one_run(feed: Feed) -> None:
+    feed.run_started("a", "drive")
+    feed.waiting("a", True, "one")
+    feed.waiting("a", True, "two")
+    feed.waiting("a", False)
+    assert feed.last("state") == ("waiting",)
+    feed.waiting("a", False)
+    assert feed.last("state") == ("thinking",)
+
+
+def test_a_wait_stays_while_its_run_says_something(feed: Feed) -> None:
+    feed.run_started("a", "drive")
+    feed.waiting("a", True, "Waiting for your OK")
+    feed.result("a")
+    assert feed.last("state") == ("waiting",)
+
+
+def test_after_a_one_off_an_open_confirmation_shows_again(feed: Feed) -> None:
+    feed.run_started("a", "drive")
+    feed.waiting("a", True, "Waiting for your OK")
+    feed.talk_pointing([{**SPOT, "label": "Bluetooth"}])
+    assert feed.states()[-3:] == ["working", "done", "waiting"]
+    assert feed.last("label", "run_id") == ("Waiting for your OK", "a")
+
+
+def test_nothing_is_sent_twice_when_something_unseen_ends(feed: Feed) -> None:
+    feed.run_started("a", "drive")
+    feed.run_started("b", "drive")
+    feed.call("b")
+    before = list(feed.sent)
+    feed.run_ended("a", "done")
+    assert feed.sent == before
 
 
 def test_seq_rises_by_one_and_snapshot_is_the_last_event(feed: Feed) -> None:

@@ -15,6 +15,9 @@ from aether.core import stop as stop_ctl
 from aether.core.config import Config
 from aether.core.metrics import MetricsCollector
 from aether.core.policy import Policy, PolicyConfig
+from aether.guide.plan import GuideStep
+from aether.guide.session import GuideSession
+from aether.perception.pointing import Target
 from aether.tools.registry import AgentContext
 from sidecar import (companion, confirmation, guide_api, instant_api, questions, run_store, server,
                      session_store, talk_api)
@@ -166,12 +169,11 @@ def test_companion_events_reach_events_only(monkeypatch, listener) -> None:  # n
 # ---- runs -----------------------------------------------------------------------------------
 
 def test_a_streamed_run_feeds_each_event_once(sidecar_client, monkeypatch, listener) -> None:  # noqa: ANN001
+    # On Python 3.12 and later a streamed /run can starve the loop, because ``pump_events`` reads back
+    # its own events (older than this feed, tracked separately). So this imitates 3.11's scheduling.
     wait_for = asyncio.wait_for
 
     async def yielding(awaitable, timeout):  # noqa: ANN001, ANN202
-        """As in Python 3.11, which the app ships. Later versions do not give way to other tasks
-        when a result is there already, and ``pump_events`` then never stops reading back what it
-        has just put on the queue of a streamed run."""
         return await wait_for(asyncio.ensure_future(awaitable), timeout)
 
     monkeypatch.setattr(asyncio, "wait_for", yielding)
@@ -357,10 +359,10 @@ def test_guide_steps_point(monkeypatch, listener) -> None:  # noqa: ANN001
 
     monkeypatch.setattr(guide_api, "_broadcast", broadcast)
     target = {"kind": "point", **SPOT, "label": "Add"}
-    guide = [{"type": "guide_step", "say": "Click Add", "target": target},
-             {"type": "guide_step", "say": "Type a name", "target": None},
-             {"type": "guide_step", "say": "Click Add", "target": target},
-             {"type": "guide_done", "status": "done"}]
+    guide = [{"type": "guide_step", "guide_id": "g1", "say": "Click Add", "target": target},
+             {"type": "guide_step", "guide_id": "g1", "say": "Type a name", "target": None},
+             {"type": "guide_step", "guide_id": "g1", "say": "Click Add", "target": target},
+             {"type": "guide_done", "guide_id": "g1", "status": "done"}]
 
     async def scenario() -> None:
         for event in guide:
@@ -373,23 +375,94 @@ def test_guide_steps_point(monkeypatch, listener) -> None:  # noqa: ANN001
 
 
 def test_a_talk_that_points_feeds_the_companion(sidecar_client, monkeypatch, listener) -> None:  # noqa: ANN001
-    from aether.perception.pointing import Target
-
     reply = talk.TalkReply(answer="Here.", raw="", session_id="s", talk_ms=1.0, targets=[
         Target("point", 812, 440, "Bluetooth", 64, 22)])
     monkeypatch.setattr(Config, "has_cloud_llm", lambda self: True)
     monkeypatch.setattr(talk_api, "_client", lambda _cfg: None)
     monkeypatch.setattr(talk, "ask", lambda *_a, **_kw: reply)
     assert sidecar_client.post("/talk", json={"question": "where"}).status_code == 200
-    (event,) = until(listener, 1)
-    assert (event["state"], event["label"], event["target"]) == ("working", "Bluetooth", SPOT)
+    events = until(listener, 2)
+    assert shown(events) == [("working", "Bluetooth"), ("done", "Bluetooth")]
+    assert [e["target"] for e in events] == [SPOT, SPOT]
+
+
+class Clicks:
+    """A click watcher that sees none."""
+    running = False
+
+    def stop(self) -> None:
+        pass
+
+
+def test_the_late_end_of_an_old_guide_leaves_the_new_one(monkeypatch, listener) -> None:  # noqa: ANN001
+    """The old one notices its end only when it has looked at the screen."""
+    def session(name: str, x: float, seconds: float) -> GuideSession:
+        class Slow:
+            def __init__(self, _step: GuideStep) -> None:
+                pass
+
+            def snapshot(self) -> None:
+                time.sleep(seconds)
+
+            def done(self, *_a: object, **_kw: object) -> bool:
+                return False
+
+        return GuideSession(name, [GuideStep(name, target=name)], emit=guide_api._emit,
+                            detector_factory=Slow, clicks=Clicks(), poll=0.01,
+                            resolve=lambda _s: Target("point", x, 1, name, 2, 2))
+
+    async def scenario() -> None:
+        old, new = session("Old", 1, 0.2), session("New", 5, 0)
+        first = asyncio.ensure_future(old.run())
+        await asyncio.sleep(0.05)
+        old.control("stop")
+        second = asyncio.ensure_future(new.run())
+        assert await first == "stopped"
+        await asyncio.sleep(0.02)
+        assert shown(drain(listener)) == [("working", "Old"), ("working", "New")]
+        new.control("stop")
+        await second
+        await asyncio.sleep(0.01)
+        assert shown(drain(listener)) == [("idle", "")]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("last", ["guide_done", "guide_handoff"])
+def test_a_guide_that_is_over_points_no_more(listener, last) -> None:  # noqa: ANN001
+    async def scenario() -> None:
+        await guide_api._emit({"type": "guide_step", "guide_id": "g1",
+                               "target": {**SPOT, "label": "Add"}})
+        await guide_api._emit({"type": last, "guide_id": "g1"})
+        await asyncio.sleep(0)
+    asyncio.run(scenario())
+    assert shown(drain(listener)) == [("working", "Add"), ("idle", "")]
+
+
+def test_a_guide_that_breaks_points_no_more(monkeypatch, listener) -> None:  # noqa: ANN001
+    async def breaks(self: GuideSession) -> str:
+        await self._emit_async({"type": "guide_step", "target": {**SPOT, "label": "Add"}})
+        raise RuntimeError("no screen")
+
+    monkeypatch.setattr(GuideSession, "run", breaks)
+    monkeypatch.setattr(guide_api.plan, "recipe_steps", lambda _goal: [GuideStep("Add")])
+    monkeypatch.setattr(guide_api.ClickWatcher, "start", lambda _self: False)
+    monkeypatch.setattr(guide_api, "load_config", server.load_config)
+
+    async def scenario() -> None:
+        guide = await guide_api.begin_guide("add it")
+        await asyncio.gather(guide_api._TASKS.pop(guide["guide_id"]), return_exceptions=True)
+        guide_api._GUIDES.pop(guide["guide_id"])
+        await asyncio.sleep(0.01)
+    asyncio.run(scenario())
+    assert shown(drain(listener)) == [("working", "Add"), ("idle", "")]
 
 
 def test_a_broken_feed_breaks_nothing(sidecar_client, commands, monkeypatch) -> None:  # noqa: ANN001
     def broken(*_a: object, **_kw: object) -> None:
         raise RuntimeError("broken")
 
-    for method in ("instant", "run_started", "run_event", "run_ended", "waiting", "pointing"):
+    for method in ("instant", "run_started", "run_event", "run_ended", "waiting",
+                   "talk_pointing", "guide_pointing", "guide_ended"):
         monkeypatch.setattr(companion.CompanionFeed, method, broken)
     resp = sidecar_client.post("/run", json={"goal": "scroll down", "stream": False}).json()
     assert (resp["status"], resp["result"]) == ("idle", "Scrolled down")
