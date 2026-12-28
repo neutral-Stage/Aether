@@ -41,7 +41,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -244,6 +244,12 @@ class RunRequest(BaseModel):
     max_steps: int | None = None
     # Continue this conversation; omitted → a new session is started.
     session_id: str | None = None
+    # Where the goal came from. Only a typed one can switch to a mode that acts.
+    origin: Literal["typed", "spoken", "auto"] = "typed"
+
+
+# A run's origin as the source of a mode change.
+ORIGIN_SOURCE = {"typed": "typed", "spoken": "voice", "auto": "auto"}
 
 
 class STTRequest(BaseModel):
@@ -1201,6 +1207,21 @@ async def _stop_for_mode() -> None:
 mode_api.configure(send=_send_events_only, stop_tasks=_stop_for_mode, audit=lambda: _audit())
 
 
+async def _run_mode_command(goal: str, new: str, source: str, streams: bool) -> Any:
+    """Answer POST /run for a goal that is a mode command, like a finished run. The events go to
+    this caller only: a "done" for all would end the stream of a run that goes on."""
+    answer = await mode_api.change_mode(new, source)
+    run_id = uuid.uuid4().hex[:12]
+    if not streams:
+        return {"run_id": run_id, "session_id": None, "status": "idle",
+                "result": answer["reply"], "error": None}
+    about = {"run_id": run_id, "instant": True, "label": mode_ctl.LABELS[answer["mode"]]}
+    events = ({"type": "run_start", "goal": goal, "mode": answer["mode"], **about},
+              {"type": "done", "result": answer["reply"], **about})
+    return StreamingResponse((f"data: {json.dumps(event)}\n\n" for event in events),
+                             media_type="text/event-stream")
+
+
 def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None:
     """Run ``goal`` with no agent if it is an instant command. Blocks. The run it returns is over
     and is not registered yet."""
@@ -1786,12 +1807,15 @@ async def run_agent(
     goal = (body.goal or "").strip()
     if not goal:
         raise HTTPException(400, "goal is required")
+    streams = body.stream or "text/event-stream" in request.headers.get("accept", "")
+
+    # Before anything that can turn a goal away: "guide mode" is also how to stop a run.
+    if new_mode := mode_ctl.parse_command(goal):
+        return await _run_mode_command(goal, new_mode, ORIGIN_SOURCE[body.origin], streams)
 
     session_id = (body.session_id or "").strip() or None
     if session_id and not await asyncio.to_thread(session_store.exists, session_id):
         raise HTTPException(404, "Unknown session")
-
-    streams = body.stream or "text/event-stream" in request.headers.get("accept", "")
 
     # Instant commands have their own limit; over it, the request is a run like any other.
     # Careful for this run only: the runner's policy does not know, and it asks about everything.

@@ -36,7 +36,7 @@ from aether.live.session import LiveBusy, LiveDeps, LiveSession, LiveSettings, T
 from aether.screen_memory import recorder
 from aether.voice.realtime import RealtimeConfig
 
-from . import confirmation, instant_api, questions, talk_api, warm
+from . import confirmation, instant_api, mode_api, questions, talk_api, warm
 from .auth import cors_origins, require_auth, ws_auth_ok
 from .errors import redact_error_message
 from .live_frames import Frames
@@ -384,7 +384,8 @@ class _Connection:
         await self._ready(brain, dests)
         self._spawn(self._tick(session), name="live-tick")
         if text:
-            await session.input_text(text)
+            # What followed "Hey Aether". Whatever the source, nobody typed it into Live.
+            await session.input_text(text, spoken=True)
 
     def _deps(self, server: _Server) -> LiveDeps:
         async def start_task(goal: str, session_id: str) -> TaskHandle:
@@ -404,7 +405,7 @@ class _Connection:
             resolve_confirmation=lambda rid, ok: confirmation.resolve_confirmation(rid, ok),
             pending_question=questions.pending_for,
             resolve_question=questions.resolve_answer,
-            instant=instant)
+            instant=instant, set_mode=mode_api.change_mode)
 
     async def _ready(self, brain: Brain, dests: list[Destination]) -> None:
         async with self._sending:

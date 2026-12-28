@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from ..core import mode
 
 if TYPE_CHECKING:
     from .session import LiveDeps
@@ -49,6 +51,17 @@ def told(text: str, label: str) -> str:
 def task_output(label: str) -> str:
     """What `do_task` answers when the goal was an instant command."""
     return "Stopped." if label == STOPPED else f"Done: {_outcome(label)}"
+
+
+def mode_note(asked: str, answer: dict[str, Any], *, say_so: bool = True) -> str:
+    """What the brain gets to know about a mode command, from what ``LiveDeps.set_mode``
+    answered. Without ``say_so`` it is not asked to tell the user about a switch."""
+    label = mode.LABELS[asked]
+    if not answer["allowed"]:
+        return (f"Switching to {label} mode is not allowed by voice. "
+                "Tell the user to use the menu.")
+    note = f"Aether is {'now' if answer['changed'] else 'already'} in {label} mode."
+    return f"{note} Say so in one short sentence." if say_so else note
 
 
 def _outcome(label: str) -> str:

@@ -117,12 +117,12 @@ class PipelineBrain:
                 await sink.on_error(f"Speech recognition is not working: {heard.failure}")
                 return
 
-    async def user_text(self, text: str) -> None:
+    async def user_text(self, text: str, *, spoken: bool = False) -> None:
         if self._closed or not self._sink:
             return
         if text.strip():
             self._remember(text)
-        await self._sink.on_turn(Turn(text, typed=True))
+        await self._sink.on_turn(Turn(text, typed=True, spoken=spoken))
 
     # ---- replying --------------------------------------------------------------------------
 

@@ -40,9 +40,9 @@ class FakeBrain:
     async def feed_audio(self, pcm16: bytes) -> None:
         self._did("feed_audio", pcm16)
 
-    async def user_text(self, text: str) -> None:
+    async def user_text(self, text: str, *, spoken: bool = False) -> None:
         self._did("user_text", text)
-        await self.sink.on_turn(Turn(text, typed=True))
+        await self.sink.on_turn(Turn(text, typed=True, spoken=spoken))
 
     async def respond(self, *, screen_png: str | None = None, note: str = "") -> None:
         self._did("respond", screen_png, note)

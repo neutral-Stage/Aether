@@ -15,12 +15,13 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
+from ..core import mode
 from ..screen_memory.privacy import WindowState
 from . import phrases
 from .approval import PendingConfirm
 from .brain import Brain, Turn
 from .confirm import ConfirmGate, Open
-from .instant import STOPPED, InstantCommands, task_output, told
+from .instant import STOPPED, InstantCommands, mode_note, task_output, told
 from .reply import ReplyTracker
 from .screen_source import ScreenSource
 
@@ -58,6 +59,9 @@ class LiveDeps:
     clock: Callable[[], float] = time.monotonic
     # Runs an instant command and returns its HUD label or `instant.STOPPED`; None: it is not one
     instant: Callable[[str], Awaitable[str | None]] | None = None
+    # (mode, source) -> what the sidecar's `change_mode` answers. It decides whether the source
+    # may, and has stopped the running tasks when the new mode does not act.
+    set_mode: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None
 
 
 @dataclass
@@ -91,7 +95,7 @@ class LiveSession:
         self._task_starting = False
         self._task_stopped = False              # its result must not make Aether talk
         self._stop_flag_set = False             # clear it before the next reply
-        self._stops: set[asyncio.Future[None]] = set()     # `stop_all` calls under way
+        self._stops: set[asyncio.Future[Any]] = set()      # `stop_all` and `set_mode` under way
 
         self._speeches: deque[Open] = deque()   # what each speech without its turn yet may answer
         self._heard_at = 0.0                    # since when `_hearing` waits for a turn
@@ -117,7 +121,8 @@ class LiveSession:
     # ---- from the app --------------------------------------------------------------------
 
     async def start(self, source: str, text: str | None = None) -> None:
-        """Start listening. ``text`` is a first request to run."""
+        """Start listening. ``text`` is a first request to run. It counts as spoken: it is what
+        followed "Hey Aether"."""
         if self.ended:
             return
         log.info("Live session %s started from %s", self.session_id, source)
@@ -129,7 +134,7 @@ class LiveSession:
             return
         await self._show_state()
         if text:
-            await self.input_text(text)
+            await self.input_text(text, spoken=True)
 
     async def feed_audio(self, pcm16: bytes) -> None:
         if self.ended:
@@ -139,15 +144,15 @@ class LiveSession:
         except Exception as exc:  # noqa: BLE001 - a brain that cannot hear is of no use
             await self.on_error(f"Live stopped hearing you: {exc}")
 
-    async def input_text(self, text: str) -> None:
-        """A typed turn."""
+    async def input_text(self, text: str, *, spoken: bool = False) -> None:
+        """A typed turn. ``spoken`` when the user did not write it with the keyboard."""
         if self.ended:
             return
         self._touch()
         if not text.strip():
             return
         try:
-            await self.brain.user_text(text)
+            await self.brain.user_text(text, spoken=spoken)
         except Exception as exc:  # noqa: BLE001
             await self._report("That could not be sent", exc)
 
@@ -330,6 +335,7 @@ class LiveSession:
                 return
         late = not turn.ready
         if not late and (await self._needs_no_reply(turn, speech)
+                         or await self._was_mode_command(turn, speech)
                          or await self._was_instant(turn, speech)):
             return
         png, note, number = None, "", None
@@ -341,7 +347,8 @@ class LiveSession:
         # The text may have landed meanwhile, which saves a reply to "stop".
         if late and turn.ready:
             self._reply.close()
-            if await self._needs_no_reply(turn, speech):
+            if (await self._needs_no_reply(turn, speech)
+                    or await self._was_mode_command(turn, speech)):
                 return
         elif late and not self.ended:
             self._spawn(self._watch_late_text(turn, number))
@@ -417,6 +424,49 @@ class LiveSession:
             return True
         return False
 
+    async def _was_mode_command(self, turn: Turn, speech: int) -> bool:
+        """Whether this turn, whose text is ready, asked for another mode. Then the brain only
+        gets to tell the user how that went."""
+        asked = mode.parse_command(await turn.text(0) or "")
+        if asked is None or self.deps.set_mode is None:
+            return False
+        try:
+            answer = await self._set_mode(asked, "voice" if turn.spoken else "typed")
+        except Exception as exc:  # noqa: BLE001 - the brain takes it like any other turn
+            await self._report("The mode could not be changed", exc)
+            return self.ended
+        if self.ended:
+            return True
+        # Held, so that it is not lost when the user talks on: then the next reply knows.
+        self._updates.append((mode_note(asked, answer), False))
+        talked_over = self._talked_over(speech)
+        if talked_over:
+            self._reply.unanswered = True
+        else:
+            await self._cut_reply()     # still going when this turn was typed
+            self._reply.expect()
+        await self._show_state(mode.LABELS[answer["mode"]])
+        if not talked_over and await self._begin_reply():
+            await self._respond()
+        return True
+
+    async def _set_mode(self, new: str, source: str) -> dict[str, Any]:
+        """`deps.set_mode`, which has to be there. A switch to a mode that does not act ends the
+        running task, so its result is then treated as after a stop."""
+        was_stopped, changed = self._task_stopped, True
+        ends_task = not mode.acts(new)
+        if ends_task:
+            self._task_stopped = True     # before the task can report that it was stopped
+        try:
+            answer = await asyncio.shield(self._start(self.deps.set_mode(new, source)))
+            changed = answer["changed"]
+            return answer
+        finally:     # one that failed may have stopped the task all the same
+            if ends_task and changed:
+                self._silence_results()
+            elif ends_task:
+                self._task_stopped = was_stopped
+
     async def _was_instant(self, turn: Turn, speech: int) -> bool:
         """Whether nothing is left to do for this turn, whose text is ready, because it was an
         instant command, now carried out. An earlier turn that still waits for its reply needs
@@ -435,12 +485,21 @@ class LiveSession:
 
     async def _watch_late_text(self, turn: Turn, number: int | None) -> None:
         """Carry out a command whose text comes late. ``number`` is the reply to that turn: a
-        newer one is left alone."""
+        newer one is left alone. Only speech gets its text late, so it cannot raise the mode."""
         text = await turn.text(LATE_TEXT_SECONDS)
         if text is None or self.ended:
             return
         try:
-            await self._run_command(text, cut_reply=number == self._reply.number)
+            if await self._run_command(text, cut_reply=number == self._reply.number):
+                return
+            asked = mode.parse_command(text)
+            if asked is None or self.deps.set_mode is None:
+                return
+            answer = await self._set_mode(asked, "voice")
+            # The brain is answering those words already. Its next reply gets to know.
+            self._updates.append((mode_note(asked, answer, say_so=False), False))
+            await self._show_state(mode.LABELS[answer["mode"]])
+            self._deliver_when_quiet()
         except Exception as exc:  # noqa: BLE001
             await self._report("That did not work", exc)
 
@@ -461,8 +520,7 @@ class LiveSession:
 
     async def _stop(self, quiet_reply: Callable[[], Awaitable[None]] | None) -> None:
         """Stop all work, but stay on. ``quiet_reply`` is what to do about the reply, if anything."""
-        self._task_stopped = True
-        self._updates = deque((text, False) for text, _ in self._updates)
+        self._silence_results()
         stopping = self._start_stop()
         try:
             if quiet_reply:
@@ -473,10 +531,19 @@ class LiveSession:
         await self._show_state()
         self._deliver_when_quiet()
 
+    def _silence_results(self) -> None:
+        """What the task did, and will still report, is for the brain to know and not to say."""
+        self._task_stopped = True
+        self._updates = deque((text, False) for text, _ in self._updates)
+
     def _start_stop(self) -> asyncio.Future[None]:
-        """Run `stop_all`. It is not one of the helpers: a stop outlives the session."""
         self._stop_flag_set = True
-        stopping = asyncio.ensure_future(self.deps.stop_all())
+        return self._start(self.deps.stop_all())
+
+    def _start(self, stop: Awaitable[Any]) -> asyncio.Future[Any]:
+        """Run `stop_all` or `set_mode`. It is not one of the helpers: a stop outlives the
+        session."""
+        stopping = asyncio.ensure_future(stop)
         self._stops.add(stopping)
         stopping.add_done_callback(self._stops.discard)
         return stopping
@@ -524,6 +591,11 @@ class LiveSession:
     async def _do_task(self, goal: str) -> str:
         if not goal:
             return "No goal was given. Ask the user what to do."
+        if asked := mode.parse_command(goal):
+            # The model wrote this goal, whatever led it to, so it cannot raise the mode.
+            if self.deps.set_mode is None:
+                return "The mode cannot be changed from here. Tell the user to use the menu."
+            return (await self._set_mode(asked, "auto"))["reply"]
         if self._task or self._task_starting:
             return "A task is already running, and only one can run at a time. It was not started."
         self._task_starting = True

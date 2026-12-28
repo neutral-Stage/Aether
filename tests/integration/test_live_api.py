@@ -284,7 +284,7 @@ def test_secrets_in_errors_do_not_reach_the_app(world) -> None:
     with world.connect() as ws:
         world.start(ws)
 
-        async def refuse(_text: str) -> None:
+        async def refuse(_text: str, *, spoken: bool) -> None:
             raise RuntimeError(f"bad key {key}")
         world.brains[0].user_text = refuse
         ws.send_json({"type": "input_text", "text": "hello"})

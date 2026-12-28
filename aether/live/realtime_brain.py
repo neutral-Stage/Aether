@@ -76,7 +76,7 @@ class RealtimeBrain:
         self._sink: BrainSink | None = None
         self._closed = False
         self._connected = False
-        self._early_texts: list[str] = []     # typed before we were connected
+        self._early_texts: list[tuple[str, bool]] = []     # (text, spoken), until connected
         self._confirm_seconds = confirm_seconds
         self._confirmed = asyncio.Event()     # the server accepted the session settings
         self._reports: set[asyncio.Task[None]] = set()     # calls to the sink under way
@@ -106,8 +106,8 @@ class RealtimeBrain:
         self._report(self._deliver_output())
         self._report(self._expect_confirmation())
         self._connected = True
-        for text in self._early_texts:
-            await self.user_text(text)
+        for text, spoken in self._early_texts:
+            await self.user_text(text, spoken=spoken)
 
     async def close(self) -> None:
         # This may run in one of our own tasks. Tool calls are left to finish: cutting one off
@@ -127,15 +127,15 @@ class RealtimeBrain:
         if self._connected and not self._closed:
             await self._session.send_audio_chunk(pcm16)
 
-    async def user_text(self, text: str) -> None:
+    async def user_text(self, text: str, *, spoken: bool = False) -> None:
         if self._closed:
             return
         if not self._connected:
-            self._early_texts.append(text)
+            self._early_texts.append((text, spoken))
             return
         await self._session.add_user_text(text)
         if not self._closed:
-            await self._sink.on_turn(Turn(text, typed=True))
+            await self._sink.on_turn(Turn(text, typed=True, spoken=spoken))
 
     def _speech_started(self, item_id: str) -> None:
         if item_id and item_id in self._started:

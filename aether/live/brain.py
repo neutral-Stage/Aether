@@ -21,10 +21,15 @@ class Destination:
 
 
 class Turn:
-    """One thing the user said, or ``typed``. Its text may land after the turn itself."""
+    """One thing the user said, or ``typed``. Its text may land after the turn itself.
 
-    def __init__(self, text: str | None = None, *, typed: bool = False) -> None:
+    ``typed`` means that it came as text. ``spoken`` means that the user did not write it with
+    the keyboard: words said after "Hey Aether" come as text and are both."""
+
+    def __init__(self, text: str | None = None, *, typed: bool = False,
+                 spoken: bool = False) -> None:
         self.typed = typed
+        self.spoken = spoken or not typed
         self._text = text
         self._landed = asyncio.Event()
         if text is not None:
@@ -101,9 +106,10 @@ class Brain(Protocol):
     async def feed_audio(self, pcm16: bytes) -> None:
         """Microphone audio, 24 kHz mono, sent the whole time Live is on."""
 
-    async def user_text(self, text: str) -> None:
-        """A typed turn. Comes back as ``sink.on_turn(Turn(text, typed=True))``, without an
-        ``on_speech_start``, and can come during a reply or while the user is talking."""
+    async def user_text(self, text: str, *, spoken: bool = False) -> None:
+        """A typed turn. Comes back as ``sink.on_turn(Turn(text, typed=True, spoken=spoken))``,
+        without an ``on_speech_start``, and can come during a reply or while the user is
+        talking. Pass ``spoken`` on as it is: it keeps speech from raising the mode."""
 
     async def respond(self, *, screen_png: str | None = None, note: str = "") -> None:
         """Answer the last turn, with a screenshot and a note for the model if given.
