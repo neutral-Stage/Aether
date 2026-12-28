@@ -460,6 +460,103 @@ decided without going back to the user:
 10. The gate sits above every early return in `_execute_call`, and a dry run
     saves no skill, memory or recipe.
 
+## Corrections after reading the code
+
+An inventory of the code, made before planning, showed where the text above
+assumed things the code does not do. **Where this section differs from the
+text above, this section wins.**
+
+1. **Where the gate sits.** In `Agent._execute_call` the returns for
+   `batch_actions`, `ask_user`, `point_at` and `make_tool` come before the
+   hard blocks. So the gate is checked in two spots there: just before
+   `make_tool` is handed off, and after the hard blocks, before any
+   confirmation. Batch items pass through the function one by one.
+2. **Mode commands are not instant commands.** `instant.match` is skipped
+   when Aether is in front, when `fast_router` is off, with `careful`, and
+   when the instant rate limit is hit. Mode commands get their own small
+   matcher in `aether/core/mode.py`, checked first in `POST /run`, in a Live
+   turn (above its busy checks, and for text that arrives late), and in the
+   app (below).
+3. **Who may raise the mode.** Not "spoken or typed" but an *origin*:
+   `typed` (the user typed it), `spoken` (push to talk, wake word, a spoken
+   Live turn, the first words after "Hey Aether"), `auto` (a goal that came
+   from a trigger, a guide handoff, or the model's own `do_task`). Only
+   `typed`, the menu and an authenticated API call can set Background or
+   Drive. `spoken` and `auto` can only set Dry-run or Guide. `POST /run` gets
+   `origin` (absent means `typed`), and `PUT /mode` takes `source`: `menu`,
+   `typed`, `voice`, `auto`, `api`.
+4. **The app catches mode commands itself.** Sending one through `/run`
+   would cancel the running task's stream in the app. So the app has the same
+   small matcher in Swift (same phrases, same tests), checks it first in
+   `submitGoal` and in `routeSpokenText` (before an open confirmation,
+   question or guide gets the words), and calls `PUT /mode`.
+5. **Stopping on a switch to Dry-run or Guide.** If anything is running, it
+   is stopped the way Live stops tasks (this also ends talk answers and
+   fleet agents, which fits a mode that never acts), and then the STOP flag is
+   lifted once nothing is active, so a guide started right after is not
+   stopped by it. If nothing is running, nothing is stopped.
+6. **Calls that count as acting whatever their impact:** `watch_app` with a
+   `then_goal`, `unwatch_app`, and every tool whose name starts with `mcp_`.
+   (`make_tool` and the fleet tools already have a non-read impact.) The
+   fleet endpoints `POST /fleet/spawn` and `POST /fleet/{id}/send` and direct
+   skill replay (`POST /skills/{id}/replay`) answer 409 in Dry-run and Guide.
+   The fast route inside the agent is skipped in those modes.
+7. **The backstop's text** in `Registry.dispatch` is
+   `ERROR: not done. Aether is in <Mode> mode.`, so every caller that looks
+   for "ERROR" treats it as a failure.
+8. **Background without freezing the sidecar.** `/mcp` and direct skill
+   replay run on the event loop, so they never wait: they borrow only if the
+   user is idle right now, and otherwise refuse at once.
+9. **Background and quiet clicks.** "Quiet first" applies where a handler
+   already has an accessibility route (an element by index or name, `app=`,
+   menu items, setting a value). A click given only as a point always
+   borrows. The beta native effector posts input outside the lock today; in
+   Background it goes through the borrow helper too.
+10. **Being idle after Aether's own input.** It is not known whether input
+    Aether posts resets the system's idle time. The helper therefore also
+    counts the user as still idle when the idle time matches the time since
+    Aether's own last input (within 0.25 s) and the user was idle at the last
+    borrow. The pointer is put back with a normal pointer move.
+11. **Opening things in Background:** `open_app`, `open_path` and `open_url`
+    use the system's open-without-activating form and wait for the app to be
+    running, not in front. `focus_window` raises the window without bringing
+    its app forward and sets the working app. The tools whose script
+    activates an app (`finder_go_to`, `safari_open_url`, `mail_compose`,
+    `browser_attach`), `run_applescript`, the menu fallback and
+    `computer_use_step` borrow as one whole action.
+12. **Guide sessions from the agent.** `start_guide` in `guide_api.py` is one
+    endpoint body with no reusable part. It is split into a function the
+    endpoint and the agent both call. The agent's `start_guide` tool is
+    handled inside the loop (like `ask_user`), through a hook the sidecar
+    sets; without the hook (command line) the tool is not offered. Inside a
+    Live session a guide follows the user's clicks; spoken "next" and "back"
+    for it are not part of this piece.
+13. **Handoffs.** The app drops `source` and `guide_id` when it parses
+    `run_request`, so a guide handoff and a trigger look the same. Both are
+    parsed, and goals from either reach `/run` with origin `auto`.
+14. **Dry-run targets** are best effort: element name or index, a point, a
+    mark, and whatever a handler's own lookup can give without acting. Where
+    finding the target would cost a model call (`click_described`) there is no
+    target, only the label.
+15. **Labels** are the `describe_call` text with its first letter in upper
+    case ("Click 'Save' (button)", "Type 12 chars"), with "Would " in front in
+    Dry-run. A target's `x`, `y` is its centre.
+16. **The feed does not listen to `/events`.** A streaming `/run` reads and
+    re-broadcasts on one queue today, so events there can repeat or go
+    missing. The feed is fed at the source: where the sidecar wraps the
+    agent's event callback, where a run starts and ends, where a confirmation
+    or question opens and closes, and from the instant runner. Companion and
+    mode events go to a subscriber list that only `/events` uses.
+17. **Screenshots.** Aether's native capture already leaves out all of its
+    own windows, and the screen stream sends no image to a model, so nothing
+    changes there. The `screencapture` fallback cannot leave a window out;
+    there the companion relies on asking the system, which is best effort.
+18. **Flight time** is 0.25 to 0.5 s by distance (the pointer overlay's own
+    flight is 0.6 to 1.4 s and stays as it is). The rest point follows the
+    status panel, which the user can drag.
+19. **`mode.json` is written by replacing the file,** so a read during a
+    write never looks damaged. Tests get their own data directory.
+
 ## Left to the builder
 
 - The exact look of each state, the colors and the ripple.
