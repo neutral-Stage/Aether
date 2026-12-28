@@ -13,9 +13,11 @@ log = logging.getLogger(__name__)
 _PLAYWRIGHT_OK = False
 try:
     from playwright.sync_api import sync_playwright, Browser, Page, Playwright
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     _PLAYWRIGHT_OK = True
 except ImportError:
     Browser = Page = Playwright = Any  # type: ignore[misc, assignment]
+    PlaywrightTimeout = TimeoutError  # type: ignore[misc, assignment]
 
 
 @dataclass
@@ -137,6 +139,9 @@ class BrowserSession:
 
 
 NO_TABS = "No open tabs."
+NOT_IN_FRONT = ("ERROR: that tab is not in front, so it cannot be captured. Read it with "
+                "browser_get_text, or bring it forward with browser_activate_tab first.")
+QUIET_SCREENSHOT_MS = 3000
 
 # Module-level session for the current agent run
 _session: BrowserSession | None = None
@@ -245,5 +250,12 @@ def screenshot(path: str | None = None, *, quiet: bool = False) -> str:
     if path is None:
         ts = time.strftime("%Y%m%d-%H%M%S")
         path = str(Path(tempfile.gettempdir()) / f"aether-browser-{ts}.png")
-    page.screenshot(path=path, full_page=False)
+    if quiet:
+        # Aether's tab may be behind another one, and Chromium often does not draw those.
+        try:
+            page.screenshot(path=path, full_page=False, timeout=QUIET_SCREENSHOT_MS)
+        except PlaywrightTimeout:
+            return NOT_IN_FRONT
+    else:
+        page.screenshot(path=path, full_page=False)
     return f"Browser screenshot saved to {path}"

@@ -124,9 +124,14 @@ class ReadablePage(FakePage):
     def inner_text(self):
         return f"text of {self._title}"
 
-    def screenshot(self, path, full_page):
-        assert full_page is False
+    hidden = False       # Chromium often does not draw a tab that is not in front
+
+    def screenshot(self, **options):
+        assert options.pop("path").endswith(".png")
+        self.options = options
         self.changed.append(("screenshot", self._title))
+        if self.hidden:
+            raise browser.PlaywrightTimeout("Page.screenshot: Timeout exceeded")
 
 
 @pytest.fixture
@@ -233,3 +238,23 @@ def test_reading_may_attach_to_chrome(tabs, monkeypatch):
     assert _call("browser_get_text", "guide", selector="body", tab_id=0) \
         == "Text from body:\ntext of zero"
     assert tabs.changed == []
+
+
+@pytest.mark.parametrize("mode", QUIET)
+def test_a_quiet_screenshot_of_a_hidden_tab_fails_fast_and_says_what_to_do(tabs, mode):
+    page = tabs.pages()[1]
+    page.hidden = True
+    _call("browser_get_text", mode, selector="body", tab_id=1)
+    out = _call("browser_screenshot", mode)
+    assert page.options == {"full_page": False, "timeout": 3000}
+    assert out == ("ERROR: that tab is not in front, so it cannot be captured. Read it with "
+                   "browser_get_text, or bring it forward with browser_activate_tab first.")
+
+
+def test_a_screenshot_in_drive_keeps_its_timeout_and_text(tabs):
+    page = tabs.pages()[0]
+    assert "saved to" in _call("browser_screenshot", "drive")
+    assert page.options == {"full_page": False}
+    page.hidden = True
+    assert _call("browser_screenshot", "drive") \
+        == "ERROR running browser_screenshot: Page.screenshot: Timeout exceeded"

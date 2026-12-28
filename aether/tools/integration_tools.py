@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from .. import integrations
+from ..core import mode as mode_ctl
 from ..core.security import wrap_untrusted
 
 if TYPE_CHECKING:
@@ -173,9 +174,20 @@ def _h_contacts_search(args: dict, _ctx: AgentContext) -> str:
     return wrap_untrusted(text, "contacts")
 
 
-def _h_notes_search(args: dict, _ctx: AgentContext) -> str:
+def _must_stay_closed(bundle_id: str, ctx: AgentContext) -> bool:
+    """Whether an app is closed and the mode does not let Aether start it, as asking it
+    through AppleScript would. Looks only at the list of running apps."""
+    from ..perception import accessibility as ax
+    from .registry import mode_of
+
+    return not mode_ctl.acts(mode_of(ctx)) and ax.resolve_app(bundle_id) is None
+
+
+def _h_notes_search(args: dict, ctx: AgentContext) -> str:
     if not integrations.enabled("notes"):
         return _DISABLED["notes"]
+    if _must_stay_closed("com.apple.Notes", ctx):
+        return "Notes is not open."
     from ..integrations import apple
 
     try:
@@ -188,9 +200,11 @@ def _h_notes_search(args: dict, _ctx: AgentContext) -> str:
     return wrap_untrusted(text, "notes")
 
 
-def _h_mail_search(args: dict, _ctx: AgentContext) -> str:
+def _h_mail_search(args: dict, ctx: AgentContext) -> str:
     if not integrations.enabled("mail"):
         return _DISABLED["mail"]
+    if _must_stay_closed("com.apple.mail", ctx):
+        return "Mail is not open."
     from ..integrations import apple
 
     try:
