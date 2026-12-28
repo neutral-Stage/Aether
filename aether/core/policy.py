@@ -23,6 +23,7 @@ from .security import (
 )
 
 if TYPE_CHECKING:
+    from .config import Config
     from ..tools.registry import ToolSpec
 
 # AX / text patterns indicating secrets — redact before cloud calls
@@ -395,6 +396,22 @@ class Policy:
     def __init__(self, config: PolicyConfig | None = None):
         self.config = config or PolicyConfig()
         self._goal_wants_money = False
+
+    @classmethod
+    def from_config(cls, config: "Config") -> "Policy":
+        """The policy an agent run gets, for everything that has to decide as it does."""
+        policy_raw = config.get("policy") or {}
+        return cls(PolicyConfig(
+            careful=config.careful,
+            capabilities=config.get("capabilities") or {},
+            approved_file_roots=normalize_file_roots(policy_raw.get("approved_file_roots")),
+            network_allowlist=policy_raw.get("network_allowlist") or [],
+            trusted_shortcuts=[str(n) for n in policy_raw.get("trusted_shortcuts") or []],
+            redact_secrets=bool(policy_raw.get("redact_secrets", True)),
+            block_injection_goals=bool(policy_raw.get("block_injection_goals", True)),
+            flag_injection_in_context=bool(policy_raw.get("flag_injection_in_context", True)),
+            wrap_untrusted_context=bool(policy_raw.get("wrap_untrusted_context", True)),
+        ))
 
     def set_run_goal(self, goal: str) -> None:
         """The user's own request for this run (money-gate context)."""

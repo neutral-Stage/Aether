@@ -117,6 +117,7 @@ from .meetings_api import router as _meetings_router  # noqa: E402
 from .integrations_api import router as _integrations_router  # noqa: E402
 from .live_api import router as _live_router  # noqa: E402
 from . import live_api  # noqa: E402
+from . import instant_api  # noqa: E402
 from . import screen_memory_api  # noqa: E402
 from . import questions  # noqa: E402
 from aether.core import session_grants  # noqa: E402
@@ -1111,6 +1112,41 @@ def _clear_stop_if_waiting() -> None:
 live_api.configure(start_task=_start_live_task, stop_all=_stop_for_live, clear_stop=_clear_stop)
 
 
+# ---- instant commands ----
+
+def _busy() -> bool:
+    """Whether an instant command could get in the way of a run, or of a STOP."""
+    return bool(_run_registry.active()) or _still_stopping()
+
+
+instant_api.configure(busy=_busy, clear_stop=_clear_stop)
+
+
+def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None:
+    """Run ``goal`` with no agent if it is an instant command. Blocks. The run it returns is over
+    and is not registered yet."""
+    runner = instant_api.runner()
+    if runner is None:
+        return None
+    state = RunState(run_id=uuid.uuid4().hex[:12], goal=goal)
+    instant = runner.try_run(goal, run_id=state.run_id)
+    if instant is None:
+        return None
+    state.status = "stopped" if instant.stopped else "idle"
+    state.finished_at = time.time()
+    state.result = instant.result or instant.label     # the history says what a silent one did
+    state.last_hud = {"step": instant.label, "last_action": instant.label}
+    return state, instant
+
+
+async def _broadcast_instant(state: RunState, instant: instant_api.InstantResult) -> None:
+    """The events of a run. The app speaks the result, so that of a silent command is empty."""
+    about = {"run_id": state.run_id, "instant": True, "label": instant.label}
+    await _broadcast({"type": "run_start", "goal": state.goal, **about})
+    await _broadcast({"type": "hud", **state.last_hud})
+    await _broadcast({"type": "done", "result": instant.result, **about})
+
+
 @app.post("/stop")
 async def stop(
     request: Request,
@@ -1650,6 +1686,20 @@ async def run_agent(
     if not goal:
         raise HTTPException(400, "goal is required")
 
+    streams = body.stream or "text/event-stream" in request.headers.get("accept", "")
+
+    # Careful for this run only: the runner's policy does not know, and it asks about everything.
+    ran = None if body.careful else await asyncio.to_thread(_try_instant, goal)
+    if ran is not None:
+        state, instant = ran
+        _run_registry.register(state)
+        _persist_run(state)
+        if streams:
+            return StreamingResponse(_sse_stream(lambda _queue: _broadcast_instant(state, instant)),
+                                     media_type="text/event-stream")
+        await _broadcast_instant(state, instant)
+        return _run_response(state.run_id, (body.session_id or "").strip() or None)
+
     _run_gate()
 
     cfg = load_config()
@@ -1684,7 +1734,7 @@ async def run_agent(
             session_id=session_id,
         )
 
-    if body.stream or "text/event-stream" in request.headers.get("accept", ""):
+    if streams:
         return StreamingResponse(_sse_stream(run_coro), media_type="text/event-stream")
 
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -1699,6 +1749,11 @@ async def run_agent(
         loop=loop,
         session_id=session_id,
     )
+    return _run_response(run_id, session_id)
+
+
+def _run_response(run_id: str, session_id: str | None) -> dict[str, Any]:
+    """What POST /run answers without streaming, once the run is over."""
     done = _run_registry.get(run_id)
     return {
         "run_id": run_id,

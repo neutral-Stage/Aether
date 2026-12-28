@@ -24,7 +24,7 @@ from .llm import (INVALID_ARGS_KEY, LLM, TokenGate, collapse_tool_results, prune
 from .router import Router, RouteTier, RouterConfig
 from .world_model import VerificationExpectation, WorldModel
 from .focus import FocusState, FocusTracker
-from .policy import Policy, PolicyConfig, normalize_file_roots
+from .policy import Policy
 from .planner import plan_goal, replan
 from . import drafts
 from . import session_grants
@@ -240,19 +240,7 @@ class Agent:
         else:
             self.skills = None
         self.metrics = MetricsCollector.get()
-        caps = config.get("capabilities") or {}
-        policy_raw = config.get("policy") or {}
-        self.policy = Policy(PolicyConfig(
-            careful=config.careful,
-            capabilities=caps,
-            approved_file_roots=normalize_file_roots(policy_raw.get("approved_file_roots")),
-            network_allowlist=policy_raw.get("network_allowlist") or [],
-            trusted_shortcuts=[str(n) for n in policy_raw.get("trusted_shortcuts") or []],
-            redact_secrets=bool(policy_raw.get("redact_secrets", True)),
-            block_injection_goals=bool(policy_raw.get("block_injection_goals", True)),
-            flag_injection_in_context=bool(policy_raw.get("flag_injection_in_context", True)),
-            wrap_untrusted_context=bool(policy_raw.get("wrap_untrusted_context", True)),
-        ))
+        self.policy = Policy.from_config(config)
         # Tracks where the next synthetic keystroke/click lands, so the policy
         # can tell `type_text` into a shell from `type_text` into a text field.
         self.focus = FocusTracker()

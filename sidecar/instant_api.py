@@ -1,0 +1,262 @@
+"""Instant commands in the sidecar: run them with no ``Agent`` and no model.
+
+``InstantRunner`` recognizes a command (aether/core/instant.py, and the older one-step requests
+of aether/core/fast_router.py) and runs it through the same tools, policy and audit log as the
+agent, without the pause that lets the screen settle. It answers None for everything that is not
+certainly a command, that the policy would ask about, or that failed: the caller then takes the
+normal path. ``server.py`` hands over what only it knows through ``configure``.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from aether.core import fast_router, instant
+from aether.core import stop as stop_ctl
+from aether.core.audit_log import AuditLog
+from aether.core.config import Config, load_config
+from aether.core.focus import FocusTracker
+from aether.core.metrics import MetricsCollector
+from aether.core.policy import Policy
+from aether.core.world_model import WorldModel
+from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
+
+_MAX_CHARS = 200      # far beyond any command; the grammar has the exact limits
+_FAILED = ("ERROR", "Failed", "Unknown tool")
+
+
+@dataclass
+class InstantResult:
+    result: str            # "" for the new action commands; the tool's first line for the others
+    label: str             # HUD line
+    silent: bool           # True for the new action commands
+    tools: list[str] = field(default_factory=list)
+    stopped: bool = False  # a STOP ended it; the caller must not go on to the normal path
+
+
+@dataclass(frozen=True)
+class _Command:
+    actions: tuple[tuple[str, dict], ...]
+    label: str
+    silent: bool
+    at_pointer: bool = False
+    is_scroll: bool = False
+    answer: str = ""       # what to say when there is nothing to run
+
+
+class InstantRunner:
+    def __init__(self, *, registry: Any, policy: Policy, ctx: Any, audit: Any,
+                 metrics: MetricsCollector,
+                 front_bundle: Callable[[], str | None],
+                 pointer: Callable[[], tuple[float, float] | None],
+                 busy: Callable[[], bool],
+                 clear_stop: Callable[[], None],
+                 clock: Callable[[], float] = time.monotonic,
+                 front_app: Callable[[], str | None] = lambda: None) -> None:
+        """``busy``: a run is active, or a stopped one is winding down. ``front_app`` is the front
+        app's name, by which the policy knows a terminal or an editor."""
+        self._registry = registry
+        self._policy = policy
+        self._ctx = ctx
+        self._audit = audit
+        self._metrics = metrics
+        self._front_bundle = front_bundle
+        self._front_app = front_app
+        self._pointer = pointer
+        self._busy = busy
+        self._clear_stop = clear_stop
+        self._clock = clock
+        self._focus = FocusTracker()
+        self._last: instant.LastScroll | None = None
+        self._lock = threading.Lock()      # the actions of two commands must not interleave
+
+    def try_run(self, text: str, *, source: str = "run",
+                run_id: str | None = None) -> InstantResult | None:
+        """Run ``text`` if it is an instant command. Blocks; call it in a thread.
+
+        None means that the normal path has to take it. ``run_id`` is for the audit log.
+        """
+        started = time.perf_counter()
+        generation = stop_ctl.generation()     # a STOP from here on is meant for this command
+        text = (text or "").strip()
+        if not text or len(text) > _MAX_CHARS:
+            return None
+        with self._lock:
+            if self._busy() or self._policy.should_block_goal(text):
+                return None
+            command = self._match(text, source)
+            if command is None or not self._allowed(command):
+                return None
+            actions = self._placed(command)
+            if actions is None:
+                return None
+            if stop_ctl.is_set() and stop_ctl.generation() == generation:
+                self._clear_stop()             # left over from before, as when a run starts
+                if stop_ctl.is_set() and stop_ctl.generation() == generation:
+                    return None
+            return self._run(command, actions, generation, started, run_id)
+
+    def _match(self, text: str, source: str) -> _Command | None:
+        found = instant.match(text, source=source, front_bundle=self._front_bundle(),
+                              last=self._last, now=self._clock())
+        if found is not None:
+            return _Command(found.actions, found.label, silent=True,
+                            at_pointer=found.at_pointer, is_scroll=found.kind == "scroll")
+        intent = fast_router.match(text) if source == "run" else None
+        if intent is None:
+            return None
+        if intent.tool is None:                # "what app is this"
+            app = self._front_app()
+            answer = f"This is {app}."
+            return _Command((), answer, silent=False, answer=answer) if app else None
+        return _Command(((intent.tool, intent.args),),
+                        self._registry.describe_call(intent.tool, intent.args), silent=False)
+
+    def _allowed(self, command: _Command) -> bool:
+        """Whether the policy lets every action run without asking."""
+        self._focus.reset()
+        self._focus.seed(self._front_app())
+        focus = self._focus.state()
+        for name, args in command.actions:
+            spec = self._registry.get(name)
+            if (spec is None or not self._policy.allows_tool(spec)
+                    or self._policy.requires_confirm(spec, args, focus)):
+                return False
+        return True
+
+    def _placed(self, command: _Command) -> list[tuple[str, dict]] | None:
+        """The actions, at the pointer where they need it. None when it cannot be read."""
+        if not command.at_pointer:
+            return list(command.actions)
+        point = self._pointer()
+        if point is None:
+            return None
+        at = {"x": point[0], "y": point[1], "space": "screen"}
+        return [(name, {**args, **at}) for name, args in command.actions]
+
+    def _run(self, command: _Command, actions: list[tuple[str, dict]], generation: int,
+             started: float, run_id: str | None) -> InstantResult | None:
+        done: list[str] = []
+        observation = command.answer
+
+        def stopped() -> bool:
+            return stop_ctl.is_set() or stop_ctl.generation() != generation
+
+        def stopped_result() -> InstantResult:
+            return InstantResult("Stopped by user.", "Stopped", silent=False, tools=done,
+                                 stopped=True)
+
+        for name, args in actions:
+            if stopped():
+                return stopped_result()
+            tool_started = time.perf_counter()
+            try:
+                observation = self._registry.dispatch(name, args, self._ctx, settle=False)
+            except stop_ctl.StopRequested:
+                return stopped_result()
+            finished = time.perf_counter()
+            failed = observation.startswith(_FAILED)
+            self._metrics.record_tool(name, (finished - tool_started) * 1000, error=failed)
+            self._audit.record("action", run_id=run_id, tool=name, tool_args=args,
+                               summary=_first_line(observation)[:120], extra={"instant": True})
+            if failed:
+                return stopped_result() if stopped() else None
+            done.append(name)
+
+        ms = ((finished if actions else time.perf_counter()) - started) * 1000
+        self._metrics.observe("instant_ms", ms)
+        self._metrics.inc("instant_commands")
+        if command.silent:                     # opening an app waits for its window
+            self._metrics.warn_if_slow("instant_ms", ms)
+        if command.is_scroll:
+            args = actions[-1][1]
+            self._last = instant.LastScroll(args["direction"], args["amount"], self._clock())
+        result = "" if command.silent else _first_line(observation) or "Done."
+        return InstantResult(result, command.label, command.silent, done)
+
+
+def _first_line(text: str) -> str:
+    return text.splitlines()[0] if text else ""
+
+
+# ---- the sidecar's runner -------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Hooks:
+    busy: Callable[[], bool]
+    clear_stop: Callable[[], None]
+
+
+_hooks: _Hooks | None = None
+_built: tuple[dict, InstantRunner] | None = None      # with the config it was built from
+_build_lock = threading.Lock()
+
+
+def configure(*, busy: Callable[[], bool], clear_stop: Callable[[], None]) -> None:
+    """``busy()``: a run is active or a stopped one is winding down. ``clear_stop()`` lifts a
+    STOP that is over."""
+    global _hooks, _built
+    _hooks, _built = _Hooks(busy, clear_stop), None
+
+
+def runner() -> InstantRunner | None:
+    """The warm runner; None when ``agent.fast_router`` is off. Reads the config file, so that
+    careful mode or a capability switched off counts at once, as it does for an agent run."""
+    global _built
+    if _hooks is None:
+        return None
+    cfg = load_config()
+    if not bool(cfg.get("agent", "fast_router", default=True)):
+        return None
+    with _build_lock:
+        if _built is None or _built[0] != cfg.raw:
+            _built = (cfg.raw, _build(cfg, _hooks))
+        return _built[1]
+
+
+def _build(cfg: Config, hooks: _Hooks) -> InstantRunner:
+    return InstantRunner(
+        registry=DEFAULT_REGISTRY,
+        policy=Policy.from_config(cfg),
+        ctx=AgentContext(
+            careful=cfg.careful,
+            world=WorldModel(),
+            browser_headless=cfg.browser_headless,
+            browser_attach_mode=cfg.browser_attach_mode,
+            browser_cdp_url=cfg.browser_cdp_url,
+        ),
+        audit=_CurrentAuditLog(cfg),
+        metrics=MetricsCollector.get(),
+        front_bundle=lambda: _front("bundle"),
+        front_app=lambda: _front("name"),
+        pointer=_pointer,
+        busy=hooks.busy,
+        clear_stop=hooks.clear_stop,
+    )
+
+
+class _CurrentAuditLog:
+    """Every agent run replaces the audit log object. Writing to an old one would break the
+    hash chain, so the current one is looked up for each record."""
+
+    def __init__(self, cfg: Config) -> None:
+        audit = cfg.get("audit") or {}
+        self._settings = {"path": audit.get("path"), "enabled": bool(audit.get("enabled", True))}
+
+    def record(self, event_type: str, **fields: Any) -> str | None:
+        return AuditLog.get(**self._settings).record(event_type, **fields)
+
+
+def _front(key: str) -> str | None:
+    from aether.perception import accessibility
+
+    return accessibility.frontmost_app().get(key) or None
+
+
+def _pointer() -> tuple[float, float] | None:
+    from aether.perception import screen
+
+    return screen.cursor_position()

@@ -28,6 +28,7 @@ LATENCY_BUDGETS_MS: dict[str, float] = {
     "stop_latency_ms": 200.0,
     "voice_rtt_ms": 800.0,     # NFR-1 p50 target
     "first_audio_ms": 400.0,   # time to first spoken byte
+    "instant_ms": 100.0,       # instant command: text to its last action dispatched
 }
 
 # Estimated LLM prices in USD per 1K tokens (input, output). ESTIMATES ONLY —
