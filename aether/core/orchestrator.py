@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .batch_stream import BATCH_TOOL, leading_items
 from .config import Config, ROOT, switch
@@ -26,7 +26,7 @@ from .llm import (INVALID_ARGS_KEY, LLM, LLMResponse, TokenGate, collapse_tool_r
 from .router import Router, RouteTier, RouterConfig
 from .world_model import VerificationExpectation, WorldModel
 from .focus import FocusState, FocusTracker, is_command_surface_app
-from .policy import Policy
+from .policy import CLICK_TOOLS, Policy
 from .prompt_context import frame, with_context
 from .providers import endpoint_url, is_loopback_url
 from .planner import plan_goal, replan
@@ -202,10 +202,26 @@ def _stdin_answer(question: str, options: list[str]) -> str | None:
         return None
 
 
+# Every character that ``str.splitlines`` ends a line at.
+_LINE_BREAKS = dict.fromkeys(map(ord, "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "⏎")
+
+
+def _mark_breaks(value: Any) -> Any:
+    """``value``, an argument of a call or all of them, with ⏎ for each line break in its texts.
+    Without it a second command would read as an argument of the first. Keeps the length, which
+    a description may give."""
+    if isinstance(value, str):
+        return value.translate(_LINE_BREAKS)
+    if isinstance(value, dict):
+        return {key: _mark_breaks(v) for key, v in value.items()}
+    return [_mark_breaks(v) for v in value] if isinstance(value, list) else value
+
+
 def _one_line(text: str, limit: int) -> str:
     """``text`` without its line breaks, so that they do not look like another step of a list,
-    and with a mark where it is cut."""
+    and with a mark where it is cut. The marks of ``_mark_breaks`` stay, one for blank lines."""
     text = " ".join(filter(None, (line.strip() for line in text.splitlines())))
+    text = re.sub(r"\s*⏎[\s⏎]*", " ⏎ ", text).strip(" ⏎")
     return text if len(text) <= limit else f"{text[:limit]}…"
 
 
@@ -569,11 +585,12 @@ class Agent:
 
     def _would_detail(self, spec: ToolSpec, args: dict, desc: str, focus: FocusState) -> str:
         """All of what the call would do, as a confirmation words it, on one line. ``desc``
-        leaves things out, and the user goes by this list. A cut is marked. Typed text is
-        shown, as it can be a command, but without secrets."""
+        leaves things out, and the user goes by this list. A cut is marked, and so are the line
+        breaks of a command, a script or a text. Typed text is shown, as it can be a command, but
+        without secrets."""
         if spec.name in _TYPING_TOOLS and "text" in args:
             typed = self.policy.redact_text(str(args["text"]))
-            args = {**args, "text": _one_line(typed, TYPED_MAX_CHARS)}
+            args = {**args, "text": _one_line(_mark_breaks(typed), TYPED_MAX_CHARS)}
         try:
             if spec.name == "make_tool":
                 from ..toolsmith import store
@@ -583,7 +600,9 @@ class Agent:
                 text = toolsmith_tools.approval_text(
                     manifest, replacing=store.load(manifest.name) is not None)
             else:
-                text = self.policy.describe_operation(spec, args, focus, full=True)
+                # The name of a control is no text with lines, and the policy reads it.
+                shown = args if spec.name in CLICK_TOOLS else _mark_breaks(args)
+                text = self.policy.describe_operation(spec, shown, focus, full=True)
         except Exception:  # noqa: BLE001 - odd arguments: nothing runs, so the run goes on
             log.debug("no full description of %s", spec.name, exc_info=True)
             text = ""

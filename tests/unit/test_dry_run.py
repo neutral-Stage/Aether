@@ -126,7 +126,24 @@ def listed(gated, *calls, specs=()) -> list[str]:  # noqa: ANN001, F811
 
 def test_a_step_takes_one_line_of_the_list(gated) -> None:  # noqa: ANN001, F811
     assert listed(gated, ("run_shell", {"command": "echo a\n2. echo b\r\n  echo c"})) \
-        == ["1. run shell command: echo a 2. echo b echo c"]
+        == ["1. run shell command: echo a ⏎ 2. echo b ⏎ echo c"]
+
+
+def test_a_second_command_does_not_read_as_an_argument(gated) -> None:  # noqa: ANN001, F811
+    assert listed(gated, ("run_shell", {"command": "echo one\necho two"})) \
+        == ["1. run shell command: echo one ⏎ echo two"]
+    # One line stays as it is, also with a line break only at its end.
+    assert listed(gated, ("run_shell", {"command": "echo one  two\n"})) \
+        == ["1. run shell command: echo one  two"]
+
+
+def test_blank_lines_and_other_texts_are_marked_too(gated) -> None:  # noqa: ANN001, F811
+    assert listed(gated, ("run_shell", {"command": "\n\necho one\n\r\n \n echo two\n\n"})) \
+        == ["1. run shell command: ⏎ echo one ⏎ echo two"]
+    (line,) = listed(gated, ("write_file", {"path": f"{HOME}/a.sh", "content": "echo 1\necho 2",
+                                            "mode": "append"}))
+    assert line.removesuffix(" (would ask first)") \
+        == f"1. append file {HOME}/a.sh (13 chars): echo 1 ⏎ echo 2"
 
 
 def test_the_end_of_a_long_command_is_listed(gated) -> None:  # noqa: ANN001, F811
@@ -154,7 +171,7 @@ def test_the_text_of_an_applescript_is_listed(gated) -> None:  # noqa: ANN001, F
     source = 'tell application "Finder"\n  empty trash\nend tell'
     (line,) = listed(gated, ("run_applescript", {"source": source}))
     assert line.removesuffix(" (would ask first)") \
-        == '1. run AppleScript: tell application "Finder" empty trash end tell'
+        == '1. run AppleScript: tell application "Finder" ⏎ empty trash ⏎ end tell'
 
 
 def test_the_arguments_of_an_mcp_call_are_listed(gated) -> None:  # noqa: ANN001, F811
@@ -193,7 +210,7 @@ def test_typed_text_is_listed_redacted_and_cut(gated, name, args, shown, _logged
 
     assert step("rm -rf ~") == shown.replace("TYPED", "rm -rf ~")
     assert step("password: hunter2\nrm -rf ~") \
-        == shown.replace("TYPED", "password: [REDACTED] rm -rf ~")
+        == shown.replace("TYPED", "password: [REDACTED] ⏎ rm -rf ~")
     assert step("a" * 120) == shown.replace("TYPED", "a" * 120)
     assert step("a" * 121) == shown.replace("TYPED", "a" * 120 + "…")
     # Hidden before the cut, so that no part of a secret is left at the end.
