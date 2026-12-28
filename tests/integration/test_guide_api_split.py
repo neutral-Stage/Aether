@@ -6,7 +6,7 @@ import asyncio
 import copy
 import functools
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +14,7 @@ import pytest
 from aether.core import mode
 from aether.core import stop as stop_ctl
 from aether.core.config import Config
-from aether.core.orchestrator import Agent
+from aether.core.orchestrator import Agent, CallOutcome
 from aether.core.router import RouteDecision, RouteTier
 from aether.guide.plan import GuideStep
 from aether.guide.session import GuideSession
@@ -211,6 +211,7 @@ def test_a_stop_while_the_steps_are_planned_ends_the_guide(
     async def scenario() -> None:
         guide_id = (await guide_api.begin_guide("rename a playlist"))["guide_id"]
         assert await asyncio.wait_for(guide_api._TASKS[guide_id], 2) == "stopped"
+        assert [e["type"] for e in real_sessions] == ["guide_done"]     # nothing was shown
 
     asyncio.run(scenario())
 
@@ -244,34 +245,101 @@ def test_a_start_that_is_cancelled_leaves_no_click_watcher(guides, monkeypatch) 
     assert seen == ["started", "stopped"] and guide_api._GUIDES == {}
 
 
+# ---- one at a time ------------------------------------------------------------------------
+
+def test_two_starts_at_once_leave_one_guide(real_sessions, runs, monkeypatch) -> None:  # noqa: ANN001
+    """The second is under way before the first, whose steps take longer to plan, is stored."""
+    planning, go_on = threading.Event(), threading.Event()
+
+    def plan_steps(goal: str, *_a: object, **_kw: object) -> list[GuideStep]:
+        if goal == "slow":
+            planning.set()
+            assert go_on.wait(5)
+        return [STEP]
+
+    monkeypatch.setattr(guide_api.plan, "plan_steps", plan_steps)
+
+    async def scenario() -> dict[str, str]:
+        slow = asyncio.create_task(guide_api.begin_guide("slow"))
+        assert await asyncio.to_thread(planning.wait, 5)
+        await guide_api.begin_guide("quick")
+        go_on.set()
+        await slow
+        await asyncio.sleep(0.1)
+        return {g.goal: g.status for g in guide_api._GUIDES.values()}
+
+    assert asyncio.run(scenario()) == {"quick": "stopped", "slow": "running"}
+
+
+def test_a_guide_that_has_not_begun_can_be_stopped(real_sessions, runs) -> None:  # noqa: ANN001
+    """Two starts can end in the same turn of the loop, before the first guide's task runs."""
+    async def scenario() -> str:
+        guide = guide_api._GUIDES[(await guide_api.begin_guide("one"))["guide_id"]]
+        assert guide.status == "ready"
+        guide.control("stop")
+        await asyncio.wait({guide_api._TASKS[guide.id]}, timeout=0.5)
+        return guide.status
+
+    assert asyncio.run(scenario()) == "stopped"
+
+
 # ---- from a task --------------------------------------------------------------------------
 
-def test_a_task_in_guide_mode_starts_a_guide_that_outlives_it(
-        real_sessions, runs, monkeypatch, minimal_config) -> None:  # noqa: ANN001
-    monkeypatch.setattr(server, "load_config", lambda *_a, **_kw: copy.deepcopy(minimal_config))
+@pytest.fixture
+def guide_run(real_sessions, runs, monkeypatch, minimal_config) -> Callable:  # noqa: ANN001
+    """Runs a task in Guide mode whose model starts a guide at once. ``before`` is called just
+    before the agent starts it. Gives the run."""
+    for module in (server, guide_api):
+        monkeypatch.setattr(module, "load_config",
+                            lambda *_a, **_kw: copy.deepcopy(minimal_config))
     real = server.Agent
-
-    def build(cfg: Config, **kw: object) -> Agent:
-        agent = real(cfg, **kw)
-        agent.world.refresh = lambda force=False: {}
-        agent.router.route = lambda *_a, **_kw: RouteDecision(
-            tier=RouteTier.CLOUD_FRONTIER, reason="test")
-        client = StreamingClient(Reply(("start_guide", {"goal": "rename a playlist"})))
-        agent.router.pick_client = lambda _decision: client
-        return agent
-
-    monkeypatch.setattr(server, "Agent", build)
     mode.store("guide")
 
-    async def scenario() -> None:
+    async def run(before: Callable[[], object] = lambda: None) -> RunState:
+        def build(cfg: Config, **kw: object) -> Agent:
+            agent = real(cfg, **kw)
+            agent.world.refresh = lambda force=False: {}
+            agent.router.route = lambda *_a, **_kw: RouteDecision(
+                tier=RouteTier.CLOUD_FRONTIER, reason="test")
+            client = StreamingClient(Reply(("start_guide", {"goal": "rename a playlist"})))
+            agent.router.pick_client = lambda _decision: client
+            start_guide = agent._start_guide
+
+            async def noted(args: dict, *, step: int) -> CallOutcome:
+                before()
+                return await start_guide(args, step=step)
+
+            agent._start_guide = noted
+            return agent
+
+        monkeypatch.setattr(server, "Agent", build)
         await server._run_agent_task(
             "r1", "rename a playlist", careful=False, local_only=False, narrate=False,
             max_steps=None, event_queue=asyncio.Queue(), loop=asyncio.get_running_loop())
-        assert _run_registry.get("r1").result == "Guiding you: 1 steps."
+        return _run_registry.get("r1")
+
+    return run
+
+
+def test_a_task_in_guide_mode_starts_a_guide_that_outlives_it(guide_run) -> None:  # noqa: ANN001
+    async def scenario() -> None:
+        assert (await guide_run()).result == "Guiding you: 1 step."
         (guide,) = guide_api._GUIDES.values()
         await asyncio.sleep(0.05)
         assert guide.status == "running" and guide.goal == "rename a playlist"
         guide.control("stop")
         assert await asyncio.wait_for(guide_api._TASKS[guide.id], 2) == "stopped"
+
+    asyncio.run(scenario())
+
+
+def test_a_stop_pressed_as_the_agent_starts_a_guide_ends_it(guide_run) -> None:  # noqa: ANN001
+    """It comes after the agent's last look at STOP and before begin_guide begins."""
+    async def scenario() -> None:
+        state = await guide_run(
+            lambda: asyncio.get_running_loop().call_soon(stop_ctl.set_flag))
+        await asyncio.sleep(0.1)
+        assert [g.status for g in guide_api._GUIDES.values()] in ([], ["stopped"])
+        assert (state.result, state.status) == ("Stopped by user.", "stopped")
 
     asyncio.run(scenario())

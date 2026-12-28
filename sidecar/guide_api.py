@@ -81,16 +81,22 @@ def _screen_summary(redact) -> tuple[str, str]:  # noqa: ANN001
     return summary, hint
 
 
-async def begin_guide(goal: str) -> dict[str, Any]:
+def _stop_guides() -> None:
+    for guide in list(_GUIDES.values()):          # one guide at a time
+        guide.control("stop")
+
+
+async def begin_guide(goal: str, *, stop_generation: int | None = None) -> dict[str, Any]:
     """Plan the steps for ``goal`` and start guiding, in place of any other guide. Raises
-    GuideError. For the event loop, where the guide then goes on by itself."""
-    stop_generation = stop_ctl.generation()       # a STOP from here on is meant for this guide
+    GuideError. For the event loop, where the guide then goes on by itself. It ends on a STOP
+    newer than ``stop_generation``, by default on one from here on."""
+    if stop_generation is None:
+        stop_generation = stop_ctl.generation()
     goal = plan.guide_goal(" ".join((goal or "").split()))
     if not goal:
         raise GuideError(400, "goal is required")
     cfg = load_config()
-    for other in list(_GUIDES.values()):          # one guide at a time
-        other.control("stop")
+    _stop_guides()
     source = "recipe"
     steps = plan.recipe_steps(goal)               # a pack's written guide, when one fits
     if not steps:
@@ -119,6 +125,7 @@ async def begin_guide(goal: str) -> dict[str, Any]:
         raise
     session = GuideSession(goal, steps, emit=_emit, clicks=clicks,
                            stop_generation=stop_generation)
+    _stop_guides()                                # one may have started in the meantime
     _GUIDES[session.id] = session
     _TASKS[session.id] = asyncio.create_task(session.run())
     try:

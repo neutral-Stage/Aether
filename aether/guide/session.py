@@ -78,7 +78,7 @@ class GuideSession:
                 "steps": [s.as_dict() for s in self.steps]}
 
     def control(self, action: str) -> bool:
-        if action not in ACTIONS or self.status not in ("running", "paused"):
+        if action not in ACTIONS or self.status not in ("ready", "running", "paused"):
             return False
         self._commands.put_nowait(action)
         return True
@@ -94,11 +94,14 @@ class GuideSession:
             while 0 <= self.index < len(self.steps):
                 step = self.steps[self.index]
                 target = await asyncio.to_thread(self._resolve, step)
-                await self._emit_async({
-                    "type": "guide_step", "index": self.index, "total": len(self.steps),
-                    "say": step.say, "done_when": step.done_when,
-                    "target": target.as_dict() if target else None})
-                outcome = await self._wait(step)
+                if self._stopped():     # show nothing more
+                    outcome = "stop"
+                else:
+                    await self._emit_async({
+                        "type": "guide_step", "index": self.index, "total": len(self.steps),
+                        "say": step.say, "done_when": step.done_when,
+                        "target": target.as_dict() if target else None})
+                    outcome = await self._wait(step)
                 if outcome in ("done", "next", "skip"):
                     self.index += 1
                 elif outcome == "back":

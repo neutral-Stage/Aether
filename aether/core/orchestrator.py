@@ -271,9 +271,10 @@ class Agent:
         # ask_user hook: (question, options) -> answer, or None on timeout/skip.
         # The sidecar sets it (question event + POST /answer); CLI uses stdin.
         self.ask_async: Callable[[str, list[str]], Awaitable[str | None]] | None = None
-        # start_guide hook: goal -> the state of the guide session it started, which goes on by
-        # itself. Raises when it cannot. The sidecar sets it; without it there is no such tool.
-        self.start_guide_async: Callable[[str], Awaitable[dict]] | None = None
+        # start_guide hook: (goal, stop_generation=...) -> the state of the guide session it
+        # started, which goes on by itself and ends on any STOP newer than that. Raises when it
+        # cannot. The sidecar sets it; without it there is no such tool.
+        self.start_guide_async: Callable[..., Awaitable[dict]] | None = None
         # Structured run events (tool_call, tool_result, screenshot, text, plan,
         # question) for the app's step log; no-op unless the sidecar sets it.
         self.emit: Callable[[dict], None] | None = None
@@ -920,13 +921,19 @@ class Agent:
             return CallOutcome("ERROR: start_guide needs a goal.", error=True)
         if self._guiding:
             return CallOutcome("A guide is already running. Nothing new was started.")
+        # Read before the last look at STOP below, so that one which comes after that look is
+        # never taken for an old one: the hook itself only begins to run later.
+        generation = (stop_ctl.generation() if self._stop_generation is None
+                      else self._stop_generation)
         # Planning the steps can take a while. A run that ends in it starts no guide.
-        starting = asyncio.ensure_future(self.start_guide_async(goal))
+        starting = asyncio.ensure_future(
+            self.start_guide_async(goal, stop_generation=generation))
         try:
             while not starting.done():
                 self._check_stop()
                 await asyncio.wait({starting}, timeout=0.1)
             state = starting.result()
+            self._check_stop()     # the guide ends by itself on it; so must this run
         except stop_ctl.StopRequested:
             raise
         except Exception as e:  # noqa: BLE001 - the model can still answer or point
@@ -935,7 +942,8 @@ class Agent:
                                f"{self.policy.redact_text(str(e))}", error=True)
         finally:
             starting.cancel()     # does nothing once it is done
-        self._guiding = f"Guiding you: {state['total']} steps."
+        total = state["total"]
+        self._guiding = f"Guiding you: {total} step{'' if total == 1 else 's'}."
         return CallOutcome(self._guiding, finished=True)
 
     async def _ask_user(self, args: dict, *, rid: str) -> CallOutcome:

@@ -29,7 +29,7 @@ class Guides:
         self.answers = list(answers) or [{"guide_id": "g1", "total": 3}]
         self.goals: list[str] = []
 
-    async def __call__(self, goal: str) -> dict:
+    async def __call__(self, goal: str, **_kw: object) -> dict:
         self.goals.append(goal)
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
@@ -149,6 +149,30 @@ def test_start_guide_needs_a_goal(gated, args) -> None:  # noqa: ANN001, F811
     assert guides.goals == []
 
 
+@pytest.mark.parametrize("total, said", [
+    (1, "Guiding you: 1 step."), (2, "Guiding you: 2 steps.")])
+def test_one_step_is_not_steps(gated, total, said) -> None:  # noqa: ANN001, F811
+    agent = gated("guide")
+    with_hook(agent, {"total": total})
+    assert drive(agent, StreamingClient(Reply(START))) == said
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_a_stop_just_as_the_guide_has_started_ends_the_run_as_stopped(gated, early) -> None:  # noqa: ANN001, F811
+    agent = gated("guide", early_actions=early)
+
+    async def hook(_goal: str, **_kw: object) -> dict:
+        stop_ctl.set_flag()
+        return {"total": 3}
+
+    agent.start_guide_async = hook
+    try:
+        assert drive(agent, StreamingClient(Reply(START))) == "Stopped by user."
+        assert agent.world.status == "stopped"
+    finally:
+        stop_ctl.reset()
+
+
 @pytest.mark.parametrize("ends", ["stop", "cancel"])
 def test_a_run_that_ends_while_the_guide_is_planned_starts_none(gated, ends) -> None:  # noqa: ANN001, F811
     agent, seen = gated("guide"), []
@@ -156,7 +180,7 @@ def test_a_run_that_ends_while_the_guide_is_planned_starts_none(gated, ends) -> 
     async def scenario() -> str:
         planning = asyncio.Event()
 
-        async def hook(_goal: str) -> dict:
+        async def hook(_goal: str, **_kw: object) -> dict:
             planning.set()
             try:
                 await asyncio.sleep(5)
