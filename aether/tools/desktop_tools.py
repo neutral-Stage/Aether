@@ -51,7 +51,6 @@ def _h_scroll(args: dict, ctx: "AgentContext") -> str:
             pt = (frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0)
     with executor.HID_LOCK:
         kbd.scroll(dx=dx, dy=dy, x=pt[0] if pt else None, y=pt[1] if pt else None)
-    time.sleep(0.25)
     where = f" at ({int(pt[0])},{int(pt[1])})" if pt else ""
     return f"Scrolled {direction} {amount} lines{where}. Call get_screen_context to see the result."
 
@@ -64,7 +63,6 @@ def _h_drag(args: dict, ctx: "AgentContext") -> str:
     duration = max(0.1, min(float(args.get("duration") or 0.5), 3.0))
     with executor.HID_LOCK:
         kbd.drag(start[0], start[1], end[0], end[1], duration=duration)
-    time.sleep(0.3)
     return (f"Dragged ({int(start[0])},{int(start[1])}) → ({int(end[0])},{int(end[1])}).")
 
 
@@ -148,9 +146,7 @@ def _h_clipboard_set(args: dict, _ctx: "AgentContext") -> str:
 
 
 def _h_menu_item(args: dict, _ctx: "AgentContext") -> str:
-    res = menus.press_menu_item(args["path"], app=args.get("app"))
-    time.sleep(0.4)
-    return res
+    return menus.press_menu_item(args["path"], app=args.get("app"))
 
 
 def _h_list_menus(args: dict, _ctx: "AgentContext") -> str:
@@ -159,9 +155,7 @@ def _h_list_menus(args: dict, _ctx: "AgentContext") -> str:
 
 
 def _h_focus_window(args: dict, _ctx: "AgentContext") -> str:
-    res = windows.focus_window(args["app"], title_contains=args.get("title_contains"))
-    time.sleep(0.4)
-    return res
+    return windows.focus_window(args["app"], title_contains=args.get("title_contains"))
 
 
 def _h_set_window_frame(args: dict, _ctx: "AgentContext") -> str:
@@ -306,7 +300,8 @@ def specs() -> list["ToolSpec"]:
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                 "amount": {"type": "integer", "description": "lines, default 5"},
                 **point}, "required": ["direction"]},
-            permission="input", impact="reversible", handler=_h_scroll),
+            permission="input", impact="reversible", handler=_h_scroll,
+            settle=0.25),
         ToolSpec(
             name="drag",
             description=("Drag from one element/point to another (move files, reorder, "
@@ -316,7 +311,8 @@ def specs() -> list["ToolSpec"]:
                 "from_y": {"type": "number"}, "to_index": {"type": "integer"},
                 "to_x": {"type": "number"}, "to_y": {"type": "number"},
                 "duration": {"type": "number"}}},
-            permission="input", impact="reversible", handler=_h_drag),
+            permission="input", impact="reversible", handler=_h_drag,
+            settle=0.3),
         ToolSpec(
             name="hover",
             description="Move the pointer over an element without clicking (tooltips, hover menus).",
@@ -385,7 +381,8 @@ def specs() -> list["ToolSpec"]:
             json_schema={"type": "object", "properties": {
                 "path": {"type": "string", "description": "'Menu > Item > Subitem'"},
                 "app": {"type": "string"}}, "required": ["path"]},
-            permission="input", impact="reversible", handler=_h_menu_item),
+            permission="input", impact="reversible", handler=_h_menu_item,
+            settle=0.4),
         ToolSpec(
             name="list_menus",
             description=("List an app's menus, or one menu's items with their keyboard "
@@ -399,7 +396,8 @@ def specs() -> list["ToolSpec"]:
             json_schema={"type": "object", "properties": {
                 "app": {"type": "string"}, "title_contains": {"type": "string"}},
                 "required": ["app"]},
-            permission="input", impact="reversible", handler=_h_focus_window),
+            permission="input", impact="reversible", handler=_h_focus_window,
+            settle=0.4),
         ToolSpec(
             name="set_window_frame",
             description="Move and/or resize an app's window (screen points).",

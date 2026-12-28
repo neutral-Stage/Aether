@@ -24,7 +24,6 @@ would confirm but the requested name would not have ("Trash" resolving to
 from __future__ import annotations
 
 import re
-import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -62,7 +61,6 @@ def _click_point(x: float, y: float, args: dict) -> None:
     with executor.HID_LOCK:
         kbd.click(x, y, button=str(args.get("button") or "left"),
                   count=2 if args.get("double") else 1)
-    time.sleep(0.3)
 
 
 # ---- click_element -------------------------------------------------------------
@@ -72,14 +70,11 @@ def _h_click_element(args: dict, _ctx: "AgentContext") -> str:
     if not name:
         return "ERROR: name is required."
     try:
-        out = targeting.click_element(
+        return targeting.click_element(
             name, role=(args.get("role") or None), app=(args.get("app") or None),
             double=bool(args.get("double")), button=str(args.get("button") or "left"))
     except RuntimeError as e:
         return f"ERROR: {e}"
-    if not out.startswith("ERROR"):
-        time.sleep(0.3)
-    return out
 
 
 # ---- click_text ----------------------------------------------------------------
@@ -402,7 +397,8 @@ def specs() -> list["ToolSpec"]:
                 "role": {"type": "string",
                          "description": "button, link, field, checkbox, tab, menu item, …"},
                 "app": {"type": "string"}, **click_opts}, "required": ["name"]},
-            permission="input", impact="reversible", handler=_h_click_element),
+            permission="input", impact="reversible", handler=_h_click_element,
+            settle=0.3),
         ToolSpec(
             name="click_text",
             description=("Click visible TEXT found by on-device OCR (for apps whose controls "
@@ -410,7 +406,8 @@ def specs() -> list["ToolSpec"]:
             json_schema={"type": "object", "properties": {
                 "text": {"type": "string"}, "occurrence": {"type": "integer"}, **click_opts},
                 "required": ["text"]},
-            permission="input", impact="reversible", handler=_h_click_text),
+            permission="input", impact="reversible", handler=_h_click_text,
+            settle=0.3),
         ToolSpec(
             name="mark_screen",
             description=("Attach a screenshot with numbered boxes on clickable things "
@@ -442,11 +439,13 @@ def specs() -> list["ToolSpec"]:
                          "click_text fail; include any visible text in the description."),
             json_schema={"type": "object", "properties": {
                 "description": {"type": "string"}, **click_opts}, "required": ["description"]},
-            permission="input", impact="reversible", handler=_h_click_described),
+            permission="input", impact="reversible", handler=_h_click_described,
+            settle=0.3),
         ToolSpec(
             name="click_mark",
             description="Click a numbered target from the last mark_screen.",
             json_schema={"type": "object", "properties": {
                 "mark": {"type": "integer"}, **click_opts}, "required": ["mark"]},
-            permission="input", impact="reversible", handler=_h_click_mark),
+            permission="input", impact="reversible", handler=_h_click_mark,
+            settle=0.3),
     ]

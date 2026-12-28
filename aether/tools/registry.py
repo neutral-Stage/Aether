@@ -16,6 +16,7 @@ from ..effectors import ax_actions
 from ..effectors import applescript as ascript
 from ..effectors import browser as browser_fx
 from ..effectors import executor
+from ..effectors.settle import wait_until
 from ..tools import delegation as delegate_fx
 from ..core import stop as stop_ctl
 from ..core.policy import normalize_file_roots
@@ -55,6 +56,8 @@ class ToolSpec:
     impact: str  # read | reversible | destructive
     description: str = ""
     handler: Handler | None = None
+    # Seconds dispatch pauses after a successful call so the screen can settle.
+    settle: float = 0.0
 
     def to_anthropic(self) -> dict:
         return {
@@ -67,6 +70,7 @@ class ToolSpec:
 class Registry:
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
+        self.settle_sleep: Callable[[float], None] = time.sleep
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
@@ -174,7 +178,10 @@ class Registry:
                 or meeting_tools.describe(name, args)
                 or integration_tools.describe(name, args) or name)
 
-    def dispatch(self, name: str, args: dict, ctx: AgentContext) -> str:
+    def dispatch(self, name: str, args: dict, ctx: AgentContext, *,
+                 settle: bool = True) -> str:
+        """Run a tool. ``settle=False`` skips the pause after it, for a caller
+        that will not re-read the screen."""
         stop_ctl.check()
         spec = self._tools.get(name)
         if spec is None:
@@ -182,11 +189,15 @@ class Registry:
         if spec.handler is None:
             return f"Tool {name} has no handler."
         try:
-            return spec.handler(args, ctx)
+            result = spec.handler(args, ctx)
         except stop_ctl.StopRequested:
             raise
         except Exception as e:  # noqa: BLE001
             return f"ERROR running {name}: {e}"
+        if (settle and spec.settle > 0
+                and not result.startswith(("ERROR", "Failed", "Unknown tool"))):
+            self.settle_sleep(spec.settle)
+        return result
 
 
 # ---- handlers ----
@@ -203,9 +214,20 @@ def _h_get_screen_context(_args: dict, ctx: AgentContext) -> str:
             f"({data['element_count']} elements)\n{data['rendered']}")
 
 
+def _app_window_ready(name: str) -> bool:
+    """Is ``name`` the frontmost app, with a window that can be read?"""
+    front = ax.frontmost_app()
+    if front.get("name", "").casefold() != name.casefold():
+        return False
+    return (ax.focused_window_title(front.get("pid", -1)) is not None
+            or ax.focused_window_frame() is not None)
+
+
 def _h_open_app(args: dict, _ctx: AgentContext) -> str:
-    res = app_ctl.open_app(args["name"])
-    time.sleep(1.0)
+    name = args["name"]
+    res = app_ctl.open_app(name)
+    # The caller re-reads the screen next, so the new app needs a window.
+    wait_until(lambda: _app_window_ready(name), timeout=1.0, hold=0.2)
     return res
 
 
@@ -273,7 +295,6 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
             return native
     with executor.HID_LOCK:
         kbd.click(x, y, button=args.get("button", "left"), count=count)
-    time.sleep(0.3)
     return f"Clicked at ({int(x)}, {int(y)})."
 
 
@@ -341,7 +362,6 @@ def _h_type_text(args: dict, _ctx: AgentContext) -> str:
 def _h_press_key(args: dict, _ctx: AgentContext) -> str:
     with executor.HID_LOCK:
         kbd.press_key(args["key"], modifiers=args.get("modifiers"))
-    time.sleep(0.2)
     return f"Pressed {args['key']}."
 
 
@@ -621,6 +641,7 @@ def build_default_registry() -> Registry:
             permission="input",
             impact="reversible",
             handler=_h_click,
+            settle=0.3,
         ),
         ToolSpec(
             name="type_text",
@@ -709,6 +730,7 @@ def build_default_registry() -> Registry:
             permission="input",
             impact="reversible",
             handler=_h_press_key,
+            settle=0.2,
         ),
         ToolSpec(
             name="run_shell",

@@ -152,7 +152,7 @@ def no_native(monkeypatch):  # noqa: ANN001, ANN201
     monkeypatch.setattr(registry, "_try_native_effector", lambda tool, args: None)
     monkeypatch.setattr(ax_actions, "can_press", lambda i: False)
     monkeypatch.setattr(kbd, "click", lambda *a, **k: clicks.append((a, k)))
-    monkeypatch.setattr(registry.time, "sleep", lambda s: None)
+    monkeypatch.setattr(registry.DEFAULT_REGISTRY, "settle_sleep", lambda s: None)
     monkeypatch.setattr(ax, "handle_label", lambda h: None)
     return clicks
 
@@ -236,7 +236,6 @@ def ocr_screen(monkeypatch, tmp_path, no_native):  # noqa: ANN001, ANN201
     cap = _retina_capture(path)
     monkeypatch.setattr(screen, "capture", lambda *a, **k: cap)
     monkeypatch.setattr(ocr, "available", lambda: True)
-    monkeypatch.setattr(tt.time, "sleep", lambda s: None)
     return cap
 
 

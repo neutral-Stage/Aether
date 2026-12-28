@@ -1,0 +1,183 @@
+"""Settle pauses: wait_until, the pause in Registry.dispatch, open_app's wait."""
+from __future__ import annotations
+
+import functools
+
+import pytest
+
+import aether.tools.desktop_tools as dt
+import aether.tools.registry as reg
+import aether.tools.targeting_tools as tt
+from aether.effectors import settle
+from aether.tools.registry import AgentContext, Registry, build_default_registry
+
+
+class FakeTime:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def wait(self, check, **kw):  # noqa: ANN001, ANN003
+        return settle.wait_until(check, sleep=self.sleep, clock=self.clock, **kw)
+
+
+def test_wait_until_returns_as_soon_as_check_holds() -> None:
+    t = FakeTime()
+    assert t.wait(lambda: t.now >= 0.10, timeout=1.0, hold=0.2) is True
+    assert 0.30 <= t.now <= 0.30 + 2 * 0.03
+    assert all(0 < s <= 0.03 + 1e-9 for s in t.slept)
+
+
+def test_wait_until_without_hold_returns_on_the_first_true_check() -> None:
+    t = FakeTime()
+    assert t.wait(lambda: True, timeout=1.0) is True
+    assert t.slept == []
+
+
+def test_wait_until_times_out() -> None:
+    t = FakeTime()
+    assert t.wait(lambda: False, timeout=1.0) is False
+    assert t.now == pytest.approx(1.0)
+
+
+def test_wait_until_hold_restarts_when_check_flips_back() -> None:
+    t = FakeTime()
+
+    def check() -> bool:
+        return t.now < 0.10 or t.now >= 0.20
+
+    assert t.wait(check, timeout=1.0, hold=0.2) is True
+    assert t.now >= 0.40
+
+
+def test_wait_until_treats_a_raising_check_as_false() -> None:
+    t = FakeTime()
+
+    def check() -> bool:
+        raise RuntimeError("no accessibility")
+
+    assert t.wait(check, timeout=0.5) is False
+    assert t.now == pytest.approx(0.5)
+
+
+def _registry_with(result, pause: float = 0.2) -> tuple[Registry, list[float]]:  # noqa: ANN001
+    r = Registry()
+
+    def handler(_args, _ctx):  # noqa: ANN001, ANN202
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    r.register(reg.ToolSpec(name="t", json_schema={}, permission="input",
+                            impact="reversible", handler=handler, settle=pause))
+    pauses: list[float] = []
+    r.settle_sleep = pauses.append
+    return r, pauses
+
+
+def test_dispatch_pauses_after_a_ui_tool() -> None:
+    r, pauses = _registry_with("Pressed a.")
+    assert r.dispatch("t", {}, AgentContext()) == "Pressed a."
+    assert pauses == [0.2]
+
+
+def test_dispatch_without_settle_does_not_pause() -> None:
+    r, pauses = _registry_with("Pressed a.")
+    r.dispatch("t", {}, AgentContext(), settle=False)
+    assert pauses == []
+
+
+@pytest.mark.parametrize("result", ["ERROR: x", "Failed to open x", "Unknown tool: x",
+                                    RuntimeError("boom")])
+def test_dispatch_does_not_pause_after_an_error(result) -> None:  # noqa: ANN001
+    r, pauses = _registry_with(result)
+    r.dispatch("t", {}, AgentContext())
+    assert pauses == []
+
+
+def test_dynamic_tools_do_not_pause() -> None:
+    r = Registry()
+    r.register_dynamic(name="d", description="", json_schema={}, permission="none",
+                       impact="read", handler=lambda _a, _c: "ok")
+    assert r.get("d").settle == 0.0
+
+
+def test_ui_tools_declare_their_old_pauses() -> None:
+    r = build_default_registry()
+    declared = {s.name: s.settle for s in r.all_specs() if s.settle}
+    assert declared == {
+        "press_key": 0.2, "click": 0.3, "scroll": 0.25, "drag": 0.3,
+        "menu_item": 0.4, "focus_window": 0.4, "click_element": 0.3,
+        "click_text": 0.3, "click_mark": 0.3, "click_described": 0.3,
+    }
+
+
+def test_handlers_no_longer_sleep_themselves(monkeypatch) -> None:  # noqa: ANN001
+    def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"handler slept {seconds}")
+
+    monkeypatch.setattr(reg.time, "sleep", no_sleep)  # the shared time module
+    monkeypatch.setattr(reg.kbd, "press_key", lambda *a, **k: None)
+    monkeypatch.setattr(reg.kbd, "click", lambda *a, **k: None)
+    monkeypatch.setattr(reg.kbd, "scroll", lambda **k: None)
+    monkeypatch.setattr(reg.kbd, "drag", lambda *a, **k: None)
+    monkeypatch.setattr(reg, "_try_native_effector", lambda tool, args: None)
+    monkeypatch.setattr(dt.menus, "press_menu_item", lambda path, app=None: "Pressed menu.")
+    monkeypatch.setattr(dt.windows, "focus_window", lambda app, title_contains=None: "Focused.")
+    monkeypatch.setattr(tt.targeting, "click_element", lambda name, **k: "Clicked.")
+    ctx = AgentContext(marks={1: {"x": 1.0, "y": 2.0, "label": "OK"}})
+    point = {"x": 1, "y": 2}
+
+    assert reg._h_press_key({"key": "a"}, ctx) == "Pressed a."  # noqa: SLF001
+    assert "Clicked" in reg._h_click(point, ctx)  # noqa: SLF001
+    assert "Scrolled" in dt._h_scroll({"direction": "down", **point}, ctx)  # noqa: SLF001
+    drag = {"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4}
+    assert "Dragged" in dt._h_drag(drag, ctx)  # noqa: SLF001
+    assert dt._h_menu_item({"path": "A > B"}, ctx) == "Pressed menu."  # noqa: SLF001
+    assert dt._h_focus_window({"app": "Notes"}, ctx) == "Focused."  # noqa: SLF001
+    assert tt._h_click_element({"name": "OK"}, ctx) == "Clicked."  # noqa: SLF001
+    assert "Clicked mark 1" in tt._h_click_mark({"mark": 1}, ctx)  # noqa: SLF001
+
+
+def _fake_open_app(monkeypatch, t: FakeTime) -> None:  # noqa: ANN001
+    monkeypatch.setattr(reg.app_ctl, "open_app", lambda name: f"Opened {name}")
+    monkeypatch.setattr(reg, "wait_until",
+                        functools.partial(settle.wait_until, sleep=t.sleep, clock=t.clock))
+
+
+def test_open_app_returns_when_the_window_is_there(monkeypatch) -> None:  # noqa: ANN001
+    t = FakeTime()
+    _fake_open_app(monkeypatch, t)
+    asked: list[str] = []
+    monkeypatch.setattr(reg, "_app_window_ready", lambda name: asked.append(name) or True)
+    assert reg._h_open_app({"name": "Notes"}, AgentContext()) == "Opened Notes"  # noqa: SLF001
+    assert set(asked) == {"Notes"}
+    assert 0.2 <= t.now <= 0.2 + 0.03
+
+
+def test_open_app_still_waits_at_most_a_second(monkeypatch) -> None:  # noqa: ANN001
+    t = FakeTime()
+    _fake_open_app(monkeypatch, t)
+    monkeypatch.setattr(reg, "_app_window_ready", lambda name: False)
+    reg._h_open_app({"name": "Notes"}, AgentContext())  # noqa: SLF001
+    assert t.now == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("front", "title", "frame", "ready"), [
+    ("Notes", "", None, True),                     # untitled window
+    ("Notes", None, (0.0, 0.0, 10.0, 10.0), True),  # title unreadable, frame is
+    ("Notes", None, None, False),                  # no window yet
+    ("Safari", "Start", (0.0, 0.0, 10.0, 10.0), False),  # another app in front
+])
+def test_app_window_ready(monkeypatch, front, title, frame, ready) -> None:  # noqa: ANN001
+    monkeypatch.setattr(reg.ax, "frontmost_app", lambda: {"name": front, "pid": 7})
+    monkeypatch.setattr(reg.ax, "focused_window_title", lambda pid: title)
+    monkeypatch.setattr(reg.ax, "focused_window_frame", lambda: frame)
+    assert reg._app_window_ready("notes") is ready  # noqa: SLF001
