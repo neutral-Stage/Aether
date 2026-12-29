@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from typing import Any
 
 import pytest
+from starlette.requests import Request
 
 from aether import talk
 from aether.core import mode
@@ -102,6 +105,35 @@ async def read(stream) -> dict:  # noqa: ANN001
     return json.loads((await asyncio.wait_for(stream.__anext__(), 2))[5:])
 
 
+def within(seconds: float, scenario: Callable[[], Awaitable[Any]]) -> Any:
+    """Run ``scenario`` on a loop of its own. A loop that never yields again would hang the whole
+    test run, so it gets a deadline and fails here in its place."""
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["result"] = asyncio.run(scenario())
+        except BaseException as e:  # noqa: BLE001 (handed to the caller below)
+            box["error"] = e
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), "the event loop stopped answering"
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+async def streamed_run(goal: str = "do it") -> list[dict]:
+    """``POST /run`` with a stream, as the app sends it; its events as the client reads them."""
+    request = Request({"type": "http", "method": "POST", "path": "/run", "headers": [],
+                       "query_string": b"", "client": ("test", 1)})
+    body = server.RunRequest(goal=goal, local_only=True, stream=True)
+    response = await server.run_agent(body, request, _auth=None)
+    return [json.loads(chunk[5:]) async for chunk in response.body_iterator]
+
+
 def until(queue: asyncio.Queue, count: int) -> list[dict]:
     deadline = time.monotonic() + 5
     while queue.qsize() < count:
@@ -168,18 +200,10 @@ def test_companion_events_reach_events_only(monkeypatch, listener) -> None:  # n
 
 # ---- runs -----------------------------------------------------------------------------------
 
-def test_a_streamed_run_feeds_each_event_once(sidecar_client, monkeypatch, listener) -> None:  # noqa: ANN001
-    # On Python 3.12 and later a streamed /run can starve the loop, because ``pump_events`` reads back
-    # its own events (older than this feed, tracked separately). So this imitates 3.11's scheduling.
-    wait_for = asyncio.wait_for
-
-    async def yielding(awaitable, timeout):  # noqa: ANN001, ANN202
-        return await wait_for(asyncio.ensure_future(awaitable), timeout)
-
-    monkeypatch.setattr(asyncio, "wait_for", yielding)
+def test_a_streamed_run_feeds_each_event_once(monkeypatch, listener) -> None:  # noqa: ANN001
     runs_as(monkeypatch, three_calls)
-    resp = sidecar_client.post("/run", json={"goal": "do it", "local_only": True})
-    assert '"done"' in resp.text and '"companion"' not in resp.text
+    sent = [e["type"] for e in within(10, streamed_run)]
+    assert sent[-1] == "done" and "companion" not in sent
     events = until(listener, 5)
     assert shown(events) == THREE
     assert [e["seq"] for e in events] == [1, 2, 3, 4, 5]

@@ -582,6 +582,9 @@ async def _run_agent_task(
     run_mode = mode_ctl.current(cfg)
     mode_ctl.pin(cfg, run_mode)
     companion.tell(lambda feed: feed.run_started(run_id, run_mode))
+    # Before the agent is built, so that a stream has its first event at once.
+    await _broadcast({"type": "run_start", "run_id": run_id, "goal": goal,
+                      "session_id": session_id, "mode": run_mode})
 
     stream_summary = percept_store.summary_for_context()
     # Per-run HUD so concurrent runs don't fight over one bound queue.
@@ -609,28 +612,36 @@ async def _run_agent_task(
     # The reset itself happens inside agent.run_async (single source of truth).
     reset_stop = (len(_run_registry.active()) <= 1  # this run is already registered
                   and not _still_stopping())
-    await _broadcast({"type": "run_start", "run_id": run_id, "goal": goal,
-                      "session_id": session_id, "mode": run_mode})
 
     async def pump_events() -> None:
+        """The run's one way to its listeners: each event once, in the order it was handed
+        over, up to and with the run's last one."""
         while True:
+            event = await event_queue.get()
             try:
-                event = await asyncio.wait_for(event_queue.get(), timeout=0.25)
-            except asyncio.TimeoutError:
-                if state.status != "running":
-                    break
-                continue
-            if event.get("type") == "hud":
-                state.last_hud = {k: v for k, v in event.items() if k != "type"}
-                try:
-                    state.world_snapshot = agent.world.snapshot()
-                except Exception:
-                    pass
-            await _broadcast(event)
+                if event.get("type") == "hud":
+                    state.last_hud = {k: v for k, v in event.items() if k != "type"}
+                    try:
+                        state.world_snapshot = agent.world.snapshot()
+                    except Exception:
+                        pass
+                await _broadcast(event)
+            except Exception:  # noqa: BLE001 (one event that cannot be sent must not end the rest)
+                log.warning("could not send an event of run %s", run_id, exc_info=True)
             if event.get("type") in {"done", "error"}:
                 break
 
     pump_task = asyncio.create_task(pump_events())
+
+    async def send_last(event: dict[str, Any]) -> None:
+        """The run's ``done`` or ``error``, behind all that the run has sent. Its threads hand
+        their events to the loop, so this one takes the same way and stands after them, and the
+        run waits here until the pump has sent it."""
+        if pump_task.done():        # it ended before its time and can take nothing more
+            await _broadcast(event)
+            return
+        loop.call_soon(event_queue.put_nowait, event)
+        await pump_task
 
     try:
         if state.status == "running":
@@ -653,16 +664,14 @@ async def _run_agent_task(
             "world": state.world_snapshot,
             "session_id": session_id,
         }
-        event_queue.put_nowait(done_event)
-        await _broadcast(done_event)
+        await send_last(done_event)
     except Exception as exc:  # noqa: BLE001
         state.status = "error"
         state.error = str(exc)
         state.finished_at = time.time()
         _persist_run(state)
         err_event = {"type": "error", "run_id": run_id, "message": str(exc)}
-        event_queue.put_nowait(err_event)
-        await _broadcast(err_event)
+        await send_last(err_event)
     finally:
         hud.unbind()
         pump_task.cancel()
@@ -1790,11 +1799,14 @@ async def submit_feedback(
 
 
 async def _sse_stream(run_coro) -> AsyncIterator[str]:
+    """What ``run_coro()`` broadcasts, as server-sent events, until its ``done`` or ``error``.
+    This stream is a listener like any other. It must not hand its queue to the run: a run
+    forwards what is on its own queue to every listener, and would read its own events back."""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
     async with _subscribers_lock:
         _event_subscribers.append(queue)
     try:
-        task = asyncio.create_task(run_coro(queue))
+        task = asyncio.create_task(run_coro())
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=30.0)
@@ -1888,7 +1900,7 @@ async def run_agent(
             session_id = await _keep_instant_turn(state, session_id)
         if streams:
             return StreamingResponse(
-                _sse_stream(lambda _queue: _broadcast_instant(state, instant, session_id)),
+                _sse_stream(lambda: _broadcast_instant(state, instant, session_id)),
                 media_type="text/event-stream")
         await _broadcast_instant(state, instant, session_id)
         return _run_response(state.run_id, session_id)
@@ -1910,9 +1922,7 @@ async def run_agent(
     run_id = uuid.uuid4().hex[:12]
     loop = asyncio.get_running_loop()
 
-    async def run_coro(event_queue: asyncio.Queue[dict[str, Any]]) -> None:
-        event_queue.put_nowait({"type": "run_start", "run_id": run_id, "goal": goal,
-                                "session_id": session_id, "mode": mode_ctl.current(cfg)})
+    async def run_coro() -> None:
         await _run_agent_task(
             run_id,
             goal,
@@ -1920,7 +1930,7 @@ async def run_agent(
             local_only=body.local_only,
             narrate=body.narrate,
             max_steps=body.max_steps,
-            event_queue=event_queue,
+            event_queue=asyncio.Queue(),
             loop=loop,
             session_id=session_id,
         )
@@ -1928,18 +1938,7 @@ async def run_agent(
     if streams:
         return StreamingResponse(_sse_stream(run_coro), media_type="text/event-stream")
 
-    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    await _run_agent_task(
-        run_id,
-        goal,
-        careful=body.careful,
-        local_only=body.local_only,
-        narrate=body.narrate,
-        max_steps=body.max_steps,
-        event_queue=queue,
-        loop=loop,
-        session_id=session_id,
-    )
+    await run_coro()
     return _run_response(run_id, session_id)
 
 
