@@ -7,6 +7,7 @@ points) for the app's overlay. The same targets are broadcast as a
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import threading
 from collections import OrderedDict
 import uuid
@@ -97,13 +98,15 @@ async def talk_endpoint(body: TalkRequest, _auth: None = Depends(require_auth)) 
     with _active_lock:
         _active[talk_id] = event
 
+    token_sends: list[concurrent.futures.Future] = []   # appended on the worker thread
+
     def on_text(text: str) -> None:
         # The answer as it streams (tags removed), so the app can speak early.
         if event.is_set():
             return
         if broadcast is not None:
-            asyncio.run_coroutine_threadsafe(
-                broadcast({"type": "talk_token", "talk_id": talk_id, "text": text}), loop)
+            token_sends.append(asyncio.run_coroutine_threadsafe(
+                broadcast({"type": "talk_token", "talk_id": talk_id, "text": text}), loop))
 
     cancelled = False
     reply = None
@@ -122,6 +125,14 @@ async def talk_endpoint(body: TalkRequest, _auth: None = Depends(require_auth)) 
     finally:
         with _active_lock:
             _active.pop(talk_id, None)
+
+    # The text was handed to the loop from the worker thread. Let all of it out before
+    # anything that follows it (talk_done, the pointer, the response). The await above does
+    # not promise that: a worker that had already finished when we began to wait gives its
+    # result without the loop taking a turn (Python 3.12 and later).
+    if token_sends:
+        await asyncio.gather(*(asyncio.wrap_future(f) for f in token_sends),
+                             return_exceptions=True)
 
     if cancelled or event.is_set():
         metrics = MetricsCollector.get()
