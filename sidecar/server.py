@@ -625,7 +625,8 @@ async def _run_agent_task(
                         state.world_snapshot = agent.world.snapshot()
                     except Exception:
                         pass
-                await _broadcast(event)
+                # Each says whose it is, also what is said and the HUD, so a stream knows its own.
+                await _broadcast(event if "run_id" in event else {**event, "run_id": run_id})
             except Exception:  # noqa: BLE001 (one event that cannot be sent must not end the rest)
                 log.warning("could not send an event of run %s", run_id, exc_info=True)
             if event.get("type") in {"done", "error"}:
@@ -1798,8 +1799,18 @@ async def submit_feedback(
     return {"status": "ok"}
 
 
-async def _sse_stream(run_coro) -> AsyncIterator[str]:
-    """What ``run_coro()`` broadcasts, as server-sent events, until its ``done`` or ``error``.
+def _on_stream_of(run_id: str, event: dict[str, Any]) -> bool:
+    """Whether a broadcast goes on the stream of run ``run_id``: its own events and those of no
+    run, and a STOP only when it stopped this run. Another run's ``done`` would end this one in
+    the app."""
+    if event.get("type") == "stopped":
+        return run_id in (event.get("run_ids") or [])
+    return event.get("run_id") in (None, run_id)
+
+
+async def _sse_stream(run_coro, run_id: str) -> AsyncIterator[str]:
+    """What ``run_coro()`` broadcasts as run ``run_id``, and what belongs to no run, as
+    server-sent events, until that run's ``done`` or ``error`` or a STOP of it.
     This stream is a listener like any other. It must not hand its queue to the run: a run
     forwards what is on its own queue to every listener, and would read its own events back."""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
@@ -1814,6 +1825,8 @@ async def _sse_stream(run_coro) -> AsyncIterator[str]:
                 yield f"data: {json.dumps({'type': 'ping'})}\n\n"
                 if task.done():
                     break
+                continue
+            if not _on_stream_of(run_id, event):
                 continue
             yield f"data: {json.dumps(event)}\n\n"
             if event.get("type") in {"done", "error", "stopped"}:
@@ -1900,7 +1913,8 @@ async def run_agent(
             session_id = await _keep_instant_turn(state, session_id)
         if streams:
             return StreamingResponse(
-                _sse_stream(lambda: _broadcast_instant(state, instant, session_id)),
+                _sse_stream(lambda: _broadcast_instant(state, instant, session_id),
+                            state.run_id),
                 media_type="text/event-stream")
         await _broadcast_instant(state, instant, session_id)
         return _run_response(state.run_id, session_id)
@@ -1936,7 +1950,7 @@ async def run_agent(
         )
 
     if streams:
-        return StreamingResponse(_sse_stream(run_coro), media_type="text/event-stream")
+        return StreamingResponse(_sse_stream(run_coro, run_id), media_type="text/event-stream")
 
     await run_coro()
     return _run_response(run_id, session_id)

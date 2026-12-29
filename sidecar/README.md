@@ -120,6 +120,11 @@ A `companion` event says what Aether does and where. These go out only on
 - `error` — `{message}`
 - `stopped` — user STOP
 
+Every event of a run carries its `run_id` (`stopped` lists the runs it stopped in `run_ids`).
+The stream of `POST /run` sends that run's events and what belongs to no run. It ends on that
+run's `done` or `error`, or on a `stopped` that names it. Another run's events are not on it.
+`GET /events` sends the events of every run.
+
 ## MLX / local ML hooks
 
 Configure `configs/router.yaml` and `config.yaml` as in Phase 2. The sidecar does not duplicate ML logic — it loads the same `Agent` class as `python run.py`.
