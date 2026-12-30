@@ -511,6 +511,15 @@ final class AppState: ObservableObject {
         AgentMode.allCases.first { $0.acts && $0.label == answer }
     }
 
+    /// What to answer a new task while one is being followed, or nil: go ahead. Sending it
+    /// would take the stream of the running one away, and the sidecar would then turn the new
+    /// one down, so the running one would go on unseen and its answer would never arrive.
+    nonisolated static func busyAnswer(isRunning: Bool) -> String? {
+        isRunning
+            ? "Not done. Aether is still working on a task. Say stop first, or ask again when it is done."
+            : nil
+    }
+
     /// Not over a confirmation or a question of the agent, which would be hidden behind it.
     nonisolated static func handoffMayAsk(confirmId: String?, questionId: String?) -> Bool {
         confirmId == nil && questionId == nil
@@ -819,6 +828,12 @@ final class AppState: ObservableObject {
         closeHandoffQuestion()
         if GuideIntent.isGuideRequest(trimmed), activeGuideId == nil {
             startGuide(trimmed)
+            return
+        }
+        if let busy = Self.busyAnswer(isRunning: client.isRunning) {
+            observer?(.error(busy))
+            showStatus(busy)
+            if origin == .spoken { Task { await speakWithBargeIn(busy) } }
             return
         }
         world.reset()

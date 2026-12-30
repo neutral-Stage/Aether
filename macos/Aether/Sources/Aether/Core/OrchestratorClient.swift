@@ -288,6 +288,34 @@ struct RunOptions {
     var origin: GoalOrigin = .typed
 }
 
+extension SidecarEvent {
+    /// The run this event came from is over for the app. The sidecar may hold its stream open
+    /// a while longer (a stopped run that still winds down), with nothing more on it.
+    var endsRun: Bool {
+        switch self {
+        case .done, .error, .stopped:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Which stream of `run` is the latest. One that has ended may say "not running" only if no
+/// newer one has begun since, or it would say so about the newer one.
+struct StreamTurns {
+    private(set) var latest = 0
+
+    mutating func begin() -> Int {
+        latest += 1
+        return latest
+    }
+
+    func isLatest(_ turn: Int) -> Bool {
+        turn == latest
+    }
+}
+
 @MainActor
 final class OrchestratorClient: ObservableObject {
     @Published var isRunning = false
@@ -295,6 +323,7 @@ final class OrchestratorClient: ObservableObject {
     @Published var healthOK = false
 
     private var streamTask: Task<Void, Never>?
+    private var turns = StreamTurns()
 
     private func applySidecarAuth(_ request: inout URLRequest) {
         if let token = AetherConfig.sidecarBearerToken {
@@ -1239,17 +1268,19 @@ final class OrchestratorClient: ObservableObject {
         onEvent: @escaping (SidecarEvent) -> Void
     ) {
         streamTask?.cancel()
+        let turn = turns.begin()
         isRunning = true
         lastError = nil
 
         streamTask = Task {
             defer {
                 Task { @MainActor in
-                    self.isRunning = false
+                    if self.turns.isLatest(turn) { self.isRunning = false }
                 }
             }
             do {
-                try await self.streamRun(goal: goal, options: options, onEvent: onEvent)
+                try await self.streamRun(goal: goal, options: options, turn: turn,
+                                         onEvent: onEvent)
             } catch {
                 await MainActor.run {
                     self.lastError = error.localizedDescription
@@ -1323,6 +1354,7 @@ final class OrchestratorClient: ObservableObject {
     private func streamRun(
         goal: String,
         options: RunOptions,
+        turn: Int,
         onEvent: @escaping (SidecarEvent) -> Void
     ) async throws {
         let url = AetherConfig.sidecarBaseURL.appendingPathComponent("run")
@@ -1371,7 +1403,10 @@ final class OrchestratorClient: ObservableObject {
                   obj["type"] is String else { continue }
 
             let events = SidecarEvent.parse(obj, fallbackGoal: goal)
+            let ends = events.contains { $0.endsRun }
             await MainActor.run {
+                // Not running from the run's last event on, not only once the stream closes.
+                if ends, self.turns.isLatest(turn) { self.isRunning = false }
                 for event in events { onEvent(event) }
             }
         }

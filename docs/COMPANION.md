@@ -225,7 +225,9 @@ When no task is running, "scroll down" is you telling Aether to act now, on what
 is in front of you. It does not wait for you to pause.
 
 While a task is running, nothing is instant. With the default of one task at a
-time, "scroll down" is then turned away, not run.
+time, "scroll down" is then turned away, not run. The app follows one task at a
+time: a new request while it follows one is not sent. Aether says it is still
+working, and the running task goes on. "Stop" and the mode phrases still work.
 
 ### When to use Drive instead
 

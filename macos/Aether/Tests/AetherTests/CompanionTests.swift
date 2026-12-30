@@ -479,6 +479,34 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertNil(AppState.handoffChoice(""))
     }
 
+    /// A second task is not sent while one is followed: that one would lose its stream.
+    func testASecondTaskWaitsForTheRunningOne() {
+        XCTAssertNil(AppState.busyAnswer(isRunning: false))
+        let answer = AppState.busyAnswer(isRunning: true)
+        XCTAssertNotNil(answer)
+        XCTAssertTrue(answer?.contains("still working") ?? false)
+    }
+
+    /// The app is free for the next task from a run's last event on.
+    func testARunIsOverAtItsLastEvent() {
+        XCTAssertTrue(SidecarEvent.done(result: "ok", world: nil).endsRun)
+        XCTAssertTrue(SidecarEvent.error("no model").endsRun)
+        XCTAssertTrue(SidecarEvent.stopped.endsRun)
+        XCTAssertFalse(SidecarEvent.ping.endsRun)
+        XCTAssertFalse(SidecarEvent.say("hello").endsRun)
+        XCTAssertFalse(SidecarEvent.runStart(runId: "r1", goal: "do it").endsRun)
+    }
+
+    /// A stream that ended late must not say "not running" about the one after it.
+    func testOnlyTheLatestStreamMayEndRunning() {
+        var turns = StreamTurns()
+        let first = turns.begin()
+        XCTAssertTrue(turns.isLatest(first))
+        let second = turns.begin()
+        XCTAssertFalse(turns.isLatest(first))
+        XCTAssertTrue(turns.isLatest(second))
+    }
+
     func testHandoffWaitsForNoOpenQuestion() {
         XCTAssertTrue(AppState.handoffMayAsk(confirmId: nil, questionId: nil))
         XCTAssertFalse(AppState.handoffMayAsk(confirmId: "c1", questionId: nil))
