@@ -10,6 +10,8 @@ import time
 from typing import Any, Callable
 
 _stop = threading.Event()
+_generation = 0     # how many STOPs there were. Unlike the flag, `reset` leaves it alone
+_generation_lock = threading.Lock()
 _listeners: list[Callable[[], None]] = []
 _active_closers: list[Callable[[], None]] = []
 _closers_lock = threading.Lock()
@@ -19,6 +21,12 @@ _monitor_lock = threading.Lock()
 
 def is_set() -> bool:
     return _stop.is_set()
+
+
+def generation() -> int:
+    """The number of the latest STOP. A run that began under an older one was hit by a STOP,
+    even when the flag has been lifted since."""
+    return _generation
 
 
 def abort_event() -> threading.Event:
@@ -58,15 +66,31 @@ def _cancel_in_flight() -> None:
 
 
 def trigger(reason: str = "user") -> None:
-    if not _stop.is_set():
-        _stop.set()
-        _cancel_in_flight()
-        for fn in list(_listeners):
-            try:
-                fn()
-            except Exception:
-                pass
-        print(f"\n🛑 STOP ({reason}) — halting agent.\n")
+    if set_flag():
+        tell_listeners(reason)
+
+
+def set_flag() -> bool:
+    """The part of ``trigger`` that takes no time: from here on nothing new is done.
+    False when STOP was on already, and then there is nobody left to tell."""
+    global _generation
+    with _generation_lock:
+        _generation += 1
+    if _stop.is_set():
+        return False
+    _stop.set()
+    return True
+
+
+def tell_listeners(reason: str = "user") -> None:
+    """The rest of ``trigger``: abort what is under way. Can take seconds."""
+    _cancel_in_flight()
+    for fn in list(_listeners):
+        try:
+            fn()
+        except Exception:
+            pass
+    print(f"\n🛑 STOP ({reason}) — halting agent.\n")
 
 
 def reset() -> None:

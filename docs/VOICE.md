@@ -4,7 +4,7 @@
 
 `Voice/MicHub.swift` is the only place that opens a microphone-facing `AVAudioEngine`.
 Push-to-talk, talk mode, dictation, spoken quick skills, barge-in, ambient/wake-word
-listening, realtime voice streaming and meeting notes all subscribe to `MicHub.shared`
+listening, realtime voice streaming, Live and meeting notes all subscribe to `MicHub.shared`
 instead of running their own engine or tap. The mic starts on the first subscriber and
 is released — the menu-bar mic indicator turns off — as soon as the last one stops
 listening; several features can share it at once (e.g. barge-in and ambient wake
@@ -23,7 +23,7 @@ isn't fed audio at the wrong rate.
 - **Realtime voice (Phase 10 beta):** OpenAI Realtime API via `aether/voice/realtime.py` and sidecar `WS /voice/realtime`; Swift `RealtimeVoiceSession.swift`.
 - **Metrics:** Swift reports `stt_ms`, `tts_ms`, `voice_rtt_ms` via `POST /metrics/voice`.
 - **Wake word:** set `beta.wake_word: true` and pick `beta.wake_word_engine`:
-  - `speech` (recommended): Apple's recognizer with on-device recognition only, so audio never leaves the Mac. Say "Hey Aether, open my Downloads"; the request runs once the words stop changing for 1.2 s, or say "Hey Aether" and then the request within 6 s. It pauses while Aether speaks, records or works, and restarts its recognition session every 55 s. Needs the Speech Recognition permission and an on-device English model.
+  - `speech` (recommended): Apple's recognizer with on-device recognition only, so audio never leaves the Mac. Say "Hey Aether, open my Downloads"; the request runs once the words stop changing for 1.2 s, or say "Hey Aether" and then the request within 6 s. When it starts Live (see "Live mode"), "Hey Aether" alone is enough: Live starts 2 s later. It pauses while Aether speaks, records or works, and restarts its recognition session every 55 s. Needs the Speech Recognition permission and an on-device English model.
   - `porcupine`: Picovoice keyword spotting (needs an access key).
   - `energy`: a loudness placeholder with many false wakes; for testing only.
 - **Talk mode latency:** answers stream and are spoken clause by clause. If nothing has been said 0.9 s after you release ⌃⌥, a short filler plays. `first_audio_ms` (release to first sound) is on `/dashboard`.
@@ -33,8 +33,26 @@ isn't fed audio at the wrong rate.
   HUD shows the ear indicator while it listens. It needs the Speech Recognition permission.
 - **STOP:** ⌃⇧S, the HUD or chat Stop button, saying "stop", or pressing Escape twice
   quickly. Double-Escape only acts while Aether is doing something (a run, a spoken
-  answer, a guide, marks on screen, a confirmation), so it doesn't get in the way of apps
-  that use Escape.
+  answer, a guide, marks on screen, a confirmation, or Live being on), so it
+  doesn't get in the way of apps that use Escape.
+
+## Live mode
+
+Live is a hands-free session: press ⌃⌥L (or choose **Start Live** in the menu bar) and
+talk, with no keys held. Aether takes turns by itself, sees the screen, runs tasks while
+you go on talking, and takes a spoken yes or no for most confirmations.
+[`docs/LIVE.md`](LIVE.md) has the setup, what is sent where, and the settings. It does not
+depend on `voice.mode` or `beta.realtime_voice`.
+
+What it changes for the rest of this page while it is on:
+
+- Push-to-talk does nothing, because Live hears you already.
+- The wake word listener is off, and comes back when Live ends. With the `speech` and
+  `porcupine` engines, "Hey Aether" starts Live unless `live.wake_starts_live` is `false`.
+- Talk mode, dictation, spoken quick skills and meeting notes work as usual. Live does not
+  listen while they record.
+- In the app, `Voice/LiveController.swift` streams the microphone to `WS /live` and plays
+  the replies. `Voice/LiveProtocol.swift` holds the messages and the echo gate.
 
 ## Talk starts before you let go
 
@@ -103,11 +121,13 @@ Requires `GROQ_API_KEY` for Groq Orpheus synthesis.
 
 | Issue | Impact | Phase |
 |-------|--------|-------|
-| No hardware AEC | Mic gate + duck only; speakers near mic may still false-trigger | 7 (mitigated) / 10 |
+| No hardware AEC | Mic gate + duck only; speakers near mic may still false-trigger. Matters most in Live, where the mic is always open: use headphones | 7 (mitigated) / 10 |
 | Cloud STT round-trip | Multi-second voice latency vs NFR-1 (800 ms) | 10 |
 | Streaming TTS | Chunks fetched over HTTP; playback starts after full WAV assembled (MVP) | 11 |
 | Realtime beta | Requires `beta.realtime_voice: true` and an OpenAI key; not yet tried on a real Mac | E5 |
-| Energy wake word | High false-positive rate vs Porcupine | 7 stub → Porcupine prod |
+| Realtime beta needs held keys | It hears you only while ⌃Space is down. Live does not, with either brain | Live mode |
+| Live | Not yet tried on a real Mac; see the checklist in [`docs/LIVE.md`](LIVE.md) | Live mode |
+| Energy wake word | High false-positive rate vs Porcupine, so it never starts Live | 7 stub → Porcupine prod |
 
 ## True AEC path (future)
 

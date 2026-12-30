@@ -20,7 +20,8 @@ import yaml
 
 from .llm import DEFAULT_ANTHROPIC_MODEL, LLM, LLMBackend, LocalHTTPClient, VisionLLM
 from .llm_errors import FailoverLLMClient
-from .providers import collect_api_keys, create_client, merge_role_config, provider_override
+from .providers import (collect_api_keys, create_client, is_usable, merge_role_config,
+                        provider_override)
 
 if TYPE_CHECKING:
     from .world_model import WorldModel
@@ -224,16 +225,28 @@ class Router:
                 chain.append(s)
         return chain
 
+    def _provider_config(self, role: str, provider_name: str) -> dict[str, Any]:
+        """The role's settings on top of this provider's template."""
+        role_cfg = dict((self.cfg.raw.get("roles") or {}).get(role) or {})
+        base = dict((self.cfg.raw.get("providers") or {}).get(provider_name) or {})
+        base.update({k: v for k, v in role_cfg.items() if k != "provider"})
+        return base
+
+    def brain_config(self, *, only_local: bool = False) -> dict[str, Any] | None:
+        """The settings of the model behind a run's main loop: the first provider of the
+        frontier role that has what it needs (the others only step in when it fails), or the
+        fast local model when that is the only one. None when nothing is set up."""
+        if only_local:
+            return self.cfg.role_config("local_fast")
+        for provider in self._provider_chain("cloud_frontier"):
+            cfg = self._provider_config("cloud_frontier", provider)
+            if is_usable(cfg, self._api_keys):
+                return cfg
+        return None
+
     def _create_client_for_role(self, role: str, provider_name: str | None = None) -> Any | None:
-        roles = self.cfg.raw.get("roles") or {}
-        role_cfg = dict(roles.get(role) or {})
         if provider_name:
-            role_cfg = dict(role_cfg)
-            role_cfg["provider"] = provider_name
-            providers = self.cfg.raw.get("providers") or {}
-            base = dict(providers.get(provider_name) or {})
-            base.update({k: v for k, v in role_cfg.items() if k != "provider"})
-            role_cfg = base
+            role_cfg = self._provider_config(role, provider_name)
         else:
             role_cfg = merge_role_config(self.cfg.raw, role)
         return create_client(role_cfg, api_keys=self._api_keys, role_name=role)

@@ -27,6 +27,9 @@ limitations.
 |---|---|
 | First run and validation on your Mac | [`docs/FIRST_RUN.md`](docs/FIRST_RUN.md) |
 | Voice: push-to-talk, talk mode, wake word, dictation, realtime | [`docs/VOICE.md`](docs/VOICE.md) |
+| Live: hands-free conversation that sees the screen and runs tasks (⌃⌥L) | [`docs/LIVE.md`](docs/LIVE.md) |
+| Speed: instant commands, the numbers and an offline benchmark | [`docs/SPEED.md`](docs/SPEED.md) |
+| Companion and modes: see where Aether acts, and choose Dry-run, Background, Drive or Guide | [`docs/COMPANION.md`](docs/COMPANION.md) |
 | Quick skills on ⌃⌥1–9 | [`docs/QUICK_SKILLS.md`](docs/QUICK_SKILLS.md) |
 | Tools Aether writes for itself | [`docs/SELF_WRITTEN_TOOLS.md`](docs/SELF_WRITTEN_TOOLS.md) |
 | Coding agents and the warm pool | [`docs/FLEET.md`](docs/FLEET.md) |

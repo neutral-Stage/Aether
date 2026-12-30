@@ -87,8 +87,8 @@ final class MicHub {
     private var tapInstalled = false
     private var configObserver: NSObjectProtocol?
 
-    /// The input's current format, for callers that build their own converter
-    /// from the hardware rate at the moment they start (e.g. `RealtimeMicStreamer`).
+    /// The input's current format, for callers that check they can convert it before
+    /// they start (e.g. `RealtimeMicStreamer`). It can change while they run.
     var currentFormat: AVAudioFormat { input.format }
 
     init(input: MicInput = SystemMicInput()) {
@@ -216,7 +216,7 @@ final class MicConverter {
         }
         guard let converter else { return [] }
         let ratio = targetFormat.sampleRate / format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 4096     // what it held back, too
         guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity)
         else { return [] }
         var fed = false

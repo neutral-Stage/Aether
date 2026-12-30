@@ -1,6 +1,6 @@
 PYTHON ?= python3.11
 
-.PHONY: compile test benchmark redteam lint lint-fix ci swift schemas validate-packs lock app app-venv app-pyinstaller run-app dev-identity dmg
+.PHONY: compile test benchmark bench-speed redteam lint lint-fix ci swift schemas validate-packs lock app app-venv app-pyinstaller run-app dev-identity dmg
 
 compile:
 	$(PYTHON) -m compileall -q aether sidecar tests aether/plugins plugins
@@ -16,6 +16,9 @@ test-integration:
 
 benchmark:
 	$(PYTHON) scripts/benchmark_tasks.py --mock
+
+bench-speed:
+	$(PYTHON) scripts/bench_speed.py
 
 redteam:
 	$(PYTHON) -m tests.benchmark.redteam

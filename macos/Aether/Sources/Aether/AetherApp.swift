@@ -13,6 +13,7 @@ struct AetherApp: App {
                         .font(.caption)
                         .lineLimit(2)
                 }
+                LiveMenu(live: app.live, enabled: app.liveSettings.enabled) { app.toggleLive() }
                 Button("Chat (⌃⌘A)") { app.openChat() }
                 RecentChatsMenu(chat: app.chat) { app.openChat(session: $0) }
                 QuickSkillsMenu(controller: app.quickSkills)
@@ -22,6 +23,10 @@ struct AetherApp: App {
                 Button("Command Bar (⌥Space)") { app.toggleCommandBar() }
                 Button("New Conversation") { app.newConversation() }
                 Button("Refresh sidecar") { Task { await app.client.checkHealth(); app.refreshHUD() } }
+                ModeMenu(mode: app.mode, client: app.client,
+                         showsCompanion: $app.showsCompanion) { mode in
+                    await app.setMode(mode, source: "menu")
+                }
                 Divider()
                 Button("STOP", role: .destructive) { app.handleStop() }
                 Button("Quit") { NSApplication.shared.terminate(nil) }
@@ -33,7 +38,7 @@ struct AetherApp: App {
                 await app.nextMeeting.refresh(force: true)
             }
         } label: {
-            MenuBarIcon(screenMemory: app.screenMemory, meetings: app.meetings)
+            MenuBarIcon(screenMemory: app.screenMemory, meetings: app.meetings, live: app.live)
         }
         .menuBarExtraStyle(.window)
 
@@ -60,6 +65,19 @@ struct AetherApp: App {
         .defaultSize(width: 440, height: 300)
         .commands {
             CommandGroup(replacing: .newItem) {}
+        }
+    }
+}
+
+/// Start or stop Live.
+struct LiveMenu: View {
+    @ObservedObject var live: LiveController
+    var enabled: Bool
+    var toggle: () -> Void
+
+    var body: some View {
+        if enabled || live.isOn {
+            Button(live.isOn ? "Stop Live" : "Start Live (⌃⌥L)") { toggle() }
         }
     }
 }

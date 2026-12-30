@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import logging
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -88,10 +89,20 @@ def locate(label: str, api_key: str, model: str = DEFAULT_MODEL,
 
 
 def computer_use_step(instruction: str, api_key: str,
-                      model: str = DEFAULT_MODEL) -> str:
-    """Screenshot → one model-proposed action → execute. Returns description."""
+                      model: str = DEFAULT_MODEL, *, ctx: Any = None) -> str:
+    """Screenshot → one model-proposed action → execute. Returns description.
+
+    In a Background run (``ctx``) all of it is one borrow: the model has to see the working app
+    where the click will land."""
+    from . import executor
+
+    return executor.borrow_unlocked(ctx, lambda: _step(instruction, api_key, model, ctx))
+
+
+def _step(instruction: str, api_key: str, model: str, ctx: Any) -> str:
     from . import executor
     from . import input as kbd
+    from .announcing import announce
 
     cap = _screenshot()
     inp, text = _call(api_key, model, cap,
@@ -105,21 +116,27 @@ def computer_use_step(instruction: str, api_key: str,
         cx, cy = inp.get(key) or (0, 0)
         return cap.to_points(float(cx), float(cy))
 
-    with executor.HID_LOCK:
+    borrower = executor.borrower_of(ctx)
+    if borrower is not None:
+        borrower.check_still_idle()     # the model took its time
+    with executor.hid_lock():     # a borrower holds it already
         if action in ("left_click", "right_click", "double_click", "triple_click",
                       "middle_click"):
             x, y = pt()
             count = {"double_click": 2, "triple_click": 3}.get(action, 1)
+            announce(ctx, x, y)
             kbd.click(x, y, button="right" if action == "right_click" else "left",
                       count=count)
             did = f"{action} at ({int(x)},{int(y)})"
         elif action == "mouse_move":
             x, y = pt()
+            announce(ctx, x, y)
             kbd.move(x, y)
             did = f"moved the mouse to ({int(x)},{int(y)})"
         elif action == "left_click_drag":
             x0, y0 = pt("start_coordinate")
             x1, y1 = pt()
+            announce(ctx, x0, y0)
             kbd.drag(x0, y0, x1, y1)
             did = f"dragged ({int(x0)},{int(y0)}) → ({int(x1)},{int(y1)})"
         elif action == "scroll":
@@ -128,6 +145,7 @@ def computer_use_step(instruction: str, api_key: str,
             direction = str(inp.get("scroll_direction") or "down")
             dy = {"down": -amount, "up": amount}.get(direction, 0)
             dx = {"left": amount, "right": -amount}.get(direction, 0)
+            announce(ctx, x, y)
             kbd.scroll(dx=dx, dy=dy, x=x, y=y)
             did = f"scrolled {direction} {amount} at ({int(x)},{int(y)})"
         elif action == "type":

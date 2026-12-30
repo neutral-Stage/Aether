@@ -147,11 +147,12 @@ struct ScreenMemoryMenu: View {
     }
 }
 
-/// The menu bar icon: a record mark while taking meeting notes, an eye while screen
-/// text is being remembered.
+/// The menu bar icon: a record mark while taking meeting notes, a filled waveform while
+/// Live is on, an eye while screen text is being remembered.
 struct MenuBarIcon: View {
     @ObservedObject var screenMemory: ScreenMemoryController
     @ObservedObject var meetings: MeetingRecorder
+    @ObservedObject var live: LiveController
 
     var body: some View {
         Image(systemName: symbol).accessibilityLabel(label)
@@ -159,11 +160,13 @@ struct MenuBarIcon: View {
 
     private var symbol: String {
         if meetings.active != nil { return "record.circle" }
+        if live.isOn { return "waveform.circle.fill" }
         return screenMemory.status.isRecording ? "eye.circle" : "sparkles"
     }
 
     private var label: String {
         if meetings.active != nil { return "Aether, taking meeting notes" }
+        if live.isOn { return "Aether, Live is on" }
         return screenMemory.status.isRecording ? "Aether, remembering screen text" : "Aether"
     }
 }

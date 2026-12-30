@@ -6,6 +6,12 @@ final class HUDPanel: NSObject {
     private var panel: NSPanel?
     private var hosting: NSHostingView<HUDView>?
 
+    /// Where it is on the screen (AppKit coordinates). Nil when it does not show.
+    var frame: CGRect? {
+        guard let panel, panel.isVisible else { return nil }
+        return panel.frame
+    }
+
     func show(
         world: WorldModel,
         audio: AudioEngine,
@@ -14,6 +20,9 @@ final class HUDPanel: NSObject {
         sidecarOK: Bool,
         ambientActive: Bool,
         fleetActiveCount: Int = 0,
+        liveState: LiveState = .off,
+        liveSummary: String = "",
+        mode: AgentMode = .drive,
         onStop: @escaping () -> Void
     ) {
         let view = HUDView(
@@ -24,6 +33,9 @@ final class HUDPanel: NSObject {
             sidecarOK: sidecarOK,
             ambientActive: ambientActive,
             fleetActiveCount: fleetActiveCount,
+            liveState: liveState,
+            liveSummary: liveSummary,
+            mode: mode,
             onStop: onStop
         )
         if let hosting {

@@ -129,7 +129,7 @@ def test_answering_probe_is_cached(monkeypatch) -> None:  # noqa: ANN001
 
 def test_click_described(monkeypatch) -> None:  # noqa: ANN001
     clicks = []
-    monkeypatch.setattr(targeting_tools, "_click_point", lambda x, y, args: clicks.append((x, y)))
+    monkeypatch.setattr(targeting_tools, "_click_point", lambda x, y, args, ctx: clicks.append((x, y)))
     ctx = AgentContext()
     assert "only available inside an agent run" in R.dispatch(
         "click_described", {"description": "gear"}, ctx)

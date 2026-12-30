@@ -7,6 +7,7 @@ points) for the app's overlay. The same targets are broadcast as a
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import threading
 from collections import OrderedDict
 import uuid
@@ -24,6 +25,7 @@ from aether.core.policy import Policy, PolicyConfig
 from aether.core.router import Router, RouterConfig, RouteTier
 from aether.core.stop import StopRequested
 
+from . import companion
 from .auth import require_auth
 from .errors import redact_error_message
 
@@ -68,11 +70,14 @@ class TalkRequest(BaseModel):
     speculative: bool = False       # fired before push-to-talk was released; may be wasted
 
 
-def _client(cfg: Any) -> Any:
+def _router(cfg: Any) -> Router:
     router_path = cfg.get("router", "config_path")
-    r = Router(router_cfg=RouterConfig.load(ROOT / router_path if router_path else None),
-               anthropic_api_key=cfg.anthropic_api_key, api_keys=cfg.api_keys)
-    return r.pick_client_with_failover(RouteTier.CLOUD_FRONTIER)
+    return Router(router_cfg=RouterConfig.load(ROOT / router_path if router_path else None),
+                  anthropic_api_key=cfg.anthropic_api_key, api_keys=cfg.api_keys)
+
+
+def _client(cfg: Any) -> Any:
+    return _router(cfg).pick_client_with_failover(RouteTier.CLOUD_FRONTIER)
 
 
 @router.post("/talk")
@@ -93,13 +98,15 @@ async def talk_endpoint(body: TalkRequest, _auth: None = Depends(require_auth)) 
     with _active_lock:
         _active[talk_id] = event
 
+    token_sends: list[concurrent.futures.Future] = []   # appended on the worker thread
+
     def on_text(text: str) -> None:
         # The answer as it streams (tags removed), so the app can speak early.
         if event.is_set():
             return
         if broadcast is not None:
-            asyncio.run_coroutine_threadsafe(
-                broadcast({"type": "talk_token", "talk_id": talk_id, "text": text}), loop)
+            token_sends.append(asyncio.run_coroutine_threadsafe(
+                broadcast({"type": "talk_token", "talk_id": talk_id, "text": text}), loop))
 
     cancelled = False
     reply = None
@@ -118,6 +125,14 @@ async def talk_endpoint(body: TalkRequest, _auth: None = Depends(require_auth)) 
     finally:
         with _active_lock:
             _active.pop(talk_id, None)
+
+    # The text was handed to the loop from the worker thread. Let all of it out before
+    # anything that follows it (talk_done, the pointer, the response). The await above does
+    # not promise that: a worker that had already finished when we began to wait gives its
+    # result without the loop taking a turn (Python 3.12 and later).
+    if token_sends:
+        await asyncio.gather(*(asyncio.wrap_future(f) for f in token_sends),
+                             return_exceptions=True)
 
     if cancelled or event.is_set():
         metrics = MetricsCollector.get()
@@ -156,6 +171,8 @@ async def talk_endpoint(body: TalkRequest, _auth: None = Depends(require_auth)) 
     if _broadcast is not None and body.stream:
         await _broadcast({"type": "talk_done", "talk_id": talk_id, "answer": reply.answer,
                           "session_id": reply.session_id})
+    if reply.targets:
+        companion.tell(lambda feed: feed.talk_pointing(data["targets"]))
     if _broadcast is not None and reply.targets:
         await _broadcast({"type": "pointer", "source": "talk", "targets": data["targets"],
                           "answer": reply.answer})

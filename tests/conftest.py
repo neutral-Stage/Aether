@@ -1,7 +1,7 @@
 """Shared pytest fixtures for Aether Phase 6 test foundation."""
 from __future__ import annotations
 
-from typing import Any, Generator
+from typing import Any, Callable, Generator
 
 import pytest
 
@@ -48,6 +48,71 @@ def _isolated_sessions(tmp_path_factory: pytest.TempPathFactory,
 
 
 @pytest.fixture(autouse=True)
+def _reset_voice_ok_provider() -> Generator[None, None, None]:
+    """The Live hook on confirmations is module state; keep it out of other tests."""
+    from sidecar import confirmation
+
+    confirmation.set_voice_ok_provider(None)
+    yield
+    confirmation.set_voice_ok_provider(None)
+
+
+class _RefusingRegistry:
+    """The real tools, to look at only: running one would act on the machine under test."""
+
+    def __getattr__(self, name: str) -> Any:
+        from aether.tools.registry import DEFAULT_REGISTRY
+
+        return getattr(DEFAULT_REGISTRY, name)
+
+    def dispatch(self, name: str, *_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError(f"a test tried to run the real tool {name} as an instant command")
+
+
+@pytest.fixture(autouse=True)
+def _no_instant_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[[], Any]:
+    """A goal like "open safari" would really open Safari on a Mac. So there is no instant
+    runner unless a test asks for ``use_instant_runner``, and even the sidecar's own cannot
+    run a real tool. Returns the sidecar's own ``runner``."""
+    from sidecar import instant_api
+
+    monkeypatch.setattr(instant_api, "DEFAULT_REGISTRY", _RefusingRegistry())
+    monkeypatch.setattr(instant_api, "_built", None)
+    real = instant_api.runner
+    monkeypatch.setattr(instant_api, "runner", lambda: None)
+    return real
+
+
+@pytest.fixture
+def use_instant_runner(monkeypatch: pytest.MonkeyPatch,
+                       _no_instant_runner: Callable[[], Any]) -> Callable[..., None]:
+    """Opt in: ``use_instant_runner(runner)`` with one built on fakes, or without an argument
+    for the sidecar's own ``runner()``, whose tools refuse to run."""
+    from aether.tools.registry import Registry
+    from sidecar import instant_api
+
+    def use(runner: Any = None) -> None:
+        if runner is None:
+            monkeypatch.setattr(instant_api, "runner", _no_instant_runner)
+            return
+        assert not isinstance(runner._registry, Registry), "give it a fake registry"
+        monkeypatch.setattr(instant_api, "runner", lambda: runner)
+
+    return use
+
+
+@pytest.fixture(autouse=True)
+def _no_warm_up(monkeypatch: pytest.MonkeyPatch) -> Callable[[Any], bool]:
+    """Starting the sidecar or Live must not send a request to a model server on the machine
+    under test. Returns the real ``warm_local``."""
+    from sidecar import warm
+
+    real = warm.warm_local
+    monkeypatch.setattr(warm, "warm_local", lambda cfg: False)
+    return real
+
+
+@pytest.fixture(autouse=True)
 def _reset_metrics() -> Generator[None, None, None]:
     """Reset the MetricsCollector singleton so counters don't leak across tests."""
     from aether.core.metrics import MetricsCollector
@@ -75,7 +140,10 @@ def minimal_config() -> Config:
     """Config without secrets — safe for unit tests."""
     return Config(
         raw={
-            "agent": {"max_steps": 3, "careful": False, "local_only": True},
+            # local_only without a key is a local brain, which moves the changing part of the
+            # prompt into the messages; tests look for it in the system prompt.
+            "agent": {"max_steps": 3, "careful": False, "local_only": True,
+                      "stable_prompt": "off"},
             "router": {"enabled": True, "config_path": "configs/router.yaml"},
             "mcp": {"enabled": False, "servers": []},
             "memory": {"enabled": False},
@@ -138,3 +206,38 @@ def sidecar_client(monkeypatch: pytest.MonkeyPatch) -> Generator[Any, None, None
 
     with TestClient(server.app) as client:
         yield client
+
+
+@pytest.fixture(autouse=True)
+def _isolated_mode(tmp_path_factory: pytest.TempPathFactory,
+                   monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Each test has its own mode file and no configured default, so none reads the repo's data
+    dir or what an earlier test left."""
+    from aether.core import mode
+
+    path = tmp_path_factory.mktemp("mode") / "mode.json"
+    monkeypatch.setattr(mode, "path", lambda: path)
+    mode.set_default(None)
+    yield
+    mode.set_default(None)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a Background run and its borrower read from the machine (the front app, the running
+    apps, the pointer, the idle time, which app opens a file) is by default what it is without a
+    Mac. Nothing is brought to the front and no input is posted, also when a test forgets to
+    replace the keyboard. A test that needs a value sets its own fake."""
+    from aether.effectors import apps, executor, system
+    from aether.effectors import input as kbd
+    from aether.perception import accessibility, screen
+
+    monkeypatch.setattr(accessibility, "frontmost_app",
+                        lambda: {"name": "", "pid": -1, "bundle": ""})
+    monkeypatch.setattr(accessibility, "list_running_apps", lambda: [])     # and resolve_app
+    monkeypatch.setattr(screen, "cursor_position", lambda: None)
+    monkeypatch.setattr(executor, "user_idle_seconds", lambda: 0.0)
+    monkeypatch.setattr(executor, "_activate", lambda _pid: False)
+    monkeypatch.setattr(kbd, "CGEventPost", lambda *_event: None, raising=False)
+    monkeypatch.setattr(system, "default_app", lambda _target: "")
+    monkeypatch.setattr(apps, "bundle_id", lambda _name: "")

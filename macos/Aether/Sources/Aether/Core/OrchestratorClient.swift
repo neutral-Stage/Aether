@@ -10,11 +10,14 @@ enum SidecarEvent {
     case stopped
     case ping
     /// `grant`: what "allow for this conversation" would cover, or "" when not offered.
-    case confirmRequest(requestId: String, description: String, grant: String)
+    /// `voiceOK`: Live may take a spoken yes for it. False when no Live session asks.
+    case confirmRequest(requestId: String, description: String, grant: String, voiceOK: Bool)
     /// An outgoing message to approve, with fields the user can edit first.
-    case draftRequest(requestId: String, description: String, fields: [DraftField])
+    case draftRequest(requestId: String, description: String, fields: [DraftField], voiceOK: Bool)
     case fleet([String: Any])
-    case runRequest(goal: String)   // proactive trigger auto-run (Phase 11)
+    /// The sidecar asks for a run: a trigger's goal (Phase 11), or the rest of a guide ("do it
+    /// for me"), which has a `guideId`.
+    case runRequest(goal: String, source: String?, guideId: String?)
     case question(requestId: String, question: String, options: [String])  // ask_user
     case session(String)            // conversation id for follow-ups
     case step([String: Any])        // tool_call / tool_result / screenshot / text / plan
@@ -24,6 +27,29 @@ enum SidecarEvent {
     case token(step: Int, text: String)           // an agent run's reply as it streams
     case talkToken(id: String, text: String)      // a talk answer as it streams (tags removed)
     case talkDone(id: String, answer: String)
+    /// A confirmation or question is over (see `WaitingRequests`). Only on /events.
+    case requestOver(requestId: String)
+    /// A task that Live started is over. Only on /events.
+    case liveTaskDone(result: String)
+    /// What Aether is doing and where. Only on /events.
+    case companion(CompanionEvent)
+    /// The mode in effect: first on every /events stream, then whenever it changes.
+    case modeChanged(AgentMode, source: String)
+    /// A new /events stream is open. Comes before any event of that stream.
+    case eventsStreamOpened
+    /// The /events stream that was open has ended. Comes once for each `eventsStreamOpened`.
+    case eventsStreamClosed
+
+    /// The result in a run's last event, when Live started that run.
+    static func liveTaskResult(_ obj: [String: Any]) -> String? {
+        guard let type = obj["type"] as? String,
+              let runId = obj["run_id"] as? String, runId.hasPrefix("live-") else { return nil }
+        switch type {
+        case "done": return obj["result"] as? String ?? "Done."
+        case "error": return obj["message"] as? String ?? "Unknown error"
+        default: return nil
+        }
+    }
 
     /// Events carried by one SSE `data:` object from POST /run (unknown types → none).
     static func parse(_ obj: [String: Any], fallbackGoal: String) -> [SidecarEvent] {
@@ -41,7 +67,17 @@ enum SidecarEvent {
         case "fleet":
             out.append(.fleet(obj))
         case "run_request":
-            if let g = obj["goal"] as? String { out.append(.runRequest(goal: g)) }
+            if let g = obj["goal"] as? String {
+                out.append(.runRequest(goal: g, source: obj["source"] as? String,
+                                       guideId: obj["guide_id"] as? String))
+            }
+        case "companion":
+            if let event = CompanionEvent(json: obj) { out.append(.companion(event)) }
+        case "mode":
+            if let mode = obj["mode"] as? String {
+                out.append(.modeChanged(AgentMode(reported: mode),
+                                        source: obj["source"] as? String ?? ""))
+            }
         case "done":
             if let sid = obj["session_id"] as? String { out.append(.session(sid)) }
             var world: WorldSnapshot?
@@ -59,12 +95,15 @@ enum SidecarEvent {
         case "confirm_request":
             let rid = obj["request_id"] as? String ?? ""
             let text = obj["description"] as? String ?? "Proceed?"
+            let voiceOK = obj["voice_ok"] as? Bool ?? false
             let fields = (obj["draft"] as? [[String: Any]] ?? []).compactMap(DraftField.parse)
             if fields.isEmpty {
                 out.append(.confirmRequest(requestId: rid, description: text,
-                                           grant: obj["grant"] as? String ?? ""))
+                                           grant: obj["grant"] as? String ?? "",
+                                           voiceOK: voiceOK))
             } else {
-                out.append(.draftRequest(requestId: rid, description: text, fields: fields))
+                out.append(.draftRequest(requestId: rid, description: text, fields: fields,
+                                         voiceOK: voiceOK))
             }
         case "question":
             // The agent's own copy of the event has no request id and cannot be
@@ -106,6 +145,69 @@ enum SidecarEvent {
             break
         }
         return out
+    }
+}
+
+/// Notices when a confirmation or question was answered somewhere else (a spoken yes in
+/// Live) or timed out. The sidecar sends no event for that, but a run does nothing while it
+/// waits for the user, so its next event means that it no longer does.
+struct WaitingRequests {
+    private var requestIds: [String: String] = [:]     // by run id
+
+    /// Takes the events of /events in order. Returns the request that is over, if any.
+    mutating func observe(_ obj: [String: Any]) -> String? {
+        guard let type = obj["type"] as? String,
+              let runId = obj["run_id"] as? String, !runId.isEmpty else { return nil }
+        switch type {
+        case "confirm_request", "question":
+            // The agent's own copy of a question has no request id.
+            guard let requestId = obj["request_id"] as? String, !requestId.isEmpty else {
+                return nil
+            }
+            let earlier = requestIds[runId]
+            requestIds[runId] = requestId
+            return earlier
+        case "tool_call", "tool_result", "token", "done", "error":
+            return requestIds.removeValue(forKey: runId)
+        default:
+            return nil
+        }
+    }
+}
+
+/// What a Live session started now would send, and to whom (GET /live/disclosure).
+struct LiveDisclosure {
+    let brain: String
+    /// One line, e.g. "Mic and screen → OpenAI" or "Stays on this Mac".
+    let summary: String
+    let destinations: [(name: String, gets: [String], local: Bool)]
+    let consented: Bool
+    /// Names these destinations. Sent back with the answer, so that it counts for no others.
+    let key: String
+
+    /// Nil when any of it can't be read: what is missing would not be disclosed.
+    static func parse(_ data: Data) -> LiveDisclosure? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let brain = json["brain"] as? String,
+              let summary = json["summary"] as? String,
+              let key = json["key"] as? String,
+              let rows = json["destinations"] as? [[String: Any]] else { return nil }
+        var destinations: [(name: String, gets: [String], local: Bool)] = []
+        for row in rows {
+            guard let name = row["name"] as? String,
+                  let gets = row["gets"] as? [String] else { return nil }
+            destinations.append((name: name, gets: gets, local: row["local"] as? Bool ?? false))
+        }
+        return LiveDisclosure(brain: brain, summary: summary, destinations: destinations,
+                              consented: json["consented"] as? Bool ?? false, key: key)
+    }
+
+    /// "Your voice, your screen, the text of the conversation"
+    static func describe(_ gets: [String]) -> String {
+        let words = ["voice": "your voice", "screen": "your screen",
+                     "text": "the text of the conversation"]
+        let list = gets.map { words[$0] ?? $0 }.joined(separator: ", ")
+        return list.prefix(1).uppercased() + list.dropFirst()
     }
 }
 
@@ -182,6 +284,36 @@ struct RunOptions {
     var stream: Bool = true
     /// Continue this conversation (nil starts a new one).
     var sessionId: String? = nil
+    /// Where the goal came from. Only a typed one can switch to a mode that acts.
+    var origin: GoalOrigin = .typed
+}
+
+extension SidecarEvent {
+    /// The run this event came from is over for the app. The sidecar may hold its stream open
+    /// a while longer (a stopped run that still winds down), with nothing more on it.
+    var endsRun: Bool {
+        switch self {
+        case .done, .error, .stopped:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Which stream of `run` is the latest. One that has ended may say "not running" only if no
+/// newer one has begun since, or it would say so about the newer one.
+struct StreamTurns {
+    private(set) var latest = 0
+
+    mutating func begin() -> Int {
+        latest += 1
+        return latest
+    }
+
+    func isLatest(_ turn: Int) -> Bool {
+        turn == latest
+    }
 }
 
 @MainActor
@@ -191,6 +323,7 @@ final class OrchestratorClient: ObservableObject {
     @Published var healthOK = false
 
     private var streamTask: Task<Void, Never>?
+    private var turns = StreamTurns()
 
     private func applySidecarAuth(_ request: inout URLRequest) {
         if let token = AetherConfig.sidecarBearerToken {
@@ -295,6 +428,30 @@ final class OrchestratorClient: ObservableObject {
         } catch {
             return nil
         }
+    }
+
+    // MARK: Live
+
+    func fetchLiveConfig() async -> LiveSettings? {
+        guard let (data, response) = try? await URLSession.shared.data(
+                for: sessionsRequest("config/live")),
+              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        return LiveSettings.parse(data)
+    }
+
+    /// Nil when the sidecar can't be reached, or when Live can't run (starting it says why).
+    func fetchLiveDisclosure() async -> LiveDisclosure? {
+        guard let (data, response) = try? await URLSession.shared.data(
+                for: sessionsRequest("live/disclosure")),
+              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        return LiveDisclosure.parse(data)
+    }
+
+    /// Record the user's yes to the disclosure with this key. False when it was not recorded,
+    /// as when Live would send to others by now.
+    func acceptLiveConsent(key: String) async -> Bool {
+        let reply = try? await postJSON("live/consent", ["accept": true, "key": key])
+        return reply?["consented"] as? Bool == true
     }
 
     func submitConfirmation(requestId: String, approved: Bool,
@@ -402,6 +559,18 @@ final class OrchestratorClient: ObservableObject {
 
     // MARK: dictation and select-and-transform
 
+    /// What to tell the user when the sidecar refused a request: the sentence in its error body
+    /// (`structured_error` in sidecar/errors.py), else `fallback`. Never the body itself.
+    nonisolated static func errorMessage(fromBody data: Data, fallback: String) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return fallback
+        }
+        let error = obj["error"] as? [String: Any]
+        if let message = error?["message"] as? String, !message.isEmpty { return message }
+        if let detail = obj["detail"] as? String, !detail.isEmpty { return detail }
+        return fallback
+    }
+
     private func postJSON(_ path: String, _ body: [String: Any],
                           timeout: TimeInterval = 30) async throws -> [String: Any] {
         var request = sessionsRequest(path, method: "POST")
@@ -413,6 +582,23 @@ final class OrchestratorClient: ObservableObject {
         guard let http = response as? HTTPURLResponse, (200 ... 299).contains(http.statusCode) else {
             let detail = obj["detail"] as? String ?? String(data: data, encoding: .utf8) ?? "failed"
             throw NSError(domain: "Aether", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
+        }
+        return obj
+    }
+
+    /// Like `postJSON`, but the error's code is the HTTP status.
+    private func putJSON(_ path: String, _ body: [String: Any]) async throws -> [String: Any] {
+        var request = sessionsRequest(path, method: "PUT")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        guard (200 ... 299).contains(http.statusCode) else {
+            let detail = Self.errorMessage(fromBody: data,
+                                           fallback: "Aether's engine refused the request.")
+            throw NSError(domain: "Aether", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: detail])
         }
         return obj
     }
@@ -634,6 +820,29 @@ final class OrchestratorClient: ObservableObject {
             throw NSError(domain: "Aether", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
         }
         return obj["deleted"] as? Int ?? 0
+    }
+
+    // MARK: mode
+
+    /// The mode in effect (GET /mode).
+    func getMode() async throws -> AgentMode {
+        let (data, response) = try await URLSession.shared.data(for: sessionsRequest("mode"))
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.badServerResponse)
+        }
+        return AgentMode(reported: obj["mode"])
+    }
+
+    /// Changes the mode (PUT /mode) and returns the one in effect after it. `source`: menu,
+    /// typed, voice or auto. Throws `ModeError.refused` when that source may not set this mode.
+    func setMode(_ mode: AgentMode, source: String) async throws -> AgentMode {
+        do {
+            let obj = try await putJSON("mode", ["mode": mode.rawValue, "source": source])
+            return AgentMode(reported: obj["mode"])
+        } catch let error as NSError where error.domain == "Aether" && error.code == 403 {
+            throw ModeError.refused(error.localizedDescription)
+        }
     }
 
     // MARK: integrations
@@ -866,7 +1075,9 @@ final class OrchestratorClient: ObservableObject {
         }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
+            let msg = Self.errorMessage(fromBody: data,
+                                        fallback: "The coding agents did not answer.")
+            throw NSError(domain: "Aether", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
@@ -901,7 +1112,7 @@ final class OrchestratorClient: ObservableObject {
         applySidecarAuth(&request)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200 ... 299).contains(http.statusCode) else {
-            let msg = String(data: data, encoding: .utf8) ?? "Replay failed"
+            let msg = Self.errorMessage(fromBody: data, fallback: "Replay failed")
             throw NSError(domain: "Aether", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1057,17 +1268,19 @@ final class OrchestratorClient: ObservableObject {
         onEvent: @escaping (SidecarEvent) -> Void
     ) {
         streamTask?.cancel()
+        let turn = turns.begin()
         isRunning = true
         lastError = nil
 
         streamTask = Task {
             defer {
                 Task { @MainActor in
-                    self.isRunning = false
+                    if self.turns.isLatest(turn) { self.isRunning = false }
                 }
             }
             do {
-                try await self.streamRun(goal: goal, options: options, onEvent: onEvent)
+                try await self.streamRun(goal: goal, options: options, turn: turn,
+                                         onEvent: onEvent)
             } catch {
                 await MainActor.run {
                     self.lastError = error.localizedDescription
@@ -1086,9 +1299,12 @@ final class OrchestratorClient: ObservableObject {
 
     /// Persistent subscribe-only stream for proactive/global events (Phase 11).
     /// Reconnects after drops (e.g. a sidecar restart). Delivers run_request,
-    /// say, and fleet events that fire outside any /run.
+    /// say, and fleet events that fire outside any /run, and the companion and
+    /// mode events. Each stream it opens starts with `eventsStreamOpened` and
+    /// ends with `eventsStreamClosed`, however it ends.
     func subscribeEvents(onEvent: @escaping (SidecarEvent) -> Void) async {
         let url = AetherConfig.sidecarBaseURL.appendingPathComponent("events")
+        var waiting = WaitingRequests()
         while !Task.isCancelled {
             do {
                 var request = URLRequest(url: url)
@@ -1100,6 +1316,8 @@ final class OrchestratorClient: ObservableObject {
                     try await Task.sleep(nanoseconds: 2_000_000_000)
                     continue
                 }
+                onEvent(.eventsStreamOpened)
+                defer { onEvent(.eventsStreamClosed) }
                 for try await line in bytes.lines {
                     try Task.checkCancellation()
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1108,12 +1326,16 @@ final class OrchestratorClient: ObservableObject {
                     guard let data = jsonStr.data(using: .utf8),
                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                           let type = obj["type"] as? String else { continue }
+                    if let requestId = waiting.observe(obj) {
+                        onEvent(.requestOver(requestId: requestId))
+                    }
+                    if let result = SidecarEvent.liveTaskResult(obj) {
+                        onEvent(.liveTaskDone(result: result))
+                    }
                     switch type {
                     case "guide_step", "guide_done", "talk_token", "talk_done",
-                         "confirm_request", "question":
+                         "confirm_request", "question", "run_request", "companion", "mode":
                         for event in SidecarEvent.parse(obj, fallbackGoal: "") { onEvent(event) }
-                    case "run_request":
-                        if let g = obj["goal"] as? String { onEvent(.runRequest(goal: g)) }
                     case "say":
                         if let t = obj["text"] as? String { onEvent(.say(t)) }
                     case "fleet":
@@ -1132,6 +1354,7 @@ final class OrchestratorClient: ObservableObject {
     private func streamRun(
         goal: String,
         options: RunOptions,
+        turn: Int,
         onEvent: @escaping (SidecarEvent) -> Void
     ) async throws {
         let url = AetherConfig.sidecarBaseURL.appendingPathComponent("run")
@@ -1146,6 +1369,7 @@ final class OrchestratorClient: ObservableObject {
             "local_only": options.localOnly,
             "stream": options.stream,
             "narrate": false,
+            "origin": options.origin.rawValue,
         ]
         if let sessionId = options.sessionId { body["session_id"] = sessionId }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -1179,7 +1403,10 @@ final class OrchestratorClient: ObservableObject {
                   obj["type"] is String else { continue }
 
             let events = SidecarEvent.parse(obj, fallbackGoal: goal)
+            let ends = events.contains { $0.endsRun }
             await MainActor.run {
+                // Not running from the run's last event on, not only once the stream closes.
+                if ends, self.turns.isLatest(turn) { self.isRunning = false }
                 for event in events { onEvent(event) }
             }
         }

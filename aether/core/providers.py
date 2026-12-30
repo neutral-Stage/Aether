@@ -16,6 +16,8 @@ from .llm import (
 
 log = logging.getLogger(__name__)
 
+DEFAULT_LOCAL_ENDPOINT = "http://localhost:11434/api/chat"
+
 # Env var names used by provider entries in configs/router.yaml
 KNOWN_API_KEY_ENVS = (
     "ANTHROPIC_API_KEY",
@@ -117,7 +119,7 @@ def create_client(
 
     if backend == "http":
         return LocalHTTPClient(
-            endpoint=str(role_cfg.get("endpoint", "http://localhost:11434/api/chat")),
+            endpoint=str(role_cfg.get("endpoint", DEFAULT_LOCAL_ENDPOINT)),
             model=model or "llama3.2:3b",
             max_tokens=max_tokens,
             temperature=temperature,
@@ -171,6 +173,24 @@ def create_client(
     return None
 
 
+def endpoint_url(role_cfg: dict[str, Any]) -> str:
+    """Where the client ``create_client`` builds for this config sends to; "" for a
+    provider whose client has its address built in (always a cloud one)."""
+    backend = str(role_cfg.get("backend", "anthropic")).lower()
+    if backend == "http":
+        return str(role_cfg.get("endpoint") or DEFAULT_LOCAL_ENDPOINT)
+    if backend in {"openai", "openai_compatible"}:
+        return str(role_cfg.get("base_url") or "")
+    return ""
+
+
+def is_usable(role_cfg: dict[str, Any], api_keys: dict[str, str | None]) -> bool:
+    """Would ``create_client`` build a client for this config: it has a key, or needs none."""
+    backend = str(role_cfg.get("backend", "anthropic")).lower()
+    return bool(backend == "http" or resolve_api_key(role_cfg, api_keys)
+                or is_loopback_url(endpoint_url(role_cfg)))
+
+
 def has_cloud_backend(router_raw: dict[str, Any], api_keys: dict[str, str | None] | None = None) -> bool:
     """True if the frontier or vision role has a usable backend.
 
@@ -185,8 +205,6 @@ def has_cloud_backend(router_raw: dict[str, Any], api_keys: dict[str, str | None
             continue
         if backend == "ocr_only":
             continue
-        if resolve_api_key(cfg, keys):
-            return True
-        if backend in {"openai", "openai_compatible"} and is_loopback_url(str(cfg.get("base_url") or "")):
+        if is_usable(cfg, keys):
             return True
     return False

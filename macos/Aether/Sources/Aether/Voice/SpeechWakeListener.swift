@@ -29,7 +29,8 @@ enum WakeCommand {
 
 /// On-device wake word: Apple's speech recognizer with on-device recognition only,
 /// so audio never leaves the Mac. "Hey Aether, open my Downloads" runs as soon as
-/// the words stop changing; "Hey Aether" alone waits a few seconds for the request.
+/// the words stop changing; "Hey Aether" alone waits a few seconds for the request, or
+/// is a command by itself (an empty one) when `wakeAloneIsEnough`.
 /// Recognition sessions are restarted every 55 s (the recognizer's limit is about a
 /// minute) and whenever one ends early.
 @MainActor
@@ -38,8 +39,12 @@ final class SpeechWakeListener {
     /// True while Aether should not listen (speaking, recording, running).
     var isBusy: () -> Bool = { false }
 
+    /// True when "Hey Aether" does something with no request after it (it starts Live).
+    var wakeAloneIsEnough: () -> Bool = { false }
+
     static let stableSeconds: TimeInterval = 1.2
     static let waitForCommandSeconds: TimeInterval = 6
+    static let wakeAloneSeconds: TimeInterval = 2
     static let sessionSeconds: TimeInterval = 55
 
     private let stt: STTBridge
@@ -89,9 +94,13 @@ final class SpeechWakeListener {
                 let command = pendingCommand
                 endSession()
                 onCommand?(command)
-            } else if pendingCommand.isEmpty,
-                      now.timeIntervalSince(heard) >= Self.waitForCommandSeconds {
-                endSession()
+            } else if pendingCommand.isEmpty {
+                let enough = wakeAloneIsEnough()
+                let wait = enough ? Self.wakeAloneSeconds : Self.waitForCommandSeconds
+                if now.timeIntervalSince(heard) >= wait {
+                    endSession()
+                    if enough { onCommand?("") }
+                }
             }
         } else if now.timeIntervalSince(sessionStarted) >= Self.sessionSeconds {
             endSession()          // the next tick starts a fresh one

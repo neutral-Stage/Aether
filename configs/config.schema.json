@@ -25,10 +25,16 @@
     "agent": {
       "type": "object",
       "properties": {
+        "mode": { "enum": ["dry_run", "background", "drive", "guide"] },
+        "background_wait_s": { "type": "number", "minimum": 0 },
+        "dry_run_max_steps": { "type": "integer", "minimum": 1 },
         "max_steps": { "type": "integer", "minimum": 1, "maximum": 100 },
         "cost_cap_usd": { "type": "number", "minimum": 0 },
         "context_budget_chars": { "type": "integer", "minimum": 0 },
         "fast_router": { "type": "boolean" },
+        "early_actions": { "type": "boolean" },
+        "stable_prompt": { "enum": ["auto", "on", "off", true, false] },
+        "warm_local": { "type": "boolean" },
         "careful": { "type": "boolean" },
         "narrate": { "type": "boolean" },
         "local_only": { "type": "boolean" },
@@ -185,6 +191,20 @@
         "barge_in": { "type": "boolean" },
         "vad_energy_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
         "speculative_talk": { "type": "boolean" }
+      }
+    },
+    "live": {
+      "type": "object",
+      "description": "Live mode: a hands-free voice and screen session",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "brain": { "enum": ["auto", "realtime", "pipeline"] },
+        "idle_end_seconds": { "type": "number", "minimum": 0 },
+        "end_of_speech_ms": { "type": "number", "minimum": 100, "maximum": 10000 },
+        "wake_starts_live": { "type": "boolean" },
+        "screen": { "enum": ["on_turn", "on_request"] },
+        "voice_approval": { "enum": ["safe", "most"] },
+        "voice_answer_seconds": { "type": "number", "minimum": 5 }
       }
     },
     "beta": {

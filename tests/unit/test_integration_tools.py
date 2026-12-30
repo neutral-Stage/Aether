@@ -7,7 +7,9 @@ import pytest
 
 from aether import integrations
 from aether.integrations import apple
+from aether.effectors.applescript import AppleScriptResult
 from aether.ipc import native_effector
+from aether.perception import accessibility as ax
 from aether.tools import integration_tools as it
 from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
 
@@ -193,3 +195,57 @@ class TestAppleScriptTools:
                                  "snippet": "see you"}])
         out = DEFAULT_REGISTRY.dispatch("mail_search", {"query": "x"}, AgentContext())
         assert "<mail>" in out and "see you" in out
+
+
+SEARCHES = [("notes_search", "notes", "Notes", "com.apple.Notes"),
+            ("mail_search", "mail", "Mail", "com.apple.mail")]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("tool", "integration", "app", "bundle"), SEARCHES)
+class TestSearchesStartNoApp:
+    """Asking a closed app through AppleScript starts it, which Dry-run and Guide must not."""
+
+    @pytest.fixture
+    def search(self, monkeypatch, tool, integration):  # noqa: ANN001, ANN201
+        _enable(integration)
+        self.scripts = 0
+
+        def script(_source, _args, timeout=10):  # noqa: ANN001, ANN202
+            self.scripts += 1
+            return AppleScriptResult(0, chr(31).join(["Found it", "sam", "today", "text"]), "")
+
+        monkeypatch.setattr(apple, "run_applescript_args", script)
+
+        def run(mode: str, *running: tuple[str, str]) -> str:
+            monkeypatch.setattr(ax, "list_running_apps", lambda: [
+                {"name": name, "pid": 1, "bundle": bundle, "active": False}
+                for name, bundle in running])
+            return DEFAULT_REGISTRY.dispatch(tool, {"query": "x"}, AgentContext(mode=mode))
+        return run
+
+    @pytest.mark.parametrize("mode", ["dry_run", "guide"])
+    def test_a_closed_app_stays_closed(self, search, mode, app, bundle) -> None:  # noqa: ANN001
+        assert search(mode) == f"{app} is not open."
+        # Another app with that word in its name does not count.
+        assert search(mode, (f"Proton {app}", "com.example.other")) == f"{app} is not open."
+        assert self.scripts == 0
+
+    @pytest.mark.parametrize("mode", ["dry_run", "guide"])
+    def test_an_open_app_is_searched(self, search, mode, app, bundle) -> None:  # noqa: ANN001
+        # Found by its bundle id: its name can be in another language.
+        assert "Found it" in search(mode, ("Un nom", bundle))
+        assert self.scripts == 1
+
+    @pytest.mark.parametrize("mode", ["background", "drive"])
+    def test_the_acting_modes_search_either_way(self, search, mode, app, bundle) -> None:  # noqa: ANN001
+        assert "Found it" in search(mode)
+        assert "Found it" in search(mode, (app, bundle))
+        assert self.scripts == 2
+
+
+@pytest.mark.unit
+def test_a_search_that_is_turned_off_says_so_first(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(ax, "list_running_apps", lambda: [])
+    out = DEFAULT_REGISTRY.dispatch("mail_search", {"query": "x"}, AgentContext(mode="guide"))
+    assert "connect it in the Aether window" in out

@@ -249,11 +249,29 @@ voice:
   vad_energy_threshold: 0.02   # mic RMS threshold for barge-in detection
   speculative_talk: true       # talk mode: start the model on a settled partial, before you let go
 
+# Live mode: a hands-free session that keeps listening, sees the screen and talks
+# back (docs/LIVE.md). Asks for consent on the first start.
+live:
+  enabled: true                # show the Live control; nothing listens until started
+  brain: auto                  # auto (realtime with an OpenAI key, else pipeline) | realtime | pipeline
+  idle_end_seconds: 120        # end after this long with nothing said (0 = never)
+  end_of_speech_ms: 700        # pipeline: this much quiet ends what you say
+  wake_starts_live: true       # "Hey Aether" starts Live (speech and porcupine engines only)
+  screen: on_turn              # on_turn | on_request (only when the assistant asks to look)
+  voice_approval: most         # safe | most: what a spoken yes may approve (never money)
+  voice_answer_seconds: 30     # a spoken yes or no counts this long after the prompt, then click
+
 agent:
+  mode: drive                  # until you switch: dry_run | background | drive | guide
+  background_wait_s: 20        # Background: how long to wait for you to pause before giving up on an action
+  dry_run_max_steps: 12        # Dry-run: cap on model turns per task
   max_steps: 40                # safety cap on model turns per task
   cost_cap_usd: 2.0            # stop a task once its estimated model cost reaches this (0 = no cap)
   context_budget_chars: 60000  # collapse the oldest tool output past this much text
   fast_router: true            # open/quit apps, folders, volume, 'what app is this' without a model call
+  early_actions: true          # start a reply's tool calls while the model is still writing the rest
+  stable_prompt: "auto"        # same prompt through a run, so a local model reuses its cache: auto (local brain only) | on | off
+  warm_local: true             # load a local model at startup and when Live starts
   careful: false               # true => confirm before EVERY action
   narrate: true                # speak a short line before each action
   local_only: false            # true => prefer local model; cloud fallback if unavailable

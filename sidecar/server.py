@@ -12,6 +12,8 @@ Endpoints:
   POST /stt             transcribe base64 WAV (Groq Whisper or OpenAI)
   POST /tts             synthesize speech (Groq Orpheus TTS)
   POST /tts/stream      chunked/streaming TTS (Phase 10)
+  GET  /mode            the mode in effect; PUT /mode changes it (dry_run, background,
+                        drive, guide)
   GET  /config/voice    voice engine settings from config.yaml
   GET  /config/mcp      sanitized MCP server list (Phase 10)
   POST /config/mcp/reload  reload MCP sessions (Phase 10)
@@ -21,11 +23,14 @@ Endpoints:
   POST /metrics/stop    STOP latency from Swift (Phase 12)
   POST /crash-report    opt-in crash reports (Phase 12)
   WS   /voice/realtime  OpenAI Realtime API bridge (Phase 10 beta)
+  WS   /live            hands-free Live session (docs/LIVE.md), with
+                        /live/status, /live/disclosure, /live/consent, /config/live
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import logging
 import tempfile
@@ -33,9 +38,10 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -44,6 +50,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from aether.core.config import load_config
+from aether.core import mode as mode_ctl
 from aether.core import stop as stop_ctl
 from aether.core.orchestrator import Agent
 from aether.core.metrics import MetricsCollector
@@ -56,6 +63,7 @@ from aether.tools.mcp_client import MCPClient, get_active_mcp_client, set_active
 from .auth import cors_origins, require_auth
 from .errors import redact_error_message, structured_error
 from .hud_bridge import StreamingHUD, patch_agent_for_sidecar
+from . import companion
 from . import confirmation
 from . import percept_store
 from .rate_limit import get_limiter
@@ -111,9 +119,16 @@ from .screen_memory_api import router as _screen_memory_router  # noqa: E402
 from .hints_api import router as _hints_router  # noqa: E402
 from .meetings_api import router as _meetings_router  # noqa: E402
 from .integrations_api import router as _integrations_router  # noqa: E402
+from .live_api import router as _live_router  # noqa: E402
+from . import live_api  # noqa: E402
+from .mode_api import router as _mode_router  # noqa: E402
+from . import mode_api  # noqa: E402
+from . import instant_api  # noqa: E402
 from . import screen_memory_api  # noqa: E402
 from . import questions  # noqa: E402
+from . import warm  # noqa: E402
 from aether.core import session_grants  # noqa: E402
+from aether.live.session import LiveBusy, TaskHandle  # noqa: E402
 from aether.core import cost_history  # noqa: E402
 from . import session_store  # noqa: E402
 
@@ -132,19 +147,40 @@ app.include_router(_screen_memory_router)
 app.include_router(_hints_router)
 app.include_router(_meetings_router)
 app.include_router(_integrations_router)
+app.include_router(_live_router)
+app.include_router(_mode_router)
 
 
 @app.on_event("startup")
 async def _fleet_startup() -> None:
+    companion.set_loop(asyncio.get_running_loop())
     _register_fleet_sink(asyncio.get_running_loop(), _broadcast)
     _register_apps_sink(asyncio.get_running_loop(), _broadcast)
     _reconcile_persisted_state()
+    _set_default_mode()
     MetricsCollector.get().on_run_end = cost_history.record
     try:
         if screen_memory_api.start_if_enabled():
             log.info("screen memory is recording (screen_memory.enabled)")
     except Exception:  # noqa: BLE001 — never block startup
         log.warning("screen memory did not start", exc_info=True)
+    asyncio.get_running_loop().run_in_executor(None, _warm_up)     # not waited for
+
+
+def _set_default_mode() -> None:
+    """Tell the mode module the configured ``agent.mode``, once."""
+    try:
+        mode_ctl.set_default(mode_ctl.default_mode(load_config(validate=False)))
+    except Exception:  # noqa: BLE001 — a broken setting must not make Aether act more
+        log.warning("could not read agent.mode; the default is Dry-run", exc_info=True)
+        mode_ctl.set_default("dry_run")
+
+
+def _warm_up() -> None:
+    try:
+        warm.warm_local(load_config(validate=False))
+    except Exception:  # noqa: BLE001 — a config that cannot be read shows up elsewhere
+        log.debug("no warm-up at startup", exc_info=True)
 
 
 def _reconcile_persisted_state() -> None:
@@ -210,6 +246,12 @@ class RunRequest(BaseModel):
     max_steps: int | None = None
     # Continue this conversation; omitted → a new session is started.
     session_id: str | None = None
+    # Where the goal came from. Only a typed one can switch to a mode that acts.
+    origin: Literal["typed", "spoken", "auto"] = "typed"
+
+
+# A run's origin as the source of a mode change.
+ORIGIN_SOURCE = {"typed": "typed", "spoken": "voice", "auto": "auto"}
 
 
 class STTRequest(BaseModel):
@@ -300,6 +342,8 @@ class RunState:
 
 _run_lock = threading.Lock()
 _event_subscribers: list[asyncio.Queue[dict[str, Any]]] = []
+# The listeners of GET /events also stand here. Companion and mode events go only to these.
+_events_only_subscribers: list[asyncio.Queue[dict[str, Any]]] = []
 _subscribers_lock = asyncio.Lock()
 
 # Default concurrency cap (overridable via config sidecar.max_concurrent_runs).
@@ -377,7 +421,12 @@ def _max_concurrent_runs() -> int:
 
 
 def _run_gate() -> None:
-    """Raise 409 when the concurrency cap is reached."""
+    """Raise 409 when the concurrency cap is reached, while a STOP still takes effect, or in the
+    middle of an instant command."""
+    if _still_stopping():
+        raise HTTPException(409, "The last task is still stopping; try again shortly.")
+    if instant_api.executing():
+        raise HTTPException(409, "Aether is finishing a quick command; try again in a moment.")
     if len(_run_registry.active()) >= _max_concurrent_runs():
         raise HTTPException(409, "Max concurrent runs reached; try again shortly.")
 
@@ -401,23 +450,106 @@ def _run_state_dict(st: RunState) -> dict[str, Any]:
     }
 
 
+def _put_or_evict(queues: list[asyncio.Queue[dict[str, Any]]], event: dict[str, Any]) -> None:
+    """Put ``event`` on each queue. A full one is dropped from both lists, so that its stream
+    ends and the client subscribes again. Call with ``_subscribers_lock`` held."""
+    dead: list[asyncio.Queue] = []
+    for q in queues:
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            dead.append(q)
+    for q in dead:
+        for listed in (_event_subscribers, _events_only_subscribers):
+            if q in listed:
+                listed.remove(q)
+
+
 async def _broadcast(event: dict[str, Any]) -> None:
     async with _subscribers_lock:
-        dead: list[asyncio.Queue] = []
-        for q in _event_subscribers:
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                dead.append(q)
-        for q in dead:
-            if q in _event_subscribers:
-                _event_subscribers.remove(q)
+        _put_or_evict(_event_subscribers, event)
 
 
+async def _send_events_only(event: dict[str, Any]) -> None:
+    """To the listeners of GET /events, and not into the stream of a run."""
+    async with _subscribers_lock:
+        _put_or_evict(_events_only_subscribers, event)
+
+
+_companion_sends: set[asyncio.Task[None]] = set()     # so that none is lost while it runs
+
+
+def _send_companion(event: dict[str, Any]) -> None:
+    """``CompanionFeed``'s way out. Called on the event loop; tasks run in the order made."""
+    task = asyncio.get_running_loop().create_task(_send_events_only(event))
+    _companion_sends.add(task)
+    task.add_done_callback(_companion_sends.discard)
+
+
+companion.configure(send=_send_companion)
 talk_api.set_broadcaster(_broadcast)
 guide_api.set_broadcaster(_broadcast)
 
 
+# Runs that have not returned yet. A stopped run is marked at once, and so is no longer
+# `active()`, but it goes on until it next checks the STOP flag.
+_unfinished_runs: set[str] = set()
+_clear_stop_when_finished = False
+STOP_BLOCKS_SECONDS = 15.0     # a stopped run that takes longer to return is given up on
+
+
+def _still_stopping() -> bool:
+    """Whether a stopped run is still winding down. A new one would lift its STOP."""
+    stopping = False
+    for state in map(_run_registry.get, list(_unfinished_runs)):
+        if state is None or state.status != "stopped":
+            continue
+        if time.time() - (state.finished_at or 0) < STOP_BLOCKS_SECONDS:
+            stopping = True
+        else:
+            # It hangs. Better that it may wake up one day than that nothing can run until then.
+            _unfinished_runs.discard(state.run_id)
+            _tell_companion_ended(state.run_id, "stopped")
+            log.warning("run %s has not returned since it was stopped; no longer waiting for it",
+                        state.run_id)
+    return stopping
+
+
+def _tracks_unfinished(run):  # noqa: ANN001, ANN202
+    @functools.wraps(run)
+    async def tracked(run_id: str, *args: Any, **kwargs: Any) -> None:
+        _unfinished_runs.add(run_id)
+        try:
+            await run(run_id, *args, **kwargs)
+        finally:
+            _unfinished_runs.discard(run_id)
+            _clear_stop_if_waiting()
+    return tracked
+
+
+def _tell_companion_ended(run_id: str, status: str) -> None:
+    companion.tell(lambda feed: feed.run_ended(run_id, status))
+
+
+def _tells_the_companion_when_over(run):  # noqa: ANN001, ANN202
+    """However the run ends, also before or without its agent."""
+    @functools.wraps(run)
+    async def told(run_id: str, *args: Any, **kwargs: Any) -> None:
+        ended = "stopped"     # when it is cancelled
+        try:
+            await run(run_id, *args, **kwargs)
+            state = _run_registry.get(run_id)
+            ended = state.status if state and state.status in ("error", "stopped") else "done"
+        except Exception:
+            ended = "error"
+            raise
+        finally:
+            _tell_companion_ended(run_id, ended)
+    return told
+
+
+@_tracks_unfinished
+@_tells_the_companion_when_over
 async def _run_agent_task(
     run_id: str,
     goal: str,
@@ -430,8 +562,10 @@ async def _run_agent_task(
     loop: asyncio.AbstractEventLoop,
     session_id: str | None = None,
 ) -> None:
-    state = RunState(run_id=run_id, goal=goal)
-    _run_registry.register(state)
+    state = _run_registry.get(run_id)
+    if state is None:     # a Live task is registered before it gets here
+        state = RunState(run_id=run_id, goal=goal)
+        _run_registry.register(state)
     _persist_run(state)
 
     cfg = load_config()
@@ -444,14 +578,24 @@ async def _run_agent_task(
     cfg.raw.setdefault("hud", {})["enabled"] = False
     if narrate:
         cfg.raw.setdefault("agent", {})["narrate"] = True
+    # Read once the run is registered: a switch from here on finds the run and stops it.
+    run_mode = mode_ctl.current(cfg)
+    mode_ctl.pin(cfg, run_mode)
+    companion.tell(lambda feed: feed.run_started(run_id, run_mode))
+    # Before the agent is built, so that a stream has its first event at once.
+    await _broadcast({"type": "run_start", "run_id": run_id, "goal": goal,
+                      "session_id": session_id, "mode": run_mode})
 
     stream_summary = percept_store.summary_for_context()
     # Per-run HUD so concurrent runs don't fight over one bound queue.
     hud = StreamingHUD()
+    init_started = time.perf_counter()
     agent = Agent(cfg, hud=hud)
+    MetricsCollector.get().observe("agent_init_ms", (time.perf_counter() - init_started) * 1000)
     if stream_summary:
         agent.world.set_screen_stream(stream_summary)
     patch_agent_for_sidecar(agent, hud, event_queue, loop, run_id=run_id)
+    agent.start_guide_async = guide_api.begin_guide
     if session_id:
         agent.session_grants = session_grants.for_session(session_id)
     history: list[dict[str, str]] = []
@@ -466,34 +610,47 @@ async def _run_agent_task(
     # Global STOP is a panic button: only reset it when starting a run with no
     # other run in flight, so a new run can't clear a sibling's pending STOP.
     # The reset itself happens inside agent.run_async (single source of truth).
-    reset_stop = len(_run_registry.active()) <= 1  # this run is already registered
-    await _broadcast({"type": "run_start", "run_id": run_id, "goal": goal,
-                      "session_id": session_id})
+    reset_stop = (len(_run_registry.active()) <= 1  # this run is already registered
+                  and not _still_stopping())
 
     async def pump_events() -> None:
+        """The run's one way to its listeners: each event once, in the order it was handed
+        over, up to and with the run's last one."""
         while True:
+            event = await event_queue.get()
             try:
-                event = await asyncio.wait_for(event_queue.get(), timeout=0.25)
-            except asyncio.TimeoutError:
-                if state.status != "running":
-                    break
-                continue
-            if event.get("type") == "hud":
-                state.last_hud = {k: v for k, v in event.items() if k != "type"}
-                try:
-                    state.world_snapshot = agent.world.snapshot()
-                except Exception:
-                    pass
-            await _broadcast(event)
+                if event.get("type") == "hud":
+                    state.last_hud = {k: v for k, v in event.items() if k != "type"}
+                    try:
+                        state.world_snapshot = agent.world.snapshot()
+                    except Exception:
+                        pass
+                # Each says whose it is, also what is said and the HUD, so a stream knows its own.
+                await _broadcast(event if "run_id" in event else {**event, "run_id": run_id})
+            except Exception:  # noqa: BLE001 (one event that cannot be sent must not end the rest)
+                log.warning("could not send an event of run %s", run_id, exc_info=True)
             if event.get("type") in {"done", "error"}:
                 break
 
     pump_task = asyncio.create_task(pump_events())
 
+    async def send_last(event: dict[str, Any]) -> None:
+        """The run's ``done`` or ``error``, behind all that the run has sent. Its threads hand
+        their events to the loop, so this one takes the same way and stands after them, and the
+        run waits here until the pump has sent it."""
+        if pump_task.done():        # it ended before its time and can take nothing more
+            await _broadcast(event)
+            return
+        loop.call_soon(event_queue.put_nowait, event)
+        await pump_task
+
     try:
-        result = await agent.run_async(goal, run_id=run_id, reset_stop=reset_stop,
-                                       history=history)
-        state.status = "stopped" if getattr(agent.world, "status", "") == "stopped" else "idle"
+        if state.status == "running":
+            result = await agent.run_async(goal, run_id=run_id, reset_stop=reset_stop,
+                                           history=history)
+            state.status = "stopped" if getattr(agent.world, "status", "") == "stopped" else "idle"
+        else:     # stopped before it began: starting now would lift that STOP
+            result = state.result or "Stopped by user."
         state.result = result
         state.finished_at = time.time()
         _persist_run(state)
@@ -508,16 +665,14 @@ async def _run_agent_task(
             "world": state.world_snapshot,
             "session_id": session_id,
         }
-        event_queue.put_nowait(done_event)
-        await _broadcast(done_event)
+        await send_last(done_event)
     except Exception as exc:  # noqa: BLE001
         state.status = "error"
         state.error = str(exc)
         state.finished_at = time.time()
         _persist_run(state)
         err_event = {"type": "error", "run_id": run_id, "message": str(exc)}
-        event_queue.put_nowait(err_event)
-        await _broadcast(err_event)
+        await send_last(err_event)
     finally:
         hud.unbind()
         pump_task.cancel()
@@ -597,6 +752,8 @@ async def replay_skill(
     _auth: None = Depends(require_auth),
 ) -> dict[str, Any]:
     """Replay a skill with substituted parameters (Phase 11, FR-25)."""
+    if not body.via_orchestrator:     # an agent run has the mode by itself
+        mode_api.require_acting()
     store = _skill_store()
     try:
         skill = store.get_skill(skill_id)
@@ -628,7 +785,8 @@ async def replay_skill(
                 "result": done.result if done else None,
             }
 
-        from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
+        from aether.effectors.executor import Borrower
+        from aether.tools.registry import DEFAULT_REGISTRY, AgentContext, mode_of
         from aether.core.world_model import WorldModel
         from aether.core.policy import Policy, PolicyConfig, normalize_file_roots
 
@@ -655,10 +813,20 @@ async def replay_skill(
                 tool=tool,
             )
 
+        # For Background. On the event loop, so it never waits: a step borrows from a user who is
+        # idle right now, or is refused. It works in what an earlier step opened, focused or acted
+        # on, never just in what the user has in front.
+        borrower = Borrower(wait_s=0)
+
+        def _dispatch(tool: str, args: dict[str, Any], step_ctx: AgentContext) -> str:
+            # The mode can change while a step is confirmed.
+            step_ctx.borrower = borrower if mode_of(step_ctx) == "background" else None
+            return DEFAULT_REGISTRY.dispatch(tool, args, step_ctx)
+
         result = await store.replay_async(
             skill_id,
             body.args,
-            dispatch=DEFAULT_REGISTRY.dispatch,
+            dispatch=_dispatch,
             ctx=ctx,
             policy=policy,
             registry=DEFAULT_REGISTRY,
@@ -837,6 +1005,11 @@ async def dashboard(_auth: None = Depends(require_auth)) -> str:
     counter_rows = "".join(
         f"<tr><td>{_esc(k)}</td><td>{_esc(v)}</td></tr>" for k, v in sorted(counters.items())
     )
+    speed_rows = "".join(
+        f"<tr><td>{_esc(name)}</td><td>{_esc(row['count'])}</td>"
+        f"<td>{_esc(row['p50'])}</td><td>{_esc(row['p95'])}</td></tr>"
+        for name, row in snap["speed"].items()
+    )
     provider_costs = snap.get("provider_costs", {})
     total_cost = snap.get("total_cost_usd", 0.0)
     cost_rows = "".join(
@@ -871,6 +1044,9 @@ th {{ background: #161b22; }}
 </style></head><body>
 <h1>Aether Observability</h1>
 <p class="meta">Local-only dashboard — 127.0.0.1 · refresh to update</p>
+<h2>Speed</h2>
+<p class="meta">Times in ms over the last 200 samples; counters show a count only. See docs/SPEED.md.</p>
+<table><tr><th>Name</th><th>Count</th><th>p50</th><th>p95</th></tr>{speed_rows}</table>
 <h2>Counters</h2><table><tr><th>Metric</th><th>Value</th></tr>{counter_rows}</table>
 <h2>Latency histograms (ms)</h2><table><tr><th>Name</th><th>Count</th><th>p50</th><th>p95</th></tr>{hist_rows}</table>
 <h2>Cost &amp; tokens (estimated)</h2>
@@ -952,19 +1128,29 @@ async def tool_schema(name: str) -> JSONResponse:
     return JSONResponse(content=json.loads(path.read_text()))
 
 
-@app.post("/stop")
-async def stop(
-    request: Request,
-    body: StopRequest | None = None,
-    _auth: None = Depends(require_auth),
-) -> dict[str, Any]:
-    started = time.perf_counter()
-    # STOP is a global panic button: it always halts ALL in-flight runs (the
-    # stop signal is process-global). run_id only narrows which run rows we mark.
-    # Off the event loop: the fleet bridge does blocking per-session proc.wait().
-    await asyncio.to_thread(stop_ctl.trigger, "sidecar")
+STOP_TRIGGER_SECONDS = 3.0     # for the fleet's processes to exit; they are stopped regardless
+_stop_threads = ThreadPoolExecutor(2, "stop")     # the usual ones may be busy with what is to stop
+STOP_FINISH_SECONDS = 2.0      # for the runs to notice, when Live asks
+
+
+async def _stop_everything(reason: str, run_id: str | None = None) -> list[str]:
+    """STOP is a global panic button: it always halts ALL in-flight runs (the stop signal is
+    process-global). ``run_id`` only narrows which run rows are marked. Returns those.
+
+    All that keeps work from going on is done before the first await."""
+    global _clear_stop_when_finished
+    _clear_stop_when_finished = False
+    telling = None
+    if stop_ctl.set_flag():
+        # Off the event loop: the fleet bridge does blocking per-session proc.wait().
+        telling = asyncio.get_running_loop().run_in_executor(
+            _stop_threads, stop_ctl.tell_listeners, reason)
     talk_api.cancel_all()
-    run_id = body.run_id if body else None
+    # A run that waits for the user would not notice the STOP until that times out.
+    while confirm := confirmation.pending_for(_unfinished_runs):
+        confirmation.resolve_confirmation(confirm.request_id, False)
+    while question := questions.pending_for(_unfinished_runs):
+        questions.resolve_answer(question, None)
     targets = ([_run_registry.get(run_id)] if run_id
                else _run_registry.active())
     stopped_ids = []
@@ -975,7 +1161,183 @@ async def stop(
             st.result = "Stopped by user."
             _persist_run(st)
             stopped_ids.append(st.run_id)
+    if telling:
+        await asyncio.wait({telling}, timeout=STOP_TRIGGER_SECONDS)
     await _broadcast({"type": "stopped", "reason": "user", "run_ids": stopped_ids})
+    return stopped_ids
+
+
+# ---- what Live needs from here ----
+
+_live_tasks: set[asyncio.Task[str]] = set()     # a task outlives its session
+
+
+async def _start_live_task(goal: str, session_id: str) -> TaskHandle:
+    try:
+        _run_gate()
+    except HTTPException as exc:
+        raise LiveBusy(str(exc.detail)) from exc
+    # Registered with no await since the gate, so that nothing else can take the place.
+    run_id = f"live-{uuid.uuid4().hex[:8]}"
+    state = RunState(run_id=run_id, goal=goal)
+    _run_registry.register(state)
+    task = asyncio.create_task(_run_live_task(state, session_id))
+    _live_tasks.add(task)
+    task.add_done_callback(_live_tasks.discard)
+    return TaskHandle(run_id, task)
+
+
+async def _run_live_task(state: RunState, session_id: str) -> str:
+    """Run it, and say how it went."""
+    try:
+        # The tasks of one Live session are one conversation, so follow-ups have context.
+        await asyncio.to_thread(session_store.ensure_session, session_id, state.goal)
+    except Exception:  # noqa: BLE001 — a broken store must not block the run
+        log.warning("could not create session %s", session_id, exc_info=True)
+    try:
+        await _run_agent_task(state.run_id, state.goal, careful=False, local_only=False,
+                              narrate=False, max_steps=None, event_queue=asyncio.Queue(),
+                              loop=asyncio.get_running_loop(), session_id=session_id)
+    except Exception as exc:  # noqa: BLE001 — it broke before the agent took over
+        log.exception("Live task %s could not run", state.run_id)
+        state.status, state.error = "error", str(exc)
+        state.finished_at = time.time()
+        _persist_run(state)
+    if state.status == "error":
+        return f"It failed: {state.error}"
+    return "Stopped." if state.status == "stopped" else state.result or "Done."
+
+
+async def _stop_for_live() -> None:
+    """The global STOP, and a moment for the runs to wind down."""
+    await _stop_everything("live")
+    deadline = time.monotonic() + STOP_FINISH_SECONDS
+    while _unfinished_runs and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+
+def _clear_stop() -> None:
+    """Lift a STOP, so that Live can talk again. While runs are still winding down they need
+    it, so then it is lifted once the last of them has returned or is given up on."""
+    global _clear_stop_when_finished
+    if _still_stopping():     # may give up on some
+        asyncio.get_running_loop().call_later(STOP_BLOCKS_SECONDS, _clear_stop_if_waiting)
+    _clear_stop_when_finished = bool(_unfinished_runs or _run_registry.active())
+    if not _clear_stop_when_finished and stop_ctl.is_set():
+        stop_ctl.reset()
+
+
+def _clear_stop_if_waiting() -> None:
+    if _clear_stop_when_finished:     # not lifted yet, and no newer STOP
+        _clear_stop()
+
+
+live_api.configure(start_task=_start_live_task, stop_all=_stop_for_live, clear_stop=_clear_stop)
+
+
+# ---- instant commands ----
+
+def _busy() -> bool:
+    """Whether an instant command could get in the way of a run, or of a STOP."""
+    return bool(_run_registry.active()) or _still_stopping()
+
+
+def _clear_stop_if_idle() -> None:
+    """Lift a STOP that nothing needs any more. Unlike `_clear_stop`, it works from any thread,
+    and does not see to it that the STOP is lifted later."""
+    if not (_unfinished_runs or _run_registry.active()) and stop_ctl.is_set():
+        stop_ctl.reset()
+
+
+instant_api.configure(busy=_busy, clear_stop=_clear_stop_if_idle)
+
+
+# ---- the mode ----
+
+async def _stop_for_mode() -> None:
+    """The new mode does not act: end what is running, as a spoken "stop" in Live does, and
+    lift the STOP so that a guide can start right after. With nothing running, leave it all."""
+    if not _busy():
+        return
+    await _stop_for_live()
+    _clear_stop()     # at once, or when the runs that are still winding down have returned
+
+
+mode_api.configure(send=_send_events_only, stop_tasks=_stop_for_mode, audit=lambda: _audit())
+
+
+async def _run_mode_command(goal: str, new: str, source: str, streams: bool) -> Any:
+    """Answer POST /run for a goal that is a mode command, like a finished run. The events go to
+    this caller only: a "done" for all would end the stream of a run that goes on."""
+    answer = await mode_api.change_mode(new, source)
+    run_id = uuid.uuid4().hex[:12]
+    state = {key: answer[key] for key in ("mode", "allowed", "changed")}
+    if not streams:
+        return {"run_id": run_id, "session_id": None, "status": "idle",
+                "result": answer["reply"], "error": None, **state}
+    about = {"run_id": run_id, "instant": True, "label": mode_ctl.LABELS[answer["mode"]]}
+    events = ({"type": "run_start", "goal": goal, "mode": answer["mode"], **about},
+              {"type": "done", "result": answer["reply"], **state, **about})
+    return StreamingResponse((f"data: {json.dumps(event)}\n\n" for event in events),
+                             media_type="text/event-stream")
+
+
+def _try_instant(goal: str) -> tuple[RunState, instant_api.InstantResult] | None:
+    """Run ``goal`` with no agent if it is an instant command. Blocks. The run it returns is over
+    and is not registered yet."""
+    runner = instant_api.runner()
+    if runner is None:
+        return None
+    state = RunState(run_id=uuid.uuid4().hex[:12], goal=goal)
+    instant = runner.try_run(goal, run_id=state.run_id)
+    if instant is None:
+        return None
+    state.status = "stopped" if instant.stopped else "idle"
+    state.finished_at = time.time()
+    state.result = instant.result or instant.label     # the history says what a silent one did
+    state.last_hud = {"step": instant.label, "last_action": instant.label}
+    state.world_snapshot = {"current_step": instant.label, "last_action": instant.label,
+                            "status": state.status}
+    return state, instant
+
+
+async def _keep_instant_turn(state: RunState, session_id: str | None) -> str | None:
+    """Add the command to its conversation, so that a follow-up there knows of it. Without a
+    ``session_id`` it is the first message of a new one. Returns the id."""
+    try:
+        if session_id is None:
+            session_id = await asyncio.to_thread(session_store.create_session, state.goal)
+        await asyncio.to_thread(session_store.add_turn, session_id, state.run_id, state.goal,
+                                state.result, status=state.status)
+    except Exception:  # noqa: BLE001 — the command has run
+        log.warning("could not save turn to session %s", session_id, exc_info=True)
+    return session_id
+
+
+async def _broadcast_instant(state: RunState, instant: instant_api.InstantResult,
+                             session_id: str | None) -> None:
+    """The events of a run. The app speaks the result, so that of a silent command is empty; the
+    label in ``world`` is what its HUD goes on showing."""
+    about = {"run_id": state.run_id, "instant": True, "label": instant.label}
+    if session_id:
+        about["session_id"] = session_id
+    await _broadcast({"type": "run_start", "goal": state.goal, "mode": mode_ctl.current(),
+                      **about})
+    await _broadcast({"type": "hud", **state.last_hud})
+    await _broadcast({"type": "done", "result": instant.result,
+                      "world": state.world_snapshot, **about})
+
+
+@app.post("/stop")
+async def stop(
+    request: Request,
+    body: StopRequest | None = None,
+    _auth: None = Depends(require_auth),
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    # The panic button also turns the microphone off. First, or Live could start something new.
+    live_api.end_active("stop")
+    stopped_ids = await _stop_everything("sidecar", body.run_id if body else None)
     latency_ms = (time.perf_counter() - started) * 1000
     m = MetricsCollector.get()
     m.observe("stop_latency_ms", latency_ms)
@@ -1437,12 +1799,25 @@ async def submit_feedback(
     return {"status": "ok"}
 
 
-async def _sse_stream(run_coro) -> AsyncIterator[str]:
+def _on_stream_of(run_id: str, event: dict[str, Any]) -> bool:
+    """Whether a broadcast goes on the stream of run ``run_id``: its own events and those of no
+    run, and a STOP only when it stopped this run. Another run's ``done`` would end this one in
+    the app."""
+    if event.get("type") == "stopped":
+        return run_id in (event.get("run_ids") or [])
+    return event.get("run_id") in (None, run_id)
+
+
+async def _sse_stream(run_coro, run_id: str) -> AsyncIterator[str]:
+    """What ``run_coro()`` broadcasts as run ``run_id``, and what belongs to no run, as
+    server-sent events, until that run's ``done`` or ``error`` or a STOP of it.
+    This stream is a listener like any other. It must not hand its queue to the run: a run
+    forwards what is on its own queue to every listener, and would read its own events back."""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
     async with _subscribers_lock:
         _event_subscribers.append(queue)
     try:
-        task = asyncio.create_task(run_coro(queue))
+        task = asyncio.create_task(run_coro())
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=30.0)
@@ -1450,6 +1825,8 @@ async def _sse_stream(run_coro) -> AsyncIterator[str]:
                 yield f"data: {json.dumps({'type': 'ping'})}\n\n"
                 if task.done():
                     break
+                continue
+            if not _on_stream_of(run_id, event):
                 continue
             yield f"data: {json.dumps(event)}\n\n"
             if event.get("type") in {"done", "error", "stopped"}:
@@ -1466,16 +1843,24 @@ _EVENTS_PING_SEC = 30.0  # keep-alive interval for the subscribe-only stream
 
 async def _events_stream() -> AsyncIterator[str]:
     """Subscribe-only SSE: broadcasts (fleet, app_event, run_request, say) with no
-    run attached, so proactive triggers reach an idle client (Phase 11)."""
+    run attached, so proactive triggers reach an idle client (Phase 11), and the mode and
+    companion events, which no other stream has. Starts with the mode and the last companion
+    event."""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
     async with _subscribers_lock:
         _event_subscribers.append(queue)
+        _events_only_subscribers.append(queue)
+        # What a new listener has missed. Read here, so that all that comes later is on the queue.
+        now = ({"type": "mode", "mode": mode_ctl.current(), "source": "api"},
+               companion.feed().snapshot())
     try:
+        for event in now:
+            yield f"data: {json.dumps(event)}\n\n"
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=_EVENTS_PING_SEC)
             except asyncio.TimeoutError:
-                # If _broadcast evicted us on QueueFull, this queue is now dead
+                # If _broadcast or _send_events_only evicted us on QueueFull, this queue is now dead
                 # (nothing will ever put to it) — end the stream so the client
                 # reconnects with a fresh subscription instead of ping-forever.
                 if queue not in _event_subscribers:
@@ -1485,8 +1870,9 @@ async def _events_stream() -> AsyncIterator[str]:
             yield f"data: {json.dumps(event)}\n\n"
     finally:
         async with _subscribers_lock:
-            if queue in _event_subscribers:
-                _event_subscribers.remove(queue)
+            for listed in (_event_subscribers, _events_only_subscribers):
+                if queue in listed:
+                    listed.remove(queue)
 
 
 @app.get("/events")
@@ -1500,11 +1886,40 @@ async def run_agent(
     request: Request,
     _auth: None = Depends(require_auth),
 ):
-    _check_rate_limit(request, "run")
     goal = (body.goal or "").strip()
     if not goal:
         raise HTTPException(400, "goal is required")
+    streams = body.stream or "text/event-stream" in request.headers.get("accept", "")
 
+    # Before anything that can turn a goal away: "guide mode" is also how to stop a run.
+    if new_mode := mode_ctl.parse_command(goal):
+        return await _run_mode_command(goal, new_mode, ORIGIN_SOURCE[body.origin], streams)
+
+    session_id = (body.session_id or "").strip() or None
+    if session_id and not await asyncio.to_thread(session_store.exists, session_id):
+        raise HTTPException(404, "Unknown session")
+
+    # Instant commands have their own limit; over it, the request is a run like any other.
+    # Careful for this run only: the runner's policy does not know, and it asks about everything.
+    ran = None
+    if not body.careful and get_limiter().allow("instant", _client_key(request))[0]:
+        ran = await asyncio.to_thread(_try_instant, goal)
+    if ran is not None:
+        state, instant = ran
+        _run_registry.register(state)
+        _persist_run(state)
+        # A silent command starts no conversation, nor does one that a STOP ended.
+        if session_id or not (instant.silent or instant.stopped):
+            session_id = await _keep_instant_turn(state, session_id)
+        if streams:
+            return StreamingResponse(
+                _sse_stream(lambda: _broadcast_instant(state, instant, session_id),
+                            state.run_id),
+                media_type="text/event-stream")
+        await _broadcast_instant(state, instant, session_id)
+        return _run_response(state.run_id, session_id)
+
+    _check_rate_limit(request, "run")
     _run_gate()
 
     cfg = load_config()
@@ -1515,18 +1930,13 @@ async def run_agent(
             "(see configs/router.yaml).",
         )
 
-    session_id = (body.session_id or "").strip() or None
-    if session_id and not await asyncio.to_thread(session_store.exists, session_id):
-        raise HTTPException(404, "Unknown session")
     if session_id is None:
         session_id = await asyncio.to_thread(session_store.create_session, goal)
 
     run_id = uuid.uuid4().hex[:12]
     loop = asyncio.get_running_loop()
 
-    async def run_coro(event_queue: asyncio.Queue[dict[str, Any]]) -> None:
-        event_queue.put_nowait({"type": "run_start", "run_id": run_id, "goal": goal,
-                                "session_id": session_id})
+    async def run_coro() -> None:
         await _run_agent_task(
             run_id,
             goal,
@@ -1534,26 +1944,20 @@ async def run_agent(
             local_only=body.local_only,
             narrate=body.narrate,
             max_steps=body.max_steps,
-            event_queue=event_queue,
+            event_queue=asyncio.Queue(),
             loop=loop,
             session_id=session_id,
         )
 
-    if body.stream or "text/event-stream" in request.headers.get("accept", ""):
-        return StreamingResponse(_sse_stream(run_coro), media_type="text/event-stream")
+    if streams:
+        return StreamingResponse(_sse_stream(run_coro, run_id), media_type="text/event-stream")
 
-    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    await _run_agent_task(
-        run_id,
-        goal,
-        careful=body.careful,
-        local_only=body.local_only,
-        narrate=body.narrate,
-        max_steps=body.max_steps,
-        event_queue=queue,
-        loop=loop,
-        session_id=session_id,
-    )
+    await run_coro()
+    return _run_response(run_id, session_id)
+
+
+def _run_response(run_id: str, session_id: str | None) -> dict[str, Any]:
+    """What POST /run answers without streaming, once the run is over."""
     done = _run_registry.get(run_id)
     return {
         "run_id": run_id,

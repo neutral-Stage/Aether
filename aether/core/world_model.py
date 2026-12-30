@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -222,6 +223,21 @@ class WorldModel:
     def record_tool_call(self, name: str, args: dict[str, Any]) -> None:
         """Structured trace for skill memory distillation."""
         self._tool_trace.append({"tool": name, "args": dict(args)})
+
+    def reserve_call(self, name: str, description: str) -> Callable[[dict[str, Any], str], None]:
+        """Take the next place in the traces for a call whose arguments are still being
+        written. The returned function puts the arguments and the final description in."""
+        call: dict[str, Any] = {"tool": name, "args": {}}
+        entry = HistoryEntry("action", description)
+        steps, place = self._task_steps, len(self._task_steps)
+        self._tool_trace.append(call)
+        self._history.append(entry)
+        steps.append(description)
+
+        def fill_in(args: dict[str, Any], final: str) -> None:
+            call["args"] = dict(args)
+            entry.text = steps[place] = final
+        return fill_in
 
     def note_untrusted(self, text: str, source: str = "") -> None:
         """Latch the run's untrusted-content flag.

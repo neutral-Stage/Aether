@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from types import SimpleNamespace as NS
 
 import pytest
@@ -240,6 +241,47 @@ def test_talk_endpoint(sidecar_client, monkeypatch, scene) -> None:  # noqa: ANN
     sidecar_client.post("/talk", json={"question": "again", "stream": False, "talk_id": "t1"})
     assert [e["type"] for e in sent] == ["pointer"]
     assert sidecar_client.post("/talk", json={"question": "  "}).status_code == 400
+
+
+def test_talk_text_goes_out_before_done_when_the_answer_is_instant(
+        sidecar_client, monkeypatch, scene) -> None:  # noqa: ANN001
+    """A worker that has finished before the endpoint starts to wait for it hands over its
+    result without the event loop taking a turn (Python 3.12 and later). The answer's text was
+    sent to the loop from that worker, and must still go out before talk_done and the pointer."""
+    from sidecar import talk_api
+
+    async def already_done(fn, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        box: dict = {}
+
+        def work() -> None:
+            try:
+                box["result"] = fn(*args, **kwargs)
+            except BaseException as e:  # noqa: BLE001 (handed to the caller below)
+                box["error"] = e
+
+        worker = threading.Thread(target=work)
+        worker.start()
+        worker.join()               # done before the caller's await: nothing yields to the loop
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    monkeypatch.setattr(talk_api.asyncio, "to_thread", already_done)
+    monkeypatch.setattr(Config, "has_cloud_llm", lambda self: True)
+    monkeypatch.setattr(talk_api, "_client",
+                        lambda cfg: FakeClient(["Here. [POINT:e1:Bluetooth]"]))
+    monkeypatch.setattr(talk, "build_scene", lambda cursor, redact=None: scene)
+    sent: list = []
+
+    async def capture(ev):  # noqa: ANN001, ANN202
+        sent.append(ev)
+
+    monkeypatch.setattr(talk_api, "_broadcast", capture)
+    data = sidecar_client.post("/talk", json={"question": "where is bluetooth", "x": 110,
+                                              "y": 110}).json()
+    assert data["answer"] == "Here."
+    assert [e["type"] for e in sent] == ["talk_token", "talk_done", "pointer"]
+    assert sent[0]["text"].strip() == "Here."
 
 
 # ---- point_at ------------------------------------------------------------------------------------

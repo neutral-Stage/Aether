@@ -5,6 +5,7 @@ OS-level input that works in any app. Requires Accessibility permission.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 try:
     from Quartz import (
@@ -118,9 +119,31 @@ def available() -> bool:
     return _OK
 
 
+# When Aether last posted input (monotonic). Background tells the user's input from Aether's own
+# by it (executor._judge_idle).
+last_post_at: float | None = None
+_clock = time.monotonic
+
+
+def note_post() -> None:
+    global last_post_at
+    last_post_at = _clock()
+
+
+# Called right before Aether posts input, while a borrower is at work (executor.Borrower._look).
+before_post: Callable[[], None] | None = None
+
+
+def about_to_post() -> None:
+    if before_post is not None:
+        before_post()
+
+
 def _post(ev):
     if ev is not None:
+        about_to_post()
         CGEventPost(kCGHIDEventTap, ev)
+        note_post()
 
 
 def move(x: float, y: float) -> None:

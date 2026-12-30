@@ -11,10 +11,13 @@ import asyncio
 import uuid
 from typing import Any, Awaitable, Callable
 
+from . import companion
+
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 _broadcaster: BroadcastFn | None = None
-_pending: dict[str, asyncio.Future[str | None]] = {}
+# request id -> (run id, answer). Insertion order is the order they were asked in.
+_pending: dict[str, tuple[str, asyncio.Future[str | None]]] = {}
 DEFAULT_TIMEOUT_SEC = 300.0
 
 
@@ -32,9 +35,10 @@ async def request_answer(question: str, options: list[str] | None = None, *,
         return None
     request_id = uuid.uuid4().hex[:12]
     future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
-    _pending[request_id] = future
+    _pending[request_id] = (run_id, future)
     try:
         # Inside the try, so a send that fails still clears the pending entry.
+        companion.tell(lambda feed: feed.waiting(run_id or None, True, "Waiting for your answer"))
         await send({"type": "question", "request_id": request_id, "question": question,
                     "options": list(options or []), "run_id": run_id})
         return await asyncio.wait_for(future, timeout=timeout_sec)
@@ -42,17 +46,27 @@ async def request_answer(question: str, options: list[str] | None = None, *,
         return None
     finally:
         _pending.pop(request_id, None)
+        companion.tell(lambda feed: feed.waiting(run_id or None, False))
 
 
 def resolve_answer(request_id: str, answer: str | None) -> bool:
     """Deliver an answer (None = skipped). False when the request is unknown."""
-    future = _pending.pop(request_id, None)
-    if future is None:
+    entry = _pending.pop(request_id, None)
+    if entry is None:
         return False
+    _run_id, future = entry
     if not future.done():
         # POST /answer runs on the same event loop as the waiting run.
         future.set_result((answer or "").strip() or None)
     return True
+
+
+def pending_for(run_ids: set[str]) -> str | None:
+    """The request id of the oldest question still waiting for one of these runs."""
+    for request_id, (run_id, future) in _pending.items():
+        if run_id and run_id in run_ids and not future.done():
+            return request_id
+    return None
 
 
 def pending_count() -> int:

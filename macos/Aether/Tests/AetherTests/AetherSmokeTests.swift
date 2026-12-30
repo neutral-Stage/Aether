@@ -128,6 +128,19 @@ final class SidecarEventParseTests: XCTestCase {
         XCTAssertEqual(result, "ok")
     }
 
+    func testDoneOfAnInstantCommandHasAnEmptyResultAndALabel() {
+        let events = SidecarEvent.parse(
+            ["type": "done", "run_id": "x", "result": "",
+             "world": ["current_step": "Scrolled down", "last_action": "Scrolled down",
+                       "status": "idle"]],
+            fallbackGoal: "")
+        XCTAssertEqual(events.count, 1)
+        guard case let .done(result, world)? = events.first else { return XCTFail("no done") }
+        XCTAssertEqual(result, "")
+        XCTAssertEqual(world?.currentStep, "Scrolled down")
+        XCTAssertEqual(world?.lastAction, "Scrolled down")
+    }
+
     func testStepsAndUnknownTypes() {
         let events = SidecarEvent.parse(["type": "tool_call", "description": "click 'Save'"],
                                         fallbackGoal: "")
@@ -135,6 +148,51 @@ final class SidecarEventParseTests: XCTestCase {
         XCTAssertEqual(obj["description"] as? String, "click 'Save'")
         XCTAssertTrue(SidecarEvent.parse(["type": "mystery"], fallbackGoal: "").isEmpty)
         XCTAssertTrue(SidecarEvent.parse([:], fallbackGoal: "").isEmpty)
+    }
+
+    func testParsesCompanionAndModeEvents() {
+        let events = SidecarEvent.parse(
+            ["type": "companion", "seq": 2, "state": "working", "label": "Bluetooth",
+             "target": ["x": 10.0, "y": 20.0, "w": 0.0, "h": 0.0], "would": false,
+             "mode": "drive", "run_id": NSNull()],
+            fallbackGoal: "")
+        XCTAssertEqual(events.count, 1)
+        guard case let .companion(event)? = events.first else { return XCTFail("no companion") }
+        XCTAssertEqual(event.seq, 2)
+        XCTAssertEqual(event.state, .working)
+        XCTAssertEqual(event.label, "Bluetooth")
+        XCTAssertEqual(event.target?.origin, CGPoint(x: 10, y: 20))
+        XCTAssertNil(event.runId)
+        XCTAssertTrue(SidecarEvent.parse(["type": "companion", "seq": 3, "state": "dancing"],
+                                         fallbackGoal: "").isEmpty)
+
+        let change = SidecarEvent.parse(["type": "mode", "mode": "dry_run", "source": "menu"],
+                                        fallbackGoal: "")
+        guard case let .modeChanged(mode, source)? = change.first else { return XCTFail("no mode") }
+        XCTAssertEqual(mode, .dryRun)
+        XCTAssertEqual(source, "menu")
+        XCTAssertTrue(SidecarEvent.parse(["type": "mode"], fallbackGoal: "").isEmpty)
+    }
+
+    func testRunRequestKeepsSourceAndGuideId() {
+        let trigger = SidecarEvent.parse(
+            ["type": "run_request", "goal": "tidy up", "source": "app_trigger"], fallbackGoal: "")
+        guard case let .runRequest(goal, source, guideId)? = trigger.first else {
+            return XCTFail("no run request")
+        }
+        XCTAssertEqual(goal, "tidy up")
+        XCTAssertEqual(source, "app_trigger")
+        XCTAssertNil(guideId)
+
+        let handoff = SidecarEvent.parse(
+            ["type": "run_request", "goal": "Finish this", "guide_id": "g1"], fallbackGoal: "")
+        guard case let .runRequest(rest, noSource, guide)? = handoff.first else {
+            return XCTFail("no handoff")
+        }
+        XCTAssertEqual(rest, "Finish this")
+        XCTAssertNil(noSource)
+        XCTAssertEqual(guide, "g1")
+        XCTAssertTrue(SidecarEvent.parse(["type": "run_request"], fallbackGoal: "").isEmpty)
     }
 }
 
@@ -307,7 +365,7 @@ final class ChatTranscriptTests: XCTestCase {
                        "summary": "ok"]))
         t.apply(.token(step: 2, text: "Done"))
         XCTAssertEqual(t.messages[1].narration, "Done")
-        t.apply(.confirmRequest(requestId: "r", description: "delete x", grant: ""))
+        t.apply(.confirmRequest(requestId: "r", description: "delete x", grant: "", voiceOK: false))
         XCTAssertEqual(t.messages[1].waitingOn, "Waiting for your OK: delete x")
         t.apply(.done(result: "Your Downloads folder is open.", world: nil))
         let reply = t.messages[1]
@@ -320,6 +378,19 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertFalse(t.isWorking)
         t.apply(.done(result: "ignored", world: nil))      // nothing is working any more
         XCTAssertEqual(t.messages.count, 2)
+    }
+
+    func testAnInstantCommandLeavesNoEmptyReply() {
+        var t = ChatTranscript()
+        t.send("scroll down")
+        t.apply(.done(result: "", world: nil))
+        XCTAssertFalse(t.isWorking)
+        XCTAssertEqual(t.messages.map(\.text), ["scroll down"])
+        t.send("x")
+        t.apply(.step(["type": "tool_call", "tool": "click", "description": "click OK"]))
+        t.apply(.done(result: "", world: nil))
+        XCTAssertEqual(t.messages.count, 3)     // a reply with steps stays
+        XCTAssertEqual(t.messages[2].status, .done)
     }
 
     func testFailuresStopsAndHistory() {
@@ -423,14 +494,14 @@ final class ConversationGrantTests: XCTestCase {
                                           "description": "open https://docs.example.com",
                                           "grant": "open pages on docs.example.com"],
                                          fallbackGoal: "")
-        guard case let .confirmRequest(rid, _, grant)? = offered.first else {
+        guard case let .confirmRequest(rid, _, grant, _)? = offered.first else {
             return XCTFail("expected a confirmation")
         }
         XCTAssertEqual(rid, "r1")
         XCTAssertEqual(grant, "open pages on docs.example.com")
         let plain = SidecarEvent.parse(["type": "confirm_request", "request_id": "r2",
                                         "description": "delete x"], fallbackGoal: "")
-        guard case let .confirmRequest(_, _, none)? = plain.first else {
+        guard case let .confirmRequest(_, _, none, _)? = plain.first else {
             return XCTFail("expected a confirmation")
         }
         XCTAssertEqual(none, "")

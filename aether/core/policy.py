@@ -23,6 +23,7 @@ from .security import (
 )
 
 if TYPE_CHECKING:
+    from .config import Config
     from ..tools.registry import ToolSpec
 
 # AX / text patterns indicating secrets — redact before cloud calls
@@ -396,6 +397,22 @@ class Policy:
         self.config = config or PolicyConfig()
         self._goal_wants_money = False
 
+    @classmethod
+    def from_config(cls, config: "Config") -> "Policy":
+        """The policy an agent run gets, for everything that has to decide as it does."""
+        policy_raw = config.get("policy") or {}
+        return cls(PolicyConfig(
+            careful=config.careful,
+            capabilities=config.get("capabilities") or {},
+            approved_file_roots=normalize_file_roots(policy_raw.get("approved_file_roots")),
+            network_allowlist=policy_raw.get("network_allowlist") or [],
+            trusted_shortcuts=[str(n) for n in policy_raw.get("trusted_shortcuts") or []],
+            redact_secrets=bool(policy_raw.get("redact_secrets", True)),
+            block_injection_goals=bool(policy_raw.get("block_injection_goals", True)),
+            flag_injection_in_context=bool(policy_raw.get("flag_injection_in_context", True)),
+            wrap_untrusted_context=bool(policy_raw.get("wrap_untrusted_context", True)),
+        ))
+
     def set_run_goal(self, goal: str) -> None:
         """The user's own request for this run (money-gate context)."""
         self._goal_wants_money = bool(_MONEY_INTENT_RE.search(goal or ""))
@@ -607,23 +624,37 @@ class Policy:
         if impact == "destructive":
             return True
         # Injection in tool arguments (e.g. pasted screen text) → confirm
-        if self.config.flag_injection_in_context:
-            for val in args.values():
-                if isinstance(val, str):
-                    scan = scan_injection(val)
-                    if scan.severity in (InjectionSeverity.HIGH, InjectionSeverity.MEDIUM):
-                        return True
-        return False
+        return self._args_look_injected(args)
+
+    def _args_look_injected(self, args: dict) -> bool:
+        if not self.config.flag_injection_in_context:
+            return False
+        return any(
+            scan_injection(val).severity in (InjectionSeverity.HIGH, InjectionSeverity.MEDIUM)
+            for val in args.values() if isinstance(val, str))
+
+    def confirm_flags(self, spec: "ToolSpec", args: dict,
+                      focus: "FocusState | None" = None) -> dict[str, bool]:
+        """Why a confirmation is riskier than its impact says. Live never lets a
+        spoken yes approve a flagged one (aether/live/approval.py)."""
+        return {
+            "money": self.is_money_action(spec.name, args, focus),
+            "injection": self._args_look_injected(args),
+        }
 
     def allows_tool(self, spec: "ToolSpec") -> bool:
         return self.config.allows(spec.permission)
 
     def describe_operation(self, spec: "ToolSpec", args: dict,
-                           focus: "FocusState | None" = None) -> str:
+                           focus: "FocusState | None" = None, *,
+                           full: bool = False) -> str:
         """The EXACT operation for a confirmation dialog — the literal command,
         not a model summary. Defeats 'Lies-in-the-Loop', where injected text
-        makes the model describe a destructive action as something benign."""
-        text = self._describe_operation(spec, args, focus)
+        makes the model describe a destructive action as something benign.
+
+        A dialog has room for so much, so long values are cut. ``full`` gives them whole, for
+        a caller that marks its own cut."""
+        text = self._describe_operation(spec, args, focus, full)
         if self.is_money_action(spec.name, args, focus):
             note = ("💳 This spends money or commits you to something."
                     if self._goal_wants_money else
@@ -633,78 +664,82 @@ class Policy:
         return text
 
     def _describe_operation(self, spec: "ToolSpec", args: dict,
-                            focus: "FocusState | None" = None) -> str:
+                            focus: "FocusState | None" = None, full: bool = False) -> str:
         name = spec.name
+
+        def cut(value: object, limit: int) -> str:
+            return str(value) if full else str(value)[:limit]
+
         if name == "run_shell":
-            return f"run shell command:\n  {str(args.get('command', ''))[:400]}"
+            return f"run shell command:\n  {cut(args.get('command', ''), 400)}"
         if name == "run_applescript":
-            return f"run AppleScript:\n  {str(args.get('source', ''))[:400]}"
+            return f"run AppleScript:\n  {cut(args.get('source', ''), 400)}"
         if name in ("browser_navigate", "safari_open_url"):
-            return f"open URL: {str(args.get('url', ''))[:300]}"
+            return f"open URL: {cut(args.get('url', ''), 300)}"
         if name == "browser_fill":
-            return f"fill '{str(args.get('selector', ''))[:60]}' → {str(args.get('text', ''))[:120]}"
+            return f"fill '{cut(args.get('selector', ''), 60)}' → {cut(args.get('text', ''), 120)}"
         if name == "browser_click":
-            return f"click '{str(args.get('selector', ''))[:120]}' in the browser"
+            return f"click '{cut(args.get('selector', ''), 120)}' in the browser"
         if name in ("delegate_to_coder",):
-            return f"delegate to {args.get('agent', 'auto')}: {str(args.get('prompt', ''))[:200]}"
+            return f"delegate to {args.get('agent', 'auto')}: {cut(args.get('prompt', ''), 200)}"
         if name == "spawn_agent":
-            return f"spawn {args.get('agent_type', 'agent')}: {str(args.get('prompt', ''))[:200]}"
+            return f"spawn {args.get('agent_type', 'agent')}: {cut(args.get('prompt', ''), 200)}"
         if name == "spawn_graph":
             # graph prompts are nested in nodes[]; args["prompt"] is empty, so
             # the old shared branch rendered "spawn agent: " with no payload.
             nodes = args.get("nodes") or []
             steps = "; ".join(
-                str((n or {}).get("prompt", ""))[:80] for n in nodes[:4]
-                if isinstance(n, dict)) or str(args.get("prompt", ""))[:200]
+                cut((n or {}).get("prompt", ""), 80) for n in (nodes if full else nodes[:4])
+                if isinstance(n, dict)) or cut(args.get("prompt", ""), 200)
             return f"spawn a {len(nodes)}-node agent graph:\n  {steps}"
         if name == "type_text":
-            return f"type text: {str(args.get('text', ''))[:200]}"
+            return f"type text: {cut(args.get('text', ''), 200)}"
         if name == "browser_new_tab":
             u = str(args.get("url", "") or "")
-            return (f"open URL in a new browser tab: {u[:300]}" if u
+            return (f"open URL in a new browser tab: {cut(u, 300)}" if u
                     else "open a new blank browser tab")
         if name == "send_to_agent":
             return (f"send to agent [{args.get('session_id', '')}]:\n"
-                    f"  {str(args.get('text', ''))[:400]}")
+                    f"  {cut(args.get('text', ''), 400)}")
         if name == "remember_fact":
-            return f"store in long-term memory:\n  {str(args.get('text', ''))[:400]}"
+            return f"store in long-term memory:\n  {cut(args.get('text', ''), 400)}"
         if name == "watch_app":
             return (f"watch {args.get('app', '')} and then "
                     f"{'AUTO-RUN' if args.get('auto') else 'suggest'}:\n"
-                    f"  {str(args.get('then_goal', ''))[:300]}")
+                    f"  {cut(args.get('then_goal', ''), 300)}")
         if name == "press_key":
             mods = args.get("modifiers") or []
             return "press " + "+".join([*(str(m) for m in mods), str(args.get("key", ""))])
         if name in CLICK_TOOLS:
             target = _click_target(name, args, focus or FocusState())
             if target:
-                return f"click the '{target[:80]}' control"
+                return f"click the '{cut(target, 80)}' control"
         if name == "mail_compose":
             return (f"send-ready draft to {args.get('to', '')} / "
-                    f"{str(args.get('subject', ''))[:80]}\n"
-                    f"  {str(args.get('body', ''))[:400]}")
+                    f"{cut(args.get('subject', ''), 80)}\n"
+                    f"  {cut(args.get('body', ''), 400)}")
         if name == "write_file":
             mode = str(args.get("mode") or "overwrite")
             verb = ("OVERWRITE" if mode == "overwrite" and _path_exists(str(args.get("path", "")))
                     else mode)
-            return (f"{verb} file {str(args.get('path', ''))[:200]} "
+            return (f"{verb} file {cut(args.get('path', ''), 200)} "
                     f"({len(str(args.get('content', '')))} chars):\n"
-                    f"  {str(args.get('content', ''))[:300]}")
+                    f"  {cut(args.get('content', ''), 300)}")
         if name == "read_file":
-            return f"read file {str(args.get('path', ''))[:200]}"
+            return f"read file {cut(args.get('path', ''), 200)}"
         if name == "open_path":
-            return f"open {str(args.get('path', ''))[:200]}" + (
+            return f"open {cut(args.get('path', ''), 200)}" + (
                 f" in {args['app']}" if args.get("app") else "")
         if name == "open_url":
-            return f"open URL in the browser: {str(args.get('url', ''))[:300]}"
+            return f"open URL in the browser: {cut(args.get('url', ''), 300)}"
         if name == "menu_item":
-            return f"press menu command: {str(args.get('path', ''))[:200]}"
+            return f"press menu command: {cut(args.get('path', ''), 200)}"
         if name == "clipboard_set":
-            return f"put on the clipboard:\n  {str(args.get('text', ''))[:300]}"
+            return f"put on the clipboard:\n  {cut(args.get('text', ''), 300)}"
         if name.startswith(SELF_TOOL_PREFIX):
-            shown = json.dumps(args, ensure_ascii=False, default=str)[:400]
+            shown = cut(json.dumps(args, ensure_ascii=False, default=str), 400)
             return f"run your self-written tool {name} with:\n  {shown}"
-        shown = ", ".join(f"{k}={str(v)[:60]}" for k, v in args.items())
+        shown = ", ".join(f"{k}={cut(v, 60)}" for k, v in args.items())
         return f"{name}({shown})"
 
     # Network-egress tools: under untrusted content these can exfiltrate even

@@ -3,6 +3,7 @@
 A spawned Claude Code (or any MCP client) points `--mcp-config` at
 `POST /mcp` and can then perceive and drive the screen *through Aether*, so
 the policy gate + audit log apply to everything a fleet agent does to the GUI.
+In Dry-run and Guide only the tools that read work.
 
 Minimal streamable-HTTP JSON-RPC 2.0 (protocol 2024-11-05), matching the
 transport the in-repo MCP client already speaks (aether/tools/mcp_client_sse.py).
@@ -15,10 +16,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from aether.core import mode as mode_ctl
 from aether.core.config import load_config
 from aether.core.audit_log import AuditLog
 from aether.core.policy import Policy, PolicyConfig, normalize_file_roots
-from aether.tools.registry import DEFAULT_REGISTRY, AgentContext
+from aether.effectors import executor
+from aether.tools.registry import BACKSTOP, DEFAULT_REGISTRY, AgentContext, mode_of
 
 from .auth import require_auth
 
@@ -44,6 +47,9 @@ DEFAULT_EXPOSE_TOOLS = [
 # localhost single-user sidecar; per-session ctx if concurrent agents clash.
 _ctx = AgentContext()
 _dispatch_lock = threading.Lock()
+# The app that calls in Background work in, kept between them. It is one that a call opened,
+# focused or acted on, never just what the user has in front.
+_working_app: dict[str, Any] | None = None
 
 
 def _mcp_cfg() -> dict[str, Any]:
@@ -90,12 +96,21 @@ def _tool_list(cfg: dict) -> dict:
 
 
 def _tool_call(cfg: dict, params: dict) -> dict:
+    global _working_app
     name = params.get("name", "")
     args = params.get("arguments") or {}
     if name not in _allowed_names(cfg):
         return {"content": [{"type": "text", "text": f"tool not exposed: {name}"}],
                 "isError": True}
     spec = _registry().get(name)
+    mode = mode_of(_ctx)
+    if not mode_ctl.acts(mode) and mode_ctl.is_acting_call(
+            name, spec.impact, args if isinstance(args, dict) else {}):
+        text = BACKSTOP.format(label=mode_ctl.LABELS[mode])
+        # Without the arguments: they can hold typed text, and nothing was done with them.
+        AuditLog.get().record("mcp_tool_call", tool=name, summary=text,
+                              extra={"refused": True})
+        return {"content": [{"type": "text", "text": text}], "isError": True}
     policy = _build_policy()
     if not policy.allows_tool(spec):
         return {"content": [{"type": "text",
@@ -106,14 +121,27 @@ def _tool_call(cfg: dict, params: dict) -> dict:
                              "text": "blocked: destructive action not allowed via MCP"}],
                 "isError": True}
     with _dispatch_lock:
-        result = _registry().dispatch(name, args, _ctx)
+        if mode == "background":
+            # This is the event loop, so a call never waits: it borrows from a user who is idle
+            # right now, or is refused.
+            _ctx.borrower = executor.Borrower(wait_s=0)
+            _ctx.borrower.set_working_app(_working_app)
+        try:
+            result = _registry().dispatch(name, args, _ctx)
+        finally:
+            # First off the context, so that no failure here leaves it to a later Drive call.
+            borrower, _ctx.borrower = _ctx.borrower, None
+            if borrower is not None:
+                _working_app = borrower.working_app
     AuditLog.get().record("mcp_tool_call", tool=name, tool_args=args, summary=result[:200])
     is_error = result.startswith("ERROR") or result.startswith("blocked:")
     return {"content": [{"type": "text", "text": result}], "isError": is_error}
 
 
 def _handle(method: str, req_id: Any, params: dict, cfg: dict) -> dict:
+    global _working_app
     if method == "initialize":
+        _working_app = None     # that of the client before
         return _ok(req_id, {
             "protocolVersion": params.get("protocolVersion", _PROTOCOL_VERSION),
             "capabilities": {"tools": {}},

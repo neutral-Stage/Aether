@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from ..perception import accessibility as ax
+from .announcing import announce
 
 MIN_SCORE = 300
 
@@ -150,7 +152,9 @@ def label_of(el: ax.Element) -> str:
 
 
 def click_element(query: str, role: str | None = None, app: str | None = None,
-                  double: bool = False, button: str = "left") -> str:
+                  double: bool = False, button: str = "left", *, ctx: Any = None) -> str:
+    """``ctx``: that of the run, whose borrower does the real click in Background, and which is
+    told where the click goes."""
     from . import ax_actions, executor
     from . import input as kbd
 
@@ -170,20 +174,26 @@ def click_element(query: str, role: str | None = None, app: str | None = None,
         if match.ambiguous else ""
     if not el.enabled:
         return f"ERROR: {what} is disabled right now."
+    cx, cy = el.center
+    announce(ctx, cx, cy, el.w, el.h)
     if button == "left" and not double and match.handle is not None:
         try:
             ax_actions.press_handle(match.handle, label=what)
             return f"Clicked {what} via AXPress.{note}"
         except Exception:  # noqa: BLE001 — fall back to a real click
             pass
-    cx, cy = el.center
     count = 2 if double else 1
+    if executor.acting_borrower(ctx) is not None:
+        # The click is for the app that the element was found in.
+        executor.borrow(ctx, lambda: kbd.click(cx, cy, button=button, count=count),
+                        app=ax.resolve_app(app_name))
+        return f"Clicked {what} at ({int(cx)}, {int(cy)}).{note}"
     front = ax.frontmost_app().get("name", "")
     if app and app_name and app_name != front:
         info = ax.resolve_app(app_name)
         executor.focused_action(info["pid"], lambda: kbd.click(cx, cy, button=button, count=count))
     else:
-        with executor.HID_LOCK:
+        with executor.hid_lock():
             kbd.click(cx, cy, button=button, count=count)
     return f"Clicked {what} at ({int(cx)}, {int(cy)}).{note}"
 

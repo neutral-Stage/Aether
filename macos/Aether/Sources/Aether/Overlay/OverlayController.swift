@@ -11,6 +11,9 @@ import QuartzCore
 @MainActor
 final class OverlayController {
     var holdSeconds: TimeInterval = 6
+    /// Whether an arrow flies to the targets. Off while the companion does that: the marks then
+    /// show at once.
+    var fliesArrow = true
     private var panels: [NSPanel] = []
     private var fadeTask: Task<Void, Never>?
     private var keyMonitors: [Any] = []
@@ -41,7 +44,7 @@ final class OverlayController {
                 return CGPoint(x: ak.x - screen.frame.minX, y: ak.y - screen.frame.minY)
             }
             let delay = draw(group, in: root, screen: screen, toLocal: toLocal,
-                             withFlight: index == 0)
+                             withFlight: index == 0 && fliesArrow)
             lastDelay = max(lastDelay, delay)
             panel.orderFrontRegardless()
             panels.append(panel)
@@ -81,7 +84,7 @@ final class OverlayController {
             drawLabel(target.label, near: end, frameHeight: target.frame.height,
                       in: root, after: delay)
             from = end
-            delay += 0.8
+            if fliesArrow { delay += 0.8 }     // the arrow stays a moment before it goes on
         }
         return delay
     }

@@ -8,6 +8,7 @@ background apps too. Falls back to System Events AppleScript.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from ..perception import accessibility as ax
 
@@ -126,18 +127,19 @@ def list_menus(app: str | None = None, menu: str | None = None, depth: int = 1) 
     return "\n".join(lines)
 
 
-def press_menu_item(path: str | list[str], app: str | None = None) -> str:
-    """Press 'Menu > Item > Subitem' in the frontmost (or named) app."""
+def press_menu_item(path: str | list[str], app: str | None = None, *, ctx: Any = None) -> str:
+    """Press 'Menu > Item > Subitem' in the frontmost (or named) app. ``ctx``: that of the run,
+    whose borrower runs the AppleScript fallback in Background."""
     parts = split_path(path)
     if len(parts) < 2:
         raise ValueError("menu path needs at least 'Menu > Item'")
     if not _OK:
-        return _press_via_applescript(parts, app)
+        return _press_via_applescript(parts, app, ctx)
     pid, name = _app_pid(app)
     bar_items = _menu_bar_items(pid)
     idx = match_title([_title(b) for b in bar_items], parts[0])
     if idx is None:
-        return _press_via_applescript(parts, app or name)
+        return _press_via_applescript(parts, app or name, ctx)
     current = bar_items[idx]
     trail = [_title(current)]
     for want in parts[1:]:
@@ -153,7 +155,7 @@ def press_menu_item(path: str | list[str], app: str | None = None) -> str:
         return f"ERROR: '{' › '.join(trail)}' is disabled right now."
     err = AX.AXUIElementPerformAction(current, "AXPress")
     if err != 0:
-        return _press_via_applescript(parts, app or name)
+        return _press_via_applescript(parts, app or name, ctx)
     return f"Pressed menu {' › '.join(trail)} in {name}."
 
 
@@ -171,13 +173,16 @@ def applescript_for(parts: list[str], process: str) -> str:
             f"to click menu item {_as_quote(parts[-1])} of {ref}")
 
 
-def _press_via_applescript(parts: list[str], app: str | None) -> str:
+def _press_via_applescript(parts: list[str], app: str | None, ctx: Any = None) -> str:
+    from . import executor
     from .applescript import run_applescript
 
     process = app or ax.frontmost_app().get("name", "")
     if not process:
         return "ERROR: no app to target for the menu path."
-    res = run_applescript(applescript_for(parts, process))
+    res = executor.borrow_unlocked(
+        ctx, lambda: run_applescript(applescript_for(parts, process)), needs_app=False,
+        restore_pointer=False)
     if res.returncode != 0:
         return f"ERROR: menu {' > '.join(parts)} not pressed: {res.summary(300)}"
     return f"Pressed menu {' › '.join(parts)} in {process} (System Events)."

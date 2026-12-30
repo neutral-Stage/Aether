@@ -219,13 +219,13 @@ def test_batch_stops_at_decline_and_rejects_bad_actions(agent, monkeypatch) -> N
                                                        "args": {"actions": []}}]}),
                        ("batch_actions", {"actions": [{"tool": "wait", "args": ["bad"]}]})])
     _, dispatched = _run(agent, client, monkeypatch)
-    assert [n for n, _ in dispatched] == ["click_element", "wait"]   # "Select All", last wait
+    assert [n for n, _ in dispatched] == ["click_element"] + ["wait"] * 5   # "Select All", 5 of 6
     assert confirms and "Empty Trash" in confirms[0]
     assert "Stopped after action 2" in _result(client, 1)
     assert "not allowed in a batch" in _result(client, 2)
-    assert "at most 5" in _result(client, 3)
+    assert _result(client, 3).endswith("1 more action was not run (at most 5 per batch).")
     assert "not allowed in a batch" in _result(client, 4)
-    assert _result(client, 5).startswith("1. wait")      # non-dict args → {}
+    assert _result(client, 5).startswith("ERROR: The batch was malformed")      # args: a list
 
 
 def test_events_for_text_and_screenshots(agent, monkeypatch) -> None:  # noqa: ANN001

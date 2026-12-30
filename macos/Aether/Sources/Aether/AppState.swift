@@ -24,6 +24,12 @@ final class AppState: ObservableObject {
     @Published var ambientActive = false
     @Published var feedbackText = ""
     @Published var fleetSessionStates: [String: String] = [:]
+    /// How much Aether may do. The sidecar keeps it and enforces it.
+    @Published private(set) var mode: AgentMode = .drive
+    /// Counts the requests to change the mode, to tell the answer to the latest one.
+    private var modeRequests = 0
+    /// Counts the times STOP was pressed.
+    private var stops = 0
 
     var fleetActiveCount: Int {
         fleetSessionStates.values.filter {
@@ -33,7 +39,23 @@ final class AppState: ObservableObject {
 
     private var voiceSettings = VoiceSettings()
     private var betaSettings = BetaSettings()
-    private var pendingConfirmId: String?
+    @Published private(set) var liveSettings = LiveSettings()
+    /// Between asking for Live and connecting to it, while the sidecar is asked for the
+    /// disclosure or told of the consent. STOP clears it, and then Live does not start.
+    private var liveStarting = false
+    /// What Live was last asked to start with, for after the consent sheet.
+    private var liveRequest: (source: String, text: String?) = ("menu", nil)
+    /// The user said "Not now". Until they accept, "Hey Aether" works as it does without Live.
+    private var liveDeclined = false
+    /// Turns the wake listener that Live replaced back on.
+    private var resumeWake: (() -> Void)?
+    private var pendingConfirmId: String? {
+        didSet {
+            if let old = oldValue, old != pendingConfirmId { clickOnlyConfirms.remove(old) }
+        }
+    }
+    /// Confirmations shown as click only while Live was on. They stay so when it ends.
+    private var clickOnlyConfirms: Set<String> = []
     private var pendingQuestionId: String?
     /// Conversation of the last run; a request within `followUpWindow` of it
     /// continues the conversation, so "now do the same for…" has context.
@@ -56,12 +78,20 @@ final class AppState: ObservableObject {
             return self.isPTTHeld || self.isTalkHeld || self.tts.isSpeaking || self.client.isRunning
                 || self.dictation.state != .idle || self.quickSkills.recordingSkillId != nil
         }
+        listener.wakeAloneIsEnough = { [weak self] in
+            guard let self else { return false }
+            return self.wakeStartsLiveNow(engine: "speech")
+        }
         listener.onCommand = { [weak self] command in
             guard let self else { return }
             self.world.transcript = command
             self.world.currentStep = "Heard: \(command)"
             self.refreshHUD()
-            self.routeSpokenText(command)
+            if self.wakeStartsLiveNow(engine: "speech") {
+                self.startLive(source: "wake", text: command.isEmpty ? nil : command)
+            } else {
+                self.routeSpokenText(command)
+            }
         }
         return listener
     }()
@@ -70,7 +100,14 @@ final class AppState: ObservableObject {
     let commandBar = CommandBarPanel()
     let confirmation = ConfirmationPanel()
     let questionPanel = QuestionPanel()
+    /// The app's own question after "do it for me". Apart from `questionPanel`, which is the
+    /// agent's, so that neither closes the other.
+    private let handoffPanel = QuestionPanel()
     let overlay = OverlayController()
+    private let companion = CompanionController()
+    /// What the companion shows. Its rest point is set before it is first drawn.
+    private var companionModel = CompanionModel(rest: .zero)
+    private var companionTicker: Task<Void, Never>?
     private let talkHotkey = ModifierHoldController()
     @Published var isTalkHeld = false
     private var talkPointer: CGPoint?
@@ -139,6 +176,35 @@ final class AppState: ObservableObject {
     private let transformPanel = TransformPanel()
     private let chipsPanel = ChipsPanel()
     private let chipsHotkey = CommandBarHotkeyController(modifiers: [.control, .option], keyCode: 8)
+    /// ⌃⌥L starts and stops Live.
+    private let liveHotkey = CommandBarHotkeyController(modifiers: AetherConfig.liveHotkeyModifiers,
+                                                        keyCode: AetherConfig.liveHotkeyKeyCode)
+    /// The hands-free session (docs/LIVE.md).
+    lazy var live: LiveController = {
+        let controller = LiveController()
+        controller.aetherAudible = { [weak self] in
+            guard let self else { return false }
+            return self.tts.isSpeaking
+        }
+        controller.onChange = { [weak self] in
+            guard let self else { return }
+            self.updateLivePause()
+            self.refreshHUD()
+        }
+        controller.onTranscript = { [weak self] role, text in
+            guard let self else { return }
+            if role == "user" {
+                self.world.transcript = text
+            } else {
+                self.world.currentStep = text
+            }
+            self.refreshHUD()
+        }
+        controller.onProblem = { [weak self] message in self?.showStatus(message) }
+        controller.onEnded = { [weak self] reason, message in self?.liveEnded(reason, message) }
+        return controller
+    }()
+    private let liveConsent = LiveConsentPanel()
     let updateChecker = SparkleUpdateController()
     let sidecar = SidecarSupervisor()
     lazy var realtimeSession = RealtimeVoiceSession()
@@ -152,6 +218,7 @@ final class AppState: ObservableObject {
 
     init() {
         showOnboarding = !AetherConfig.hasCompletedOnboarding
+        overlay.fliesArrow = !companion.isVisible
         voice.configure(energyThreshold: 0.02)
         voice.onMetrics = { [weak self] sttMs, ttsMs, voiceRttMs in
             Task { await self?.client.reportVoiceMetrics(sttMs: sttMs, ttsMs: ttsMs, voiceRttMs: voiceRttMs) }
@@ -186,6 +253,9 @@ final class AppState: ObservableObject {
         chipsHotkey.onToggle = { [weak self] in
             Task { @MainActor in await self?.showChips() }
         }
+        liveHotkey.onToggle = { [weak self] in
+            Task { @MainActor in self?.toggleLive(source: "hotkey") }
+        }
         transformHotkey.onToggle = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
@@ -211,11 +281,13 @@ final class AppState: ObservableObject {
                 Task { @MainActor in self?.handleBackgroundEvent(event) }
             }
         }
+        startCompanionTicker()
         nativeEffector.start()  // loopback capture endpoint for the sidecar
         stopController.isActive = { [weak self] in
             guard let self else { return false }
             return self.client.isRunning || self.activeGuideId != nil || self.streamingTalkId != nil
                 || self.tts.isSpeaking || self.overlay.isShowing || self.pendingConfirmId != nil
+                || self.live.isOn || self.liveStarting
         }
         stopController.onTripleControl = { [weak self] in self?.toggleAlwaysListening() }
         stopController.start()
@@ -226,8 +298,16 @@ final class AppState: ObservableObject {
         dictationHotkey.start()
         transformHotkey.start()
         chipsHotkey.start()
-        dictation.onStatus = { [weak self] status in self?.showStatus(status) }
-        quickSkills.onStatus = { [weak self] status in self?.showStatus(status) }
+        liveHotkey.start()
+        // These three report each start and end of a recording, which pauses Live.
+        dictation.onStatus = { [weak self] status in
+            self?.showStatus(status)
+            self?.updateLivePause()
+        }
+        quickSkills.onStatus = { [weak self] status in
+            self?.showStatus(status)
+            self?.updateLivePause()
+        }
         quickSkills.speak = { [weak self] text in await self?.speakWithBargeIn(text) }
         Task { await quickSkills.reload() }
         screenMemory.onStatus = { [weak self] status in self?.showStatus(status) }
@@ -239,12 +319,16 @@ final class AppState: ObservableObject {
                 || self.dictation.state != .idle || self.activeGuideId != nil
         }
         hints.start()
-        meetings.onStatus = { [weak self] status in self?.showStatus(status) }
+        meetings.onStatus = { [weak self] status in
+            self?.showStatus(status)
+            self?.updateLivePause()
+        }
         nextMeeting.start()
         audio.refreshMicPermission()
         stt.refreshAuthorization()
         Task {
             await client.checkHealth()
+            await loadMode()
             if let settings = await client.fetchVoiceConfig() {
                 voiceSettings = settings
                 bargeInEnabled = settings.bargeIn
@@ -263,6 +347,9 @@ final class AppState: ObservableObject {
                     wireRealtime()
                     await realtimeSession.connect()
                 }
+            }
+            if let settings = await client.fetchLiveConfig() {
+                liveSettings = settings
             }
             if let beta = await client.fetchBetaConfig() {
                 betaSettings = beta
@@ -286,14 +373,19 @@ final class AppState: ObservableObject {
             speechWake.start()
         } else if beta.ambientListening || beta.wakeWord {
             ambientActive = true
-            ambient.start(threshold: voiceSettings.vadEnergyThreshold)
-            wakeWord.engine = beta.wakeWordEngine == "porcupine" ? .porcupine : .energy
-            wakeWord.isListening = beta.wakeWord
+            startAmbient(beta)
         }
         if beta.continuousScreenStream {
             startScreenStream(fps: beta.screenStreamFPS)
         }
         CrashReporter.installIfEnabled(beta.crashReporting)
+    }
+
+    private func startAmbient(_ beta: BetaSettings) {
+        // The engine first: `ambient.start` only sets up Porcupine's audio when it is chosen.
+        wakeWord.engine = beta.wakeWordEngine == "porcupine" ? .porcupine : .energy
+        ambient.start(threshold: voiceSettings.vadEnergyThreshold)
+        wakeWord.isListening = beta.wakeWord
     }
 
     private func startScreenStream(fps: Double) {
@@ -320,7 +412,7 @@ final class AppState: ObservableObject {
         commandBar.toggle(
             goalText: binding,
             isRunning: client.isRunning,
-            onSubmit: { [weak self] goal in self?.submitGoal(goal) }
+            onSubmit: { [weak self] goal in self?.submitGoal(goal, origin: .typed) }
         )
     }
 
@@ -331,16 +423,203 @@ final class AppState: ObservableObject {
             voice: voice,
             isRunning: client.isRunning,
             sidecarOK: client.healthOK,
-            ambientActive: ambientActive,
+            ambientActive: ambientActive && !live.isOn,     // Live turns the wake listener off
             fleetActiveCount: fleetActiveCount,
+            liveState: live.state,
+            liveSummary: live.summary,
+            mode: mode,
             onStop: { [weak self] in self?.handleStop() }
         )
-        hud.setClickThrough(!client.isRunning && !audio.isRecording && pendingConfirmId == nil)
+        hud.setClickThrough(!client.isRunning && !audio.isRecording && pendingConfirmId == nil
+                            && !live.isOn)
+        updateCompanion()
+    }
+
+    // MARK: - The mode (docs/superpowers/specs/2026-12-28-companion-modes-design.md)
+
+    /// The mode the sidecar has kept. When it can't be asked, the first event of /events tells it.
+    private func loadMode() async {
+        do {
+            adoptMode(try await client.getMode())
+        } catch {
+            NSLog("[Aether] could not load the mode: %@", error.localizedDescription)
+        }
+    }
+
+    /// Change the mode, for `source`: menu, typed, voice or auto. Returns why it was not changed,
+    /// which also shows in the HUD, or nil when it was.
+    @discardableResult
+    func setMode(_ new: AgentMode, source: String) async -> String? {
+        modeRequests += 1
+        let request = modeRequests
+        do {
+            let answer = try await client.setMode(new, source: source)
+            // The answer to a switch that stops a task can come after that to a later switch.
+            if request == modeRequests { adoptMode(answer) }
+            return nil
+        } catch {
+            showStatus(error.localizedDescription)
+            return error.localizedDescription
+        }
+    }
+
+    /// `new` is in effect.
+    private func adoptMode(_ new: AgentMode) {
+        guard new != mode else { return }
+        mode = new
+        if new.acts {
+            closeHandoffQuestion()     // Aether can act now, so there is nothing left to switch
+        } else {
+            // The sidecar stopped what was running and answered no to what it asked.
+            if pendingConfirmId != nil {
+                pendingConfirmId = nil
+                confirmation.hide()
+            }
+            if pendingQuestionId != nil {
+                pendingQuestionId = nil
+                questionPanel.hide()
+            }
+        }
+        refreshHUD()
+    }
+
+    /// "Guide mode": a request that only sets the mode. It starts no run and leaves a running
+    /// one to the sidecar. `observer` gets the answer as the end of a run.
+    private func runModeCommand(_ new: AgentMode, origin: GoalOrigin,
+                                observer: ((SidecarEvent) -> Void)? = nil) {
+        Task {
+            let problem = await setMode(new, source: origin.modeSource)
+            let answer = problem ?? new.announcement
+            if problem == nil {
+                observer?(.done(result: answer, world: nil))
+            } else {
+                observer?(.error(answer))
+            }
+            showStatus(answer)
+            if origin == .spoken { await speakWithBargeIn(answer) }
+        }
+    }
+
+    /// "Do it for me" in a guide, in a mode in which Aether can't. A goal without a guide (a
+    /// trigger's) never asks.
+    nonisolated static func handoffNeedsPrompt(mode: AgentMode, guideId: String?) -> Bool {
+        guideId != nil && !mode.acts
+    }
+
+    /// The mode picked in the handoff question. Nil: none, so nothing runs.
+    nonisolated static func handoffChoice(_ answer: String?) -> AgentMode? {
+        AgentMode.allCases.first { $0.acts && $0.label == answer }
+    }
+
+    /// What to answer a new task while one is being followed, or nil: go ahead. Sending it
+    /// would take the stream of the running one away, and the sidecar would then turn the new
+    /// one down, so the running one would go on unseen and its answer would never arrive.
+    nonisolated static func busyAnswer(isRunning: Bool) -> String? {
+        isRunning
+            ? "Not done. Aether is still working on a task. Say stop first, or ask again when it is done."
+            : nil
+    }
+
+    /// Not over a confirmation or a question of the agent, which would be hidden behind it.
+    nonisolated static func handoffMayAsk(confirmId: String?, questionId: String?) -> Bool {
+        confirmId == nil && questionId == nil
+    }
+
+    /// Why the handoff question is not shown. The guide is over by then, so "do it for me"
+    /// said once more would not reach it.
+    private static let handoffNotAsked =
+        "Not done. Answer what is open first, then start the guide again."
+
+    private static let handoffQuestion = "Switch modes to let Aether do it?"
+
+    /// The handoff question is about a goal that something newer has taken the place of. Nothing
+    /// happens when it is not open, as after a click on one of its own buttons.
+    private func closeHandoffQuestion() {
+        guard handoffPanel.isVisible else { return }
+        handoffPanel.hide()
+        if world.currentStep == Self.handoffQuestion { world.currentStep = "" }
+    }
+
+    private func askToSwitchModes(for goal: String) {
+        guard Self.handoffMayAsk(confirmId: pendingConfirmId, questionId: pendingQuestionId) else {
+            showStatus(Self.handoffNotAsked)
+            return
+        }
+        showStatus(Self.handoffQuestion)
+        handoffPanel.show(question: Self.handoffQuestion,
+                          options: AgentMode.allCases.filter(\.acts).map(\.label),
+                          choicesOnly: true) { [weak self] answer in
+            guard let self else { return }
+            self.showStatus("")
+            guard let chosen = Self.handoffChoice(answer) else { return }
+            let stopsBefore = self.stops
+            Task {
+                // The user clicked, which may set any mode.
+                guard await self.setMode(chosen, source: "menu") == nil,
+                      self.stops == stopsBefore else { return }
+                guard !self.client.isRunning else {
+                    self.showStatus("Not done, something else is running.")
+                    return
+                }
+                self.submitGoal(goal, origin: .auto)
+            }
+        }
+    }
+
+    // MARK: - The companion
+
+    /// Show or hide the companion. Nothing else in the app depends on it, but that the pointer
+    /// overlay's own arrow flies only without it.
+    var showsCompanion: Bool {
+        get { companion.isVisible }
+        set {
+            objectWillChange.send()
+            companion.isVisible = newValue
+            overlay.fliesArrow = !newValue
+        }
+    }
+
+    /// Whether the app hears the user now, by whichever way.
+    nonisolated static func companionListening(pttHeld: Bool, talkHeld: Bool, recording: Bool,
+                                               live: LiveState) -> Bool {
+        pttHeld || talkHeld || recording || live == .listening || live == .hearing
+    }
+
+    /// Some of what the companion shows runs out, and the user can drag the HUD it rests beside.
+    private func startCompanionTicker() {
+        guard companionTicker == nil else { return }
+        companionTicker = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self else { return }
+                self.updateCompanion()
+            }
+        }
+    }
+
+    /// Seconds from a fixed start, for everything that `companionModel` is told.
+    private var companionClock: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Tell the model what the app knows and draw what comes of it. Every change to what counts
+    /// as listening is followed by `refreshHUD`, which calls this.
+    private func updateCompanion() {
+        let now = companionClock
+        if let rest = companion.restPoint(beside: hud.frame) { companionModel.setRest(rest) }
+        companionModel.setListening(
+            Self.companionListening(pttHeld: isPTTHeld, talkHeld: isTalkHeld,
+                                    recording: audio.isRecording, live: live.state),
+            now: now)
+        companionModel.tick(now: now)
+        companion.render(companionModel.display, mode: mode)
     }
 
     /// Triple-tap Control: listen for "Hey Aether …" until tapped again. The on-device
     /// recognizer is used, so audio stays on this Mac; the HUD shows it is listening.
     func toggleAlwaysListening() {
+        guard !live.isOn else {
+            showStatus("Live is on and listening already")
+            return
+        }
         if ambientActive {
             speechWake.stop()
             ambient.stop()
@@ -358,6 +637,170 @@ final class AppState: ObservableObject {
         showStatus("Listening for “Hey Aether …” · triple-tap Control to stop")
     }
 
+    // MARK: - Live mode (docs/LIVE.md)
+
+    /// Stop Live, or start it, after the consent sheet when that is needed.
+    func toggleLive(source: String = "menu") {
+        if live.isOn {
+            Task { await live.stop() }
+        } else {
+            startLive(source: source, text: nil)
+        }
+    }
+
+    /// Whether "Hey Aether" starts Live. Never with the energy engine, which reacts to any
+    /// loud noise.
+    nonisolated static func wakeMayStartLive(engine: String, settings: LiveSettings) -> Bool {
+        settings.enabled && settings.wakeStartsLive && (engine == "speech" || engine == "porcupine")
+    }
+
+    /// Not while "Hey Aether, …" has something to answer: a guide, a confirmation, a question.
+    /// Nor when the user declined Live, or is about to answer whether to start it.
+    private func wakeStartsLiveNow(engine: String) -> Bool {
+        !liveDeclined && !liveStarting && !liveConsent.isShowing
+            && activeGuideId == nil && pendingConfirmId == nil && pendingQuestionId == nil
+            && Self.wakeMayStartLive(engine: engine, settings: liveSettings)
+    }
+
+    /// The request that was said to "Hey Aether" and has to run without Live, because Live
+    /// did not come on. `endReason` is that of `LiveController.onEnded`, nil when it did not
+    /// get to start. Nil when there is none, or when the user stopped it.
+    nonisolated static func commandWithoutLive(source: String, text: String?, wasReady: Bool,
+                                               endReason: String?) -> String? {
+        guard source == "wake", !wasReady, endReason != "user", endReason != "stop",
+              let command = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !command.isEmpty else { return nil }
+        return command
+    }
+
+    /// The request was not said to what has come up since, and must not answer it. A mode command
+    /// answers nothing.
+    nonisolated static func mayRunWithoutLive(_ command: String, somethingOpen: Bool) -> Bool {
+        !somethingOpen || ModeCommand.parse(command) != nil
+    }
+
+    /// Live did not come on: run what "Hey Aether" was asked for as if there was no Live.
+    private func runWithoutLive(wasReady: Bool = false, endReason: String? = nil) {
+        let command = Self.commandWithoutLive(source: liveRequest.source, text: liveRequest.text,
+                                              wasReady: wasReady, endReason: endReason)
+        liveRequest = ("menu", nil)
+        guard let command else { return }
+        let somethingOpen = pendingConfirmId != nil || pendingQuestionId != nil
+            || activeGuideId != nil
+        guard Self.mayRunWithoutLive(command, somethingOpen: somethingOpen) else {
+            showStatus("Not done, please ask again: \(command)")
+            return
+        }
+        routeSpokenText(command)
+    }
+
+    /// Live would hear what is being said to push-to-talk too.
+    private func pushToTalkBlocksLive() -> Bool {
+        guard isPTTHeld else { return false }
+        showStatus("Finish push-to-talk first, then start Live")
+        return true
+    }
+
+    private func startLive(source: String, text: String?) {
+        guard liveSettings.enabled, !live.isOn, !liveStarting, !pushToTalkBlocksLive()
+        else { return }
+        liveStarting = true
+        // With the sheet open, "Hey Aether" may have asked for something already: keep that.
+        if !liveConsent.isShowing { liveRequest = (source, text) }
+        showStatus("Starting Live…")
+        Task {
+            let disclosure = await client.fetchLiveDisclosure()
+            guard liveStarting else { return }     // STOP came in between
+            liveStarting = false
+            showStatus("")
+            if let disclosure, !disclosure.consented {
+                askLiveConsent(disclosure)
+            } else {
+                // With no disclosure Live can't run, and the sidecar's refusal says why.
+                await connectLive(summary: disclosure?.summary ?? "")
+            }
+        }
+    }
+
+    private func askLiveConsent(_ disclosure: LiveDisclosure) {
+        liveConsent.show(disclosure) { [weak self] accepted in
+            guard let self else { return }
+            self.liveDeclined = !accepted
+            guard accepted else {
+                self.runWithoutLive()
+                return
+            }
+            self.liveStarting = true
+            Task {
+                let saved = await self.client.acceptLiveConsent(key: disclosure.key)
+                guard self.liveStarting else { return }     // STOP came in between
+                self.liveStarting = false
+                guard saved else {
+                    self.showStatus("Couldn't save your answer. Try starting Live again.")
+                    self.runWithoutLive()
+                    return
+                }
+                await self.connectLive(summary: disclosure.summary)
+            }
+        }
+    }
+
+    private func connectLive(summary: String) async {
+        guard !live.isOn else { return }
+        guard !pushToTalkBlocksLive() else {
+            runWithoutLive()
+            return
+        }
+        // Live hears everything itself.
+        if speechWake.isRunning {
+            speechWake.stop()
+            resumeWake = { [weak self] in self?.speechWake.start() }
+        } else if ambient.isActive {
+            ambient.stop()
+            resumeWake = { [weak self] in
+                guard let self else { return }
+                self.startAmbient(self.betaSettings)
+            }
+        }
+        live.prepare(summary: summary, energyThreshold: voiceSettings.vadEnergyThreshold)
+        await live.start(source: liveRequest.source, text: liveRequest.text)
+    }
+
+    private func liveEnded(_ reason: String, _ message: String?) {
+        resumeWake?()
+        resumeWake = nil
+        switch reason {
+        case "consent":
+            // What Live would send changed since the user accepted.
+            Task {
+                if let disclosure = await client.fetchLiveDisclosure() {
+                    askLiveConsent(disclosure)
+                } else {
+                    showStatus("Live did not start. Try again.")
+                    runWithoutLive()
+                }
+            }
+        case "error":
+            showStatus(message ?? "Live ended because of a problem.")
+            runWithoutLive(wasReady: live.wasReady, endReason: reason)
+        case "idle":
+            showStatus("Live ended: nothing was said for a while.")
+        default:
+            refreshHUD()
+        }
+    }
+
+    /// While something else records the microphone, its words are not for Live.
+    private func updateLivePause() {
+        guard live.isOn else { return }
+        if isTalkHeld || dictation.state == .recording || quickSkills.recordingSkillId != nil
+            || meetings.active != nil {
+            live.pause()
+        } else {
+            live.resume()
+        }
+    }
+
     /// A short status line in the HUD (dictation, transform).
     private func showStatus(_ text: String) {
         world.currentStep = text
@@ -372,13 +815,25 @@ final class AppState: ObservableObject {
 
     /// Run a request. The chat window passes its conversation and an observer
     /// that receives every run event; other callers continue the last
-    /// conversation when it ended recently.
-    func submitGoal(_ goal: String, chatSession: String? = nil,
+    /// conversation when it ended recently. `origin` has no default, so that every
+    /// caller says where the goal came from: only a typed one may raise the mode.
+    func submitGoal(_ goal: String, chatSession: String? = nil, origin: GoalOrigin,
                     observer: ((SidecarEvent) -> Void)? = nil) {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if let new = ModeCommand.parse(trimmed) {
+            runModeCommand(new, origin: origin, observer: observer)
+            return
+        }
+        closeHandoffQuestion()
         if GuideIntent.isGuideRequest(trimmed), activeGuideId == nil {
             startGuide(trimmed)
+            return
+        }
+        if let busy = Self.busyAnswer(isRunning: client.isRunning) {
+            observer?(.error(busy))
+            showStatus(busy)
+            if origin == .spoken { Task { await speakWithBargeIn(busy) } }
             return
         }
         world.reset()
@@ -388,6 +843,7 @@ final class AppState: ObservableObject {
         refreshHUD()
 
         var options = RunOptions()
+        options.origin = origin
         if observer != nil {
             options.sessionId = chatSession
         } else if let sid = sessionId, let ended = lastRunEnded,
@@ -412,11 +868,14 @@ final class AppState: ObservableObject {
                 self.lastRunEnded = Date()
                 self.questionPanel.hide()
                 self.pendingQuestionId = nil
-                self.lastResult = result
                 self.world.apply(world: snap)
                 self.world.status = "idle"
-                self.world.currentStep = result
-                Task { await self.speakWithBargeIn(result) }
+                // An instant command ("scroll down") has no result: its label stays, unspoken.
+                if !result.isEmpty {
+                    self.lastResult = result
+                    self.world.currentStep = result
+                    Task { await self.speakWithBargeIn(result) }
+                }
             case .error(let msg):
                 self.lastRunEnded = Date()
                 self.questionPanel.hide()
@@ -429,14 +888,15 @@ final class AppState: ObservableObject {
                 self.world.currentStep = "Stopped"
             case .ping:
                 break
-            case let .confirmRequest(requestId, description, grant):
+            case let .confirmRequest(requestId, description, grant, voiceOK):
                 if self.pendingConfirmId != requestId {
                     self.showConfirmation(requestId: requestId, description: description,
-                                          grant: grant)
+                                          grant: grant, voiceOK: voiceOK)
                 }
-            case let .draftRequest(requestId, description, fields):
+            case let .draftRequest(requestId, description, fields, voiceOK):
                 if self.pendingConfirmId != requestId {
-                    self.showDraft(requestId: requestId, description: description, fields: fields)
+                    self.showDraft(requestId: requestId, description: description, fields: fields,
+                                   voiceOK: voiceOK)
                 }
             case .fleet(let payload):
                 if let sid = payload["session_id"] as? String,
@@ -445,6 +905,8 @@ final class AppState: ObservableObject {
                 }
             case .runRequest:
                 break  // proactive auto-run is handled by the persistent /events stream
+            case .companion, .modeChanged, .eventsStreamOpened, .eventsStreamClosed:
+                break  // only on the /events stream
             case .question(let requestId, let question, let options):
                 if self.pendingQuestionId != requestId {
                     self.showQuestion(requestId: requestId, question: question, options: options)
@@ -453,7 +915,7 @@ final class AppState: ObservableObject {
                 self.sessionId = sid
             case .pointer(let targets):
                 self.overlay.show(targets: targets)
-            case .guideStep, .guideDone, .talkToken, .talkDone:
+            case .guideStep, .guideDone, .talkToken, .talkDone, .requestOver, .liveTaskDone:
                 self.handleBackgroundEvent(event)
             case let .token(step, text):
                 // The model's reply as it streams, shown until the next action.
@@ -474,8 +936,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func showDraft(requestId: String, description: String, fields: [DraftField]) {
+    private func showDraft(requestId: String, description: String, fields: [DraftField],
+                           voiceOK: Bool) {
         pendingConfirmId = requestId
+        if live.isOn && !voiceOK { clickOnlyConfirms.insert(requestId) }
         world.currentStep = "Check the draft before it goes out"
         refreshHUD()
         confirmation.showDraft(
@@ -493,15 +957,25 @@ final class AppState: ObservableObject {
                 self.pendingConfirmId = nil
                 self.refreshHUD()
             })
+        // Only Live reads a draft out, and only one that a spoken yes may send.
+        if live.isOn && voiceOK {
+            Task {
+                await speakConfirmationPrompt(requestId: requestId, description: description,
+                                              voiceOK: voiceOK)
+            }
+        }
     }
 
-    private func showConfirmation(requestId: String, description: String, grant: String = "") {
+    private func showConfirmation(requestId: String, description: String, grant: String,
+                                  voiceOK: Bool) {
         pendingConfirmId = requestId
+        if live.isOn && !voiceOK { clickOnlyConfirms.insert(requestId) }
         world.currentStep = "Confirm: \(description)"
         refreshHUD()
         confirmation.show(
             description: description,
             grant: grant,
+            voiceOK: voiceOK || !live.isOn,
             onApprove: { [weak self] remember in
                 guard let self else { return }
                 Task { await self.client.submitConfirmation(requestId: requestId, approved: true,
@@ -516,20 +990,40 @@ final class AppState: ObservableObject {
                 self.refreshHUD()
             }
         )
-        Task { await speakConfirmationPrompt(description) }
+        Task {
+            await speakConfirmationPrompt(requestId: requestId, description: description,
+                                          voiceOK: voiceOK)
+        }
     }
 
     /// Events from the persistent /events stream (proactive runs, guide mode).
     func handleBackgroundEvent(_ event: SidecarEvent) {
         switch event {
-        case let .draftRequest(requestId, description, fields):
+        case let .draftRequest(requestId, description, fields, voiceOK):
             guard pendingConfirmId != requestId else { return }
-            showDraft(requestId: requestId, description: description, fields: fields)
-        case let .confirmRequest(requestId, description, grant):
+            showDraft(requestId: requestId, description: description, fields: fields,
+                      voiceOK: voiceOK)
+        case let .confirmRequest(requestId, description, grant, voiceOK):
             // Runs started elsewhere (realtime voice, triggers) ask here too; a run's own
             // stream may deliver the same request, so show it once.
             guard pendingConfirmId != requestId else { return }
-            showConfirmation(requestId: requestId, description: description, grant: grant)
+            showConfirmation(requestId: requestId, description: description, grant: grant,
+                             voiceOK: voiceOK)
+        case .requestOver(let requestId):
+            // Answered by voice in Live, or timed out: the panel has nothing left to ask.
+            if pendingConfirmId == requestId {
+                pendingConfirmId = nil
+                confirmation.hide()
+                refreshHUD()
+            }
+            if pendingQuestionId == requestId {
+                pendingQuestionId = nil
+                questionPanel.hide()
+                refreshHUD()
+            }
+        case .liveTaskDone(let result):
+            lastResult = result
+            showStatus(result)
         case let .question(requestId, question, options):
             guard pendingQuestionId != requestId else { return }
             showQuestion(requestId: requestId, question: question, options: options)
@@ -550,9 +1044,31 @@ final class AppState: ObservableObject {
             } else {
                 markSpeculationDone(id: id)
             }
-        case .runRequest(let goal):
-            if !client.isRunning { submitGoal(goal) }
+        case let .runRequest(goal, _, guideId):
+            if let guideId, guideId == activeGuideId {
+                // The guide handed over: it is done, and what is said from now on is not for it.
+                activeGuideId = nil
+                overlay.clear()
+                world.status = "idle"
+            }
+            guard !client.isRunning else { return }
+            if Self.handoffNeedsPrompt(mode: mode, guideId: guideId) {
+                askToSwitchModes(for: goal)
+            } else {
+                submitGoal(goal, origin: .auto)
+            }
+        case .companion(let event):
+            companionModel.apply(event, now: companionClock)
+            updateCompanion()
+        case let .modeChanged(new, _):
+            adoptMode(new)
+        case .eventsStreamOpened:
+            companionModel.streamReconnected()
+        case .eventsStreamClosed:
+            companionModel.streamLost()
+            updateCompanion()
         case let .guideStep(id, index, total, say, target):
+            closeHandoffQuestion()
             activeGuideId = id
             world.status = "guiding"
             world.currentStep = "Step \(index + 1) of \(total): \(say)"
@@ -618,8 +1134,33 @@ final class AppState: ObservableObject {
         lastRunEnded = nil
     }
 
-    private func speakConfirmationPrompt(_ description: String) async {
-        await tts.speak("Confirm: \(description). Say yes or no.")
+    nonisolated static func confirmPrompt(description: String, voiceOK: Bool,
+                                          liveOn: Bool) -> String {
+        liveOn && !voiceOK
+            ? "Confirm: \(description). This one needs a click."
+            : "Confirm: \(description). Say yes or no."
+    }
+
+    private func speakConfirmationPrompt(requestId: String, description: String,
+                                         voiceOK: Bool) async {
+        // Not over a reply of Live's, but no longer than 5 s.
+        for _ in 0 ..< 50 where live.isPlaying {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard pendingConfirmId == requestId else { return }     // answered or replaced meanwhile
+        // Live may have ended during the wait, and what was click only still is.
+        let liveOn = live.isOn || clickOnlyConfirms.contains(requestId)
+        let played = await tts.speak(Self.confirmPrompt(description: description, voiceOK: voiceOK,
+                                                        liveOn: liveOn))
+        guard live.isOn && pendingConfirmId == requestId else { return }     // answered meanwhile
+        if played {
+            // Live takes a spoken answer from here on.
+            await live.confirmPromptDone(requestId: requestId)
+        } else {
+            // The user may not have heard what a yes would approve.
+            clickOnlyConfirms.insert(requestId)
+            showStatus("Use the panel to confirm.")
+        }
     }
 
     /// Queue speech behind whatever is already being said (streamed talk clauses).
@@ -667,8 +1208,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    nonisolated static func voiceMayAnswer(requestId: String, clickOnly: Set<String>) -> Bool {
+        !clickOnly.contains(requestId)
+    }
+
     private func handleVoiceConfirmation(_ text: String) {
-        guard pendingConfirmId != nil else { return }
+        // While Live is on, only the sidecar decides what a spoken yes approves.
+        guard let requestId = pendingConfirmId, !live.isOn,
+              Self.voiceMayAnswer(requestId: requestId, clickOnly: clickOnlyConfirms)
+        else { return }
         let lower = text.lowercased()
         if lower.contains("yes") || lower.contains("confirm") || lower.contains("proceed") {
             Task {
@@ -689,15 +1237,21 @@ final class AppState: ObservableObject {
 
     func handleStop() {
         let started = Date()
+        stops += 1
         Task {
             _ = await client.stop()
         }
         client.cancelRun()
+        liveStarting = false
+        liveRequest = ("menu", nil)
+        liveConsent.hide()
+        Task { await live.stop() }
         voice.stopAll()
         confirmation.hide()
         pendingConfirmId = nil
         questionPanel.hide()
         pendingQuestionId = nil
+        handoffPanel.hide()
         lastRunEnded = Date()
         overlay.clear()
         talkGeneration += 1
@@ -750,7 +1304,8 @@ final class AppState: ObservableObject {
     }
 
     func beginPTT() {
-        guard !isPTTHeld, dictation.state == .idle, quickSkills.recordingSkillId == nil
+        // While Live is on it hears everything already.
+        guard !isPTTHeld, !live.isOn, dictation.state == .idle, quickSkills.recordingSkillId == nil
         else { return }
         speechGeneration += 1
         if realtimeActive {
@@ -778,6 +1333,7 @@ final class AppState: ObservableObject {
         refreshHUD()
     }
 
+    /// Does nothing after a `beginPTT` that was turned down, as it is while Live is on.
     func endPTT() async {
         guard isPTTHeld else { return }
         if realtimeActive {
@@ -813,9 +1369,13 @@ final class AppState: ObservableObject {
         routeSpokenText(text)
     }
 
-    /// What to do with something the user said: answer a pending confirmation or
-    /// question, steer a guide, stop, or run it as a request.
+    /// What to do with something the user said: set the mode, answer a pending confirmation
+    /// or question, steer a guide, stop, or run it as a request.
     private func routeSpokenText(_ text: String) {
+        if let new = ModeCommand.parse(text) {
+            runModeCommand(new, origin: .spoken)
+            return
+        }
         if pendingConfirmId != nil {
             handleVoiceConfirmation(text)
             return
@@ -837,7 +1397,7 @@ final class AppState: ObservableObject {
             handleStop()
             return
         }
-        submitGoal(text)
+        submitGoal(text, origin: .spoken)
     }
 
     private func transcribe(_ wav: Data) async throws -> String {
@@ -857,6 +1417,7 @@ final class AppState: ObservableObject {
         guard !isPTTHeld, !isTalkHeld, dictation.state == .idle, quickSkills.recordingSkillId == nil
         else { return }
         isTalkHeld = true
+        updateLivePause()
         talkGeneration += 1
         speechGeneration += 1
         talkPointer = point
@@ -871,6 +1432,7 @@ final class AppState: ObservableObject {
     func cancelTalk() {
         guard isTalkHeld else { return }
         isTalkHeld = false
+        updateLivePause()
         stopSpeculationRecognizer()
         cancelSpeculation()
         _ = audio.stopRecording()
@@ -881,6 +1443,7 @@ final class AppState: ObservableObject {
     func endTalk() async {
         guard isTalkHeld else { return }
         isTalkHeld = false
+        updateLivePause()
         stopSpeculationRecognizer()
         let wav = audio.stopRecording()
         guard !wav.isEmpty else { cancelSpeculation(); refreshHUD(); return }
@@ -1095,7 +1658,7 @@ final class AppState: ObservableObject {
                 self?.showStatus($0)
             }
         case "execute":
-            submitGoal(chip.prompt)
+            submitGoal(chip.prompt, origin: .auto)     // a model wrote it
         default:        // understand, ideate
             do {
                 try await askTalk(chip.prompt, at: pointer)
@@ -1106,7 +1669,14 @@ final class AppState: ObservableObject {
     }
 
     private func handleWakeWord() async {
-        guard !client.isRunning, !isPTTHeld else { return }
+        guard !client.isRunning, !isPTTHeld, !live.isOn, !liveStarting, !liveConsent.isShowing
+        else { return }
+        // Porcupine without its library or key falls back to the energy engine.
+        let engine = wakeWord.porcupineActive ? "porcupine" : "energy"
+        if wakeStartsLiveNow(engine: engine) {
+            startLive(source: "wake", text: nil)
+            return
+        }
         world.currentStep = "Wake word — listening…"
         refreshHUD()
         beginPTT()
@@ -1149,7 +1719,7 @@ struct MainWindowView: View {
                 .font(.title.bold())
             TextField("What should I do?", text: $app.goalText)
                 .textFieldStyle(.roundedBorder)
-                .onSubmit { app.submitGoal(app.goalText) }
+                .onSubmit { app.submitGoal(app.goalText, origin: .typed) }
 
             Toggle("Barge-in (interrupt speech)", isOn: $app.bargeInEnabled)
 
@@ -1195,7 +1765,7 @@ struct MainWindowView: View {
             }
 
             HStack {
-                Button("Run") { app.submitGoal(app.goalText) }
+                Button("Run") { app.submitGoal(app.goalText, origin: .typed) }
                     .disabled(app.client.isRunning || app.goalText.isEmpty)
                 Button(app.isPTTHeld ? "Release to send" : "Hold to talk") {
                     if app.isPTTHeld {

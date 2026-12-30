@@ -1,10 +1,12 @@
 """Formal tool registry (§12.1) with ToolSpec + dispatch."""
 from __future__ import annotations
 
+import contextlib
 import os
 
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable
 
 from ..perception import accessibility as ax
@@ -16,11 +18,19 @@ from ..effectors import ax_actions
 from ..effectors import applescript as ascript
 from ..effectors import browser as browser_fx
 from ..effectors import executor
+from ..effectors.announcing import announce, announce_element, pressable_elements
+from ..effectors.settle import wait_until
+from ..tools import background
 from ..tools import delegation as delegate_fx
+from ..core import fast_router
+from ..core import mode as mode_ctl
 from ..core import stop as stop_ctl
 from ..core.policy import normalize_file_roots
 
 Handler = Callable[[dict, "AgentContext"], str]
+
+# What ``Registry.dispatch`` answers for a call that the mode does not allow.
+BACKSTOP = "ERROR: not done. Aether is in {label} mode."
 
 
 @dataclass
@@ -45,6 +55,34 @@ class AgentContext:
     # (description) -> perception.locate.Located | None; set by the agent loop,
     # which owns the vision clients (click_described, point_at(description=)).
     locate: Any = None
+    # A handler whose path needs a different pause from its tool's ``settle``
+    # sets this; dispatch reads and clears it.
+    next_settle: float | None = None
+    # The mode of the run (core/mode.py). None: the mode that is stored when a tool is called.
+    mode: str | None = None
+    # A Background run's way to the real pointer, keyboard and front app (executor.borrow).
+    # None everywhere else.
+    borrower: executor.Borrower | None = None
+    # In Background, the app that ``elements`` and ``marks`` were read from ({"name", "pid"}). An
+    # index of one app is never used in another.
+    elements_app: dict | None = None
+    marks_app: dict | None = None
+    # Set by the agent loop, for the companion on screen. ``announce``: a call is about to act at
+    # this target ({"x", "y", "w", "h"}, or None). ``notify``: (state, label) of a Background run
+    # that waits for the user or borrows from them.
+    announce: Callable[[dict | None], None] | None = None
+    notify: Callable[[str, str], None] | None = None
+
+
+def _set_next_settle(ctx: Any, seconds: float | None) -> None:
+    # A context that cannot take attributes just gets the tool's own pause.
+    with contextlib.suppress(AttributeError):
+        ctx.next_settle = seconds
+
+
+def mode_of(ctx: Any) -> str:
+    """The mode a handler runs in: that of the run, or the stored one when ``ctx`` has none."""
+    return mode_ctl.normalize(getattr(ctx, "mode", None) or mode_ctl.current())
 
 
 @dataclass
@@ -55,6 +93,8 @@ class ToolSpec:
     impact: str  # read | reversible | destructive
     description: str = ""
     handler: Handler | None = None
+    # Seconds dispatch pauses after a successful call so the screen can settle.
+    settle: float = 0.0
 
     def to_anthropic(self) -> dict:
         return {
@@ -67,6 +107,7 @@ class ToolSpec:
 class Registry:
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
+        self.settle_sleep: Callable[[float], None] = time.sleep
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
@@ -109,6 +150,11 @@ class Registry:
         if name == "get_app_context":
             return f"read UI of {args.get('app', '')}"
         if name == "watch_app":
+            goal = " ".join(str(args.get("then_goal") or "").split())
+            if goal:
+                return (f"watch {args.get('app', '')}, then "
+                        f"{'run' if args.get('auto') else 'suggest'}: "
+                        f"{goal[:60]}{'…' if len(goal) > 60 else ''}")
             return f"watch {args.get('app', '')} for changes"
         if name == "unwatch_app":
             return f"stop watching {args.get('app', '')}"
@@ -174,26 +220,51 @@ class Registry:
                 or meeting_tools.describe(name, args)
                 or integration_tools.describe(name, args) or name)
 
-    def dispatch(self, name: str, args: dict, ctx: AgentContext) -> str:
+    def dispatch(self, name: str, args: dict, ctx: AgentContext, *,
+                 settle: bool = True) -> str:
+        """Run a tool. ``settle=False`` skips the pause after it, for a caller
+        that will not re-read the screen."""
         stop_ctl.check()
         spec = self._tools.get(name)
         if spec is None:
             return f"Unknown tool: {name}"
         if spec.handler is None:
             return f"Tool {name} has no handler."
+        # The last stop for every caller. The agent loop has a gate of its own, which knows
+        # the impact of the single call; here only that of the tool is known.
+        mode = mode_of(ctx)
+        if not mode_ctl.acts(mode) and mode_ctl.is_acting_call(
+                name, spec.impact, args if isinstance(args, dict) else {}):
+            return BACKSTOP.format(label=mode_ctl.LABELS[mode])
+        _set_next_settle(ctx, None)
         try:
-            return spec.handler(args, ctx)
+            result = spec.handler(args, ctx)
+            if not result.startswith(("ERROR", "Failed")):
+                background.follow_app(name, spec.impact, args, ctx)
         except stop_ctl.StopRequested:
             raise
+        except executor.Refused as e:
+            return str(e)
         except Exception as e:  # noqa: BLE001
             return f"ERROR running {name}: {e}"
+        override = getattr(ctx, "next_settle", None)
+        _set_next_settle(ctx, None)
+        pause = spec.settle if override is None else override
+        if (settle and pause > 0
+                and not result.startswith(("ERROR", "Failed", "Unknown tool"))):
+            self.settle_sleep(pause)
+        return result
 
 
 # ---- handlers ----
 
 def _h_get_screen_context(_args: dict, ctx: AgentContext) -> str:
+    borrower = executor.borrower_of(ctx)
+    if borrower is not None and borrower.working_app is not None:
+        return background.screen_context(ctx)
     data = ax.screen_context(capture_handles=True)
     ctx.elements = data["elements"]
+    ctx.elements_app = None
     if ctx.world is not None:
         ctx.world.elements = data["elements"]
         ctx.world.frontmost_app = data.get("frontmost_app", "")
@@ -203,9 +274,24 @@ def _h_get_screen_context(_args: dict, ctx: AgentContext) -> str:
             f"({data['element_count']} elements)\n{data['rendered']}")
 
 
-def _h_open_app(args: dict, _ctx: AgentContext) -> str:
-    res = app_ctl.open_app(args["name"])
-    time.sleep(1.0)
+def _app_window_ready(*names: str) -> bool:
+    """Is an app with one of ``names`` frontmost, with a window that can be read?"""
+    front = ax.frontmost_app()
+    if front.get("name", "").casefold() not in {name.casefold() for name in names}:
+        return False
+    return (ax.focused_window_title(front.get("pid", -1)) is not None
+            or ax.focused_window_frame() is not None)
+
+
+def _h_open_app(args: dict, ctx: AgentContext) -> str:
+    name = args["name"]
+    if executor.acting_borrower(ctx) is not None:
+        return background.open_app(name, ctx)
+    res = app_ctl.open_app(name)
+    # "chrome" opens Google Chrome. The app can also go by the name that was asked for.
+    names = {name, fast_router.resolve_app(name) or name}
+    # The caller re-reads the screen next, so the new app needs a window.
+    wait_until(lambda: _app_window_ready(*names), timeout=1.0, hold=0.2)
     return res
 
 
@@ -241,7 +327,8 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
     app = (args.get("app") or "").strip()
     idx = args.get("element_index")
     label = str(args.get("label") or "").strip()
-    if label and idx is not None and not app:
+    borrower = executor.acting_borrower(ctx)
+    if label and idx is not None and not app and borrower is None:
         from ..effectors import targeting
 
         current = targeting.current_label(int(idx), ctx.elements)
@@ -257,27 +344,35 @@ def _h_click(args: dict, ctx: AgentContext) -> str:
         except (KeyError, ValueError) as e:
             return f"ERROR: {e}"
         args = {**args, "x": x, "y": y, "space": "screen"}
+    if borrower is not None:
+        return background.click(args, ctx)
     if app:
-        return _background_click(app, args)
+        _set_next_settle(ctx, 0.0)  # AX works without the screen settling
+        return _background_click(app, args, ctx)
     if idx is not None and ax_actions.can_press(int(idx)) and not args.get("double"):
         if args.get("button", "left") == "left":
+            _set_next_settle(ctx, 0.0)
+            announce_element(ctx, pressable_elements(ctx), idx)
             return ax_actions.press_element(int(idx))
     x, y = _resolve_click_target(args, ctx)
+    if idx is None:
+        announce(ctx, x, y)
+    else:
+        announce_element(ctx, ctx.elements, idx)
     count = 2 if args.get("double") else 1
     if count == 1 and args.get("button", "left") == "left":
         # The Swift effector only does a plain left click at a point, so it
         # gets resolved coordinates (never a bare element_index).
         native = _try_native_effector("click", {"x": x, "y": y})
         if native:
-            time.sleep(0.2)
+            _set_next_settle(ctx, 0.2)
             return native
-    with executor.HID_LOCK:
+    with executor.hid_lock():
         kbd.click(x, y, button=args.get("button", "left"), count=count)
-    time.sleep(0.3)
     return f"Clicked at ({int(x)}, {int(y)})."
 
 
-def _background_click(app: str, args: dict) -> str:
+def _background_click(app: str, args: dict, ctx: Any = None) -> str:
     """AX-first background click; guarded focus-juggle fallback for x,y."""
     idx = args.get("element_index")
     if idx is not None:
@@ -298,6 +393,7 @@ def _background_click(app: str, args: dict) -> str:
         return (f"ERROR: background AXPress failed ({fallback_reason}) and no x,y "
                 f"for focus-switch fallback.")
     x, y = float(args["x"]), float(args["y"])
+    announce(ctx, x, y)
     try:
         executor.focused_action(
             info["pid"],
@@ -309,7 +405,9 @@ def _background_click(app: str, args: dict) -> str:
         return f"ERROR: {e}"
 
 
-def _h_type_text(args: dict, _ctx: AgentContext) -> str:
+def _h_type_text(args: dict, ctx: AgentContext) -> str:
+    if executor.acting_borrower(ctx) is not None:
+        return background.type_text(args, ctx)
     app = (args.get("app") or "").strip()
     if app:
         idx = args.get("element_index")
@@ -328,27 +426,27 @@ def _h_type_text(args: dict, _ctx: AgentContext) -> str:
         # Long or non-BMP text: paste (exact, fast), then restore the clipboard.
         from ..effectors import clipboard
 
-        with executor.HID_LOCK:
+        with executor.hid_lock():
             return clipboard.paste_text(text)
     native = _try_native_effector("type_text", args)
     if native:
         return native
-    with executor.HID_LOCK:
+    with executor.hid_lock():
         kbd.type_text(text)
     return f"Typed {len(text)} characters."
 
 
-def _h_press_key(args: dict, _ctx: AgentContext) -> str:
-    with executor.HID_LOCK:
-        kbd.press_key(args["key"], modifiers=args.get("modifiers"))
-    time.sleep(0.2)
+def _h_press_key(args: dict, ctx: AgentContext) -> str:
+    executor.borrow(ctx, lambda: kbd.press_key(args["key"], modifiers=args.get("modifiers")))
     return f"Pressed {args['key']}."
 
 
-def _h_get_app_context(args: dict, _ctx: AgentContext) -> str:
+def _h_get_app_context(args: dict, ctx: AgentContext) -> str:
     data = ax.app_context(args["app"])
     if data.get("error"):
         return f"ERROR: {data['error']}"
+    if executor.borrower_of(ctx) is not None:
+        background.remember_elements(data, ctx)
     state = "frontmost" if data.get("active") else "background"
     return (f"App: {data['app']} ({state}, {data['element_count']} elements)\n"
             f"{data['rendered']}")
@@ -447,55 +545,83 @@ def _browser_session(ctx: AgentContext):
     )
 
 
+def _in_browser(ctx: AgentContext, act: Callable[..., str]) -> str:
+    """Run ``act``. In Background it leaves the user's tabs where they are (``quiet=True``),
+    and where it has to open a tab or a window first it borrows."""
+    if executor.acting_borrower(ctx) is None:
+        return act()
+    if _browser_session(ctx).ensure_page_quietly() is not None:
+        return act(quiet=True)
+    return executor.borrow(ctx, act, needs_app=False, restore_pointer=False)
+
+
+def _show_in_browser(ctx: AgentContext, act: Callable[[], str]) -> str:
+    """Run ``act``, which brings a tab forward and with it maybe the whole browser."""
+    if not _browser_session(ctx).shown:
+        return act()
+    return executor.borrow_unlocked(ctx, act, needs_app=False, restore_pointer=False)
+
+
 def _h_browser_navigate(args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return (
             "Playwright not installed. Run: pip install playwright && "
             "playwright install chromium"
         )
-    return browser_fx.navigate(args["url"], headless=ctx.browser_headless,
-                               tab_id=args.get("tab_id"))
+    return _in_browser(ctx, partial(browser_fx.navigate, args["url"],
+                                    headless=ctx.browser_headless, tab_id=args.get("tab_id")))
 
 
 def _h_browser_click(args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.click(args["selector"], tab_id=args.get("tab_id"))
+    return _in_browser(ctx, partial(browser_fx.click, args["selector"],
+                                    tab_id=args.get("tab_id")))
 
 
 def _h_browser_fill(args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.fill(args["selector"], args["text"], tab_id=args.get("tab_id"))
+    return _in_browser(ctx, partial(browser_fx.fill, args["selector"], args["text"],
+                                    tab_id=args.get("tab_id")))
+
+
+def _quiet(ctx: AgentContext) -> bool:
+    """Reading changes what the user sees of the browser in Drive only: elsewhere no tab
+    comes forward or opens for it."""
+    return mode_of(ctx) != "drive"
 
 
 def _h_browser_get_text(args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.get_text(args["selector"], tab_id=args.get("tab_id"))
+    return browser_fx.get_text(args["selector"], tab_id=args.get("tab_id"),
+                               quiet=_quiet(ctx))
 
 
 def _h_browser_tabs(_args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.list_tabs()
+    return browser_fx.list_tabs(quiet=_quiet(ctx))
 
 
 def _h_browser_activate_tab(args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.activate_tab(int(args["tab_id"]))
+    return _show_in_browser(ctx, lambda: browser_fx.activate_tab(int(args["tab_id"])))
 
 
 def _h_browser_new_tab(args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():
         return "Playwright not installed."
-    return browser_fx.new_tab(args.get("url"))
+    return _show_in_browser(ctx, lambda: browser_fx.new_tab(args.get("url")))
 
 
 def _h_browser_attach(_args: dict, ctx: AgentContext) -> str:
     from ..effectors import chrome_launcher
-    result = chrome_launcher.launch_with_debug_port()
+    result = executor.borrow_unlocked(ctx, chrome_launcher.launch_with_debug_port,
+                                      needs_app=False, restore_pointer=False,
+                                      brings="com.google.Chrome")
     # Switch this run's session to CDP mode so subsequent browser_* attach.
     ctx.browser_attach_mode = "cdp"
     browser_fx.close_session()
@@ -505,18 +631,20 @@ def _h_browser_attach(_args: dict, ctx: AgentContext) -> str:
 def _h_browser_screenshot(_args: dict, ctx: AgentContext) -> str:
     if not _browser_session(ctx).available():  # prime singleton in the right attach mode
         return "Playwright not installed."
-    path = browser_fx.screenshot()
+    path = browser_fx.screenshot(quiet=_quiet(ctx))
     return path
 
 
-def _h_computer_use_step(args: dict, _ctx: AgentContext) -> str:
+def _h_computer_use_step(args: dict, ctx: AgentContext) -> str:
     from ..core.config import load_config
     from ..effectors import computer_use
     key = load_config(validate=False).anthropic_api_key
     if not key:
         return "ERROR: computer_use_step needs ANTHROPIC_API_KEY."
+    if executor.acting_borrower(ctx) is not None:
+        return computer_use.computer_use_step(args["instruction"], api_key=key, ctx=ctx)
     try:
-        return computer_use.computer_use_step(args["instruction"], api_key=key)
+        return computer_use.computer_use_step(args["instruction"], api_key=key, ctx=ctx)
     except Exception as e:  # noqa: BLE001
         return f"ERROR: computer-use failed: {e}"
 
@@ -525,24 +653,35 @@ def _h_finish(args: dict, _ctx: AgentContext) -> str:
     return args.get("message", "Done.")
 
 
-def _h_run_applescript(args: dict, _ctx: AgentContext) -> str:
-    return ascript.run_applescript(args["source"]).summary()
+def _borrow_script(ctx: AgentContext, script: Callable[[], str], app: str | None = None) -> str:
+    """Run a script that can bring an app forward, in Background as one borrow. ``app``: the
+    bundle id of the one it works in, which is the working app from then on."""
+    res = executor.borrow_unlocked(ctx, script, needs_app=False, restore_pointer=False,
+                                   brings=app)
+    borrower = executor.borrower_of(ctx)
+    if borrower is not None and app and not res.startswith("AppleScript error"):
+        borrower.set_working_app(background.running_app(app))
+    return res
 
 
-def _h_finder_go_to(args: dict, _ctx: AgentContext) -> str:
-    return ascript.finder_go_to(args["path"])
+def _h_run_applescript(args: dict, ctx: AgentContext) -> str:
+    return _borrow_script(ctx, lambda: ascript.run_applescript(args["source"]).summary())
 
 
-def _h_safari_open_url(args: dict, _ctx: AgentContext) -> str:
-    return ascript.safari_open_url(args["url"])
+def _h_finder_go_to(args: dict, ctx: AgentContext) -> str:
+    return _borrow_script(ctx, lambda: ascript.finder_go_to(args["path"]), "com.apple.finder")
 
 
-def _h_mail_compose(args: dict, _ctx: AgentContext) -> str:
-    return ascript.mail_compose(
+def _h_safari_open_url(args: dict, ctx: AgentContext) -> str:
+    return _borrow_script(ctx, lambda: ascript.safari_open_url(args["url"]), "com.apple.Safari")
+
+
+def _h_mail_compose(args: dict, ctx: AgentContext) -> str:
+    return _borrow_script(ctx, lambda: ascript.mail_compose(
         to=args.get("to", ""),
         subject=args.get("subject", ""),
         body=args.get("body", ""),
-    )
+    ), "com.apple.mail")
 
 
 def _h_delegate_to_coder(args: dict, _ctx: AgentContext) -> str:
@@ -621,6 +760,7 @@ def build_default_registry() -> Registry:
             permission="input",
             impact="reversible",
             handler=_h_click,
+            settle=0.3,
         ),
         ToolSpec(
             name="type_text",
@@ -709,6 +849,7 @@ def build_default_registry() -> Registry:
             permission="input",
             impact="reversible",
             handler=_h_press_key,
+            settle=0.2,
         ),
         ToolSpec(
             name="run_shell",

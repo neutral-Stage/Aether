@@ -48,7 +48,10 @@ class GuideSession:
                  detector_factory: Callable[[GuideStep], Detector] = Detector,
                  resolve: Callable[[GuideStep], Target | None] = resolve_target,
                  clicks: ClickWatcher | None = None,
-                 poll: float = 0.3, step_timeout: float = 300.0) -> None:
+                 poll: float = 0.3, step_timeout: float = 300.0,
+                 stop_generation: int | None = None) -> None:
+        """``stop_generation``: the number of the latest STOP that is not meant for this guide.
+        By default that of the latest one so far."""
         self.id = uuid.uuid4().hex[:12]
         self.goal = goal
         self.steps = steps
@@ -60,7 +63,14 @@ class GuideSession:
         self._clicks = clicks
         self._poll = poll
         self._step_timeout = step_timeout
+        self._stop_generation = (stop_ctl.generation() if stop_generation is None
+                                 else stop_generation)
         self._commands: asyncio.Queue[str] = asyncio.Queue()
+
+    def _stopped(self) -> bool:
+        """Whether a STOP came since the guide began. The flag alone does not say: it can still
+        be on for a task that was stopped before."""
+        return stop_ctl.generation() != self._stop_generation
 
     def state(self) -> dict[str, Any]:
         return {"guide_id": self.id, "goal": self.goal, "status": self.status,
@@ -68,7 +78,7 @@ class GuideSession:
                 "steps": [s.as_dict() for s in self.steps]}
 
     def control(self, action: str) -> bool:
-        if action not in ACTIONS or self.status not in ("running", "paused"):
+        if action not in ACTIONS or self.status not in ("ready", "running", "paused"):
             return False
         self._commands.put_nowait(action)
         return True
@@ -84,11 +94,14 @@ class GuideSession:
             while 0 <= self.index < len(self.steps):
                 step = self.steps[self.index]
                 target = await asyncio.to_thread(self._resolve, step)
-                await self._emit_async({
-                    "type": "guide_step", "index": self.index, "total": len(self.steps),
-                    "say": step.say, "done_when": step.done_when,
-                    "target": target.as_dict() if target else None})
-                outcome = await self._wait(step)
+                if self._stopped():     # show nothing more
+                    outcome = "stop"
+                else:
+                    await self._emit_async({
+                        "type": "guide_step", "index": self.index, "total": len(self.steps),
+                        "say": step.say, "done_when": step.done_when,
+                        "target": target.as_dict() if target else None})
+                    outcome = await self._wait(step)
                 if outcome in ("done", "next", "skip"):
                     self.index += 1
                 elif outcome == "back":
@@ -132,7 +145,7 @@ class GuideSession:
         started = since = time.monotonic()
         clicks_seen = bool(self._clicks and self._clicks.running)
         while True:
-            if stop_ctl.is_set():
+            if self._stopped():
                 return "stop"
             cmd = await self._next_command(self._poll)
             if cmd:
@@ -140,7 +153,7 @@ class GuideSession:
             if time.monotonic() - started > self._step_timeout:
                 self.status = "paused"
                 while True:                       # wait for the user to say what to do
-                    if stop_ctl.is_set():
+                    if self._stopped():
                         return "stop"
                     cmd = await self._next_command(0.5)
                     if cmd:

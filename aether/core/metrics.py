@@ -28,7 +28,14 @@ LATENCY_BUDGETS_MS: dict[str, float] = {
     "stop_latency_ms": 200.0,
     "voice_rtt_ms": 800.0,     # NFR-1 p50 target
     "first_audio_ms": 400.0,   # time to first spoken byte
+    "instant_ms": 100.0,       # instant command: text to its last action dispatched
 }
+
+# The histograms and counters that show how quick a task feels (docs/SPEED.md). ``snapshot()``
+# lists them under "speed", with a count of 0 until something is recorded.
+SPEED_HISTOGRAMS = ("first_action_ms", "instant_ms", "agent_init_ms",
+                    "model_first_token_ms", "model_total_ms")
+SPEED_COUNTERS = ("early_actions", "stable_prompt_steps")
 
 # Estimated LLM prices in USD per 1K tokens (input, output). ESTIMATES ONLY —
 # token counts from providers can differ from billed amounts; cache/tiered
@@ -309,6 +316,7 @@ class MetricsCollector:
                     for r in self._in_progress.values()
                 ],
                 "recent_runs": runs,
+                "speed": self._speed_locked(),
                 "latency_budgets_ms": LATENCY_BUDGETS_MS,
                 "slow_warnings": self._counters.get("slow_path_warnings", 0),
                 "provider_costs": {
@@ -320,6 +328,16 @@ class MetricsCollector:
                 "fleet": self._fleet_snapshot(),
             }
 
+
+    def _speed_locked(self) -> dict[str, dict[str, Any]]:
+        speed: dict[str, dict[str, Any]] = {}
+        for name in SPEED_HISTOGRAMS:
+            values = self._histograms.get(name, [])
+            speed[name] = {"count": len(values), "p50": _percentile(values, 50),
+                           "p95": _percentile(values, 95)}
+        for name in SPEED_COUNTERS:
+            speed[name] = {"count": self._counters.get(name, 0), "p50": None, "p95": None}
+        return speed
 
     def _fleet_snapshot(self) -> dict[str, Any]:
         snap: dict[str, Any] = {

@@ -39,6 +39,9 @@ struct ChatMessage: Identifiable, Equatable {
     var steps: [ChatStep] = []
     /// For a reply: the request it answers (Retry sends it again).
     var goal = ""
+    /// Where that request came from, for Retry. Unless this app knows better, not the keyboard:
+    /// a stored conversation can be that of a trigger, or of something said.
+    var origin: GoalOrigin = .auto
     /// What the model is saying while it works (streamed), per step.
     var narration = ""
     var narrationStep = -1
@@ -55,13 +58,24 @@ struct ChatTranscript: Equatable {
 
     var isWorking: Bool { messages.contains { $0.status == .working } }
 
-    mutating func send(_ goal: String) {
+    mutating func send(_ goal: String, origin: GoalOrigin = .auto) {
         messages.append(ChatMessage(role: .user, text: goal))
-        messages.append(ChatMessage(role: .assistant, text: "", status: .working, goal: goal))
+        messages.append(ChatMessage(role: .assistant, text: "", status: .working, goal: goal,
+                                    origin: origin))
     }
 
     mutating func note(_ text: String) {
         messages.append(ChatMessage(role: .note, text: text))
+    }
+
+    /// The answer to a mode command that was typed while a task runs. The reply that is being
+    /// worked on is the task's, so this one is a note.
+    mutating func noteAnswer(_ event: SidecarEvent) {
+        switch event {
+        case .done(let result, _): note(result)
+        case .error(let message): note(message)
+        default: break
+        }
     }
 
     mutating func apply(_ event: SidecarEvent) {
@@ -76,14 +90,18 @@ struct ChatTranscript: Equatable {
             messages[i].narration += text
         case .step(let payload):
             applyStep(payload, at: i)
-        case let .confirmRequest(_, description, _):
+        case let .confirmRequest(_, description, _, _):
             messages[i].waitingOn = "Waiting for your OK: \(description)"
         case .draftRequest:
             messages[i].waitingOn = "Waiting for you to check the draft before it goes out"
         case let .question(_, question, _):
             messages[i].waitingOn = "Waiting for your answer: \(question)"
         case let .done(result, _):
-            finish(i, text: result, status: .done)
+            if result.isEmpty && messages[i].steps.isEmpty && messages[i].narration.isEmpty {
+                messages.remove(at: i)     // an instant command: nothing to say or show
+            } else {
+                finish(i, text: result, status: .done)
+            }
         case .error(let message):
             finish(i, text: message, status: .failed)
         case .stopped:

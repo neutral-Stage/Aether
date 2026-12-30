@@ -13,9 +13,12 @@ import subprocess
 import time
 from typing import TYPE_CHECKING
 
+from ..core import mode as mode_ctl
 from ..effectors import clipboard, executor, files, menus, system, windows
 from ..effectors import input as kbd
+from ..effectors.announcing import announce, announce_element
 from ..perception import accessibility as ax
+from . import background
 
 if TYPE_CHECKING:
     from .registry import AgentContext, ToolSpec
@@ -37,6 +40,16 @@ def _point(args: dict, ctx: "AgentContext", prefix: str = "") -> tuple[float, fl
     return None
 
 
+def _announce(point: tuple[float, float], args: dict, ctx: "AgentContext",
+              prefix: str = "") -> None:
+    """Announce a point that ``_point`` gave, with its element's size when it is one."""
+    idx = args.get(f"{prefix}index", args.get("element_index") if not prefix else None)
+    if idx is not None:
+        announce_element(ctx, ctx.elements, idx)
+    else:
+        announce(ctx, *point)
+
+
 def _h_scroll(args: dict, ctx: "AgentContext") -> str:
     direction = str(args.get("direction", "down")).lower()
     amount = max(1, min(int(args.get("amount") or 5), 50))
@@ -44,36 +57,56 @@ def _h_scroll(args: dict, ctx: "AgentContext") -> str:
     dx = {"left": amount, "right": -amount}.get(direction, 0)
     if not (dx or dy):
         return "ERROR: direction must be up, down, left or right."
+    in_background = executor.acting_borrower(ctx) is not None
+    if in_background:
+        background.check_aim(args, ctx)
     pt = _point(args, ctx)
-    if pt is None:
-        frame = ax.focused_window_frame()
+    known = pt is not None
+
+    def aim_at_window() -> None:
+        nonlocal pt
+        frame = ax.focused_window_frame() if pt is None else None
         if frame:
             pt = (frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0)
-    with executor.HID_LOCK:
+
+    def scroll() -> None:
+        if in_background:       # only now is the right window in front
+            aim_at_window()
+            if pt and not known:
+                _announce(pt, args, ctx)
         kbd.scroll(dx=dx, dy=dy, x=pt[0] if pt else None, y=pt[1] if pt else None)
-    time.sleep(0.25)
+
+    if not in_background:
+        aim_at_window()
+    if pt:
+        _announce(pt, args, ctx)
+    executor.borrow(ctx, scroll)
     where = f" at ({int(pt[0])},{int(pt[1])})" if pt else ""
     return f"Scrolled {direction} {amount} lines{where}. Call get_screen_context to see the result."
 
 
 def _h_drag(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is not None:
+        background.check_aim(args, ctx, "from_", "to_")
     start = _point(args, ctx, "from_")
     end = _point(args, ctx, "to_")
     if start is None or end is None:
         return "ERROR: drag needs from_index or from_x/from_y, and to_index or to_x/to_y."
     duration = max(0.1, min(float(args.get("duration") or 0.5), 3.0))
-    with executor.HID_LOCK:
-        kbd.drag(start[0], start[1], end[0], end[1], duration=duration)
-    time.sleep(0.3)
+    _announce(start, args, ctx, "from_")
+    executor.borrow(ctx, lambda: kbd.drag(start[0], start[1], end[0], end[1],
+                                          duration=duration))
     return (f"Dragged ({int(start[0])},{int(start[1])}) → ({int(end[0])},{int(end[1])}).")
 
 
 def _h_hover(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is not None:
+        background.check_aim(args, ctx)
     pt = _point(args, ctx)
     if pt is None:
         return "ERROR: hover needs element_index or x, y."
-    with executor.HID_LOCK:
-        kbd.hover(pt[0], pt[1])
+    _announce(pt, args, ctx)
+    executor.borrow(ctx, lambda: kbd.hover(pt[0], pt[1]), restore_pointer=False)
     time.sleep(max(0.2, min(float(args.get("seconds") or 0.8), 5.0)))
     return f"Hovering at ({int(pt[0])},{int(pt[1])})."
 
@@ -126,11 +159,15 @@ def _h_list_dir(args: dict, _ctx: "AgentContext") -> str:
                           show_hidden=bool(args.get("show_hidden", False)))
 
 
-def _h_open_path(args: dict, _ctx: "AgentContext") -> str:
+def _h_open_path(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is not None:
+        return background.open_path(args["path"], args.get("app"), ctx)
     return system.open_path(args["path"], app=args.get("app"))
 
 
-def _h_open_url(args: dict, _ctx: "AgentContext") -> str:
+def _h_open_url(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is not None:
+        return background.open_url(args["url"], ctx)
     return system.open_url(args["url"])
 
 
@@ -147,21 +184,28 @@ def _h_clipboard_set(args: dict, _ctx: "AgentContext") -> str:
     return f"Copied {len(str(args.get('text', '')))} characters to the clipboard."
 
 
-def _h_menu_item(args: dict, _ctx: "AgentContext") -> str:
-    res = menus.press_menu_item(args["path"], app=args.get("app"))
-    time.sleep(0.4)
-    return res
+def _h_menu_item(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is not None:
+        return menus.press_menu_item(args["path"], app=background.target_app(args, ctx)["name"],
+                                     ctx=ctx)
+    return menus.press_menu_item(args["path"], app=args.get("app"))
 
 
-def _h_list_menus(args: dict, _ctx: "AgentContext") -> str:
-    return menus.list_menus(app=args.get("app"), menu=args.get("menu"),
+def _h_list_menus(args: dict, ctx: "AgentContext") -> str:
+    app, borrower = args.get("app"), executor.borrower_of(ctx)
+    if not app and borrower is not None and borrower.working_app is not None:
+        app = borrower.working_app["name"]
+    return menus.list_menus(app=app, menu=args.get("menu"),
                             depth=2 if args.get("menu") else 1)
 
 
-def _h_focus_window(args: dict, _ctx: "AgentContext") -> str:
-    res = windows.focus_window(args["app"], title_contains=args.get("title_contains"))
-    time.sleep(0.4)
-    return res
+def _h_focus_window(args: dict, ctx: "AgentContext") -> str:
+    if executor.acting_borrower(ctx) is None:
+        return windows.focus_window(args["app"], title_contains=args.get("title_contains"))
+    app = background.running_app(args["app"])
+    if app is None:
+        return background.open_app(args["app"], ctx)
+    return windows.focus_window(app["name"], title_contains=args.get("title_contains"), ctx=ctx)
 
 
 def _h_set_window_frame(args: dict, _ctx: "AgentContext") -> str:
@@ -170,8 +214,14 @@ def _h_set_window_frame(args: dict, _ctx: "AgentContext") -> str:
         height=args.get("height"), title_contains=args.get("title_contains"))
 
 
-def _h_get_selected_text(_args: dict, _ctx: "AgentContext") -> str:
-    text = system.get_selected_text()
+def _h_get_selected_text(_args: dict, ctx: "AgentContext") -> str:
+    from .registry import mode_of
+
+    # The fallback presses ⌘C, which is acting.
+    if executor.acting_borrower(ctx) is None:
+        text = system.get_selected_text(copy_fallback=mode_ctl.acts(mode_of(ctx)))
+    else:
+        text = system.get_selected_text(ctx=ctx, pid=background.target_app({}, ctx)["pid"])
     if not text:
         return "Nothing is selected (or the focused field does not expose a selection)."
     shown = text if len(text) <= 4000 else text[:4000] + "\n…(truncated)"
@@ -182,11 +232,13 @@ def _h_notify(args: dict, _ctx: "AgentContext") -> str:
     return system.notify(str(args.get("title") or "Aether"), str(args.get("message", "")))
 
 
-def _h_quit_app(args: dict, _ctx: "AgentContext") -> str:
+def _h_quit_app(args: dict, ctx: "AgentContext") -> str:
     name = str(args.get("name") or "").strip()
     if not name:
         return "ERROR: name is required."
-    return system.quit_app(name)
+    # The next app comes forward when the front one quits, and one with unsaved work asks.
+    return executor.borrow_unlocked(ctx, lambda: system.quit_app(name), needs_app=False,
+                                    restore_pointer=False)
 
 
 def _h_set_volume(args: dict, _ctx: "AgentContext") -> str:
@@ -211,12 +263,15 @@ def _h_shortcuts_list(_args: dict, _ctx: "AgentContext") -> str:
     return f"{len(names)} Shortcuts:\n" + "\n".join(names[:200])
 
 
-def _h_shortcuts_run(args: dict, _ctx: "AgentContext") -> str:
+def _h_shortcuts_run(args: dict, ctx: "AgentContext") -> str:
     name = str(args.get("name") or "").strip()
     if not name:
         return "ERROR: name is required."
     try:
-        return system.run_shortcut(name, args.get("input"))
+        # Like a script, it can do anything to the screen.
+        return executor.borrow_unlocked(
+            ctx, lambda: system.run_shortcut(name, args.get("input")), needs_app=False,
+            restore_pointer=False)
     except (OSError, subprocess.SubprocessError) as e:
         return f"ERROR: {e}"
 
@@ -225,6 +280,14 @@ def _h_agent_only(_args: dict, _ctx: "AgentContext") -> str:
     # batch_actions and ask_user are run by the agent loop itself (each batched
     # action goes through the policy gate; questions go to the app's panel).
     return "ERROR: this tool is only available inside an agent run."
+
+
+START_GUIDE_REFUSED = "ERROR: start_guide only works inside a Guide mode task."
+
+
+def _h_start_guide(_args: dict, _ctx: "AgentContext") -> str:
+    # Run by the agent loop, which has the sidecar's way to start a guide.
+    return START_GUIDE_REFUSED
 
 
 def needs_paste(text: str) -> bool:
@@ -277,10 +340,16 @@ def describe(name: str, args: dict) -> str | None:
     if name == "shortcuts_run":
         return f"run the shortcut '{str(args.get('name', ''))[:50]}'"
     if name == "batch_actions":
-        n = len(args.get("actions") or []) if isinstance(args.get("actions"), list) else 0
-        return f"{n} actions in a row"
+        from ..core.batch_stream import leading_items
+        from ..core.llm import INVALID_ARGS_KEY
+
+        broken_text = args.get(INVALID_ARGS_KEY)
+        items, _ = leading_items(args if broken_text is None else str(broken_text))
+        return f"{len(items)} actions in a row"
     if name == "ask_user":
         return f"ask: {str(args.get('question', ''))[:60]}"
+    if name == "start_guide":
+        return f"start a guide: {str(args.get('goal') or '')[:60]}"
     if name == "quit_app":
         return f"quit {args.get('name', '')}"
     if name == "set_volume":
@@ -306,7 +375,8 @@ def specs() -> list["ToolSpec"]:
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                 "amount": {"type": "integer", "description": "lines, default 5"},
                 **point}, "required": ["direction"]},
-            permission="input", impact="reversible", handler=_h_scroll),
+            permission="input", impact="reversible", handler=_h_scroll,
+            settle=0.25),
         ToolSpec(
             name="drag",
             description=("Drag from one element/point to another (move files, reorder, "
@@ -316,7 +386,8 @@ def specs() -> list["ToolSpec"]:
                 "from_y": {"type": "number"}, "to_index": {"type": "integer"},
                 "to_x": {"type": "number"}, "to_y": {"type": "number"},
                 "duration": {"type": "number"}}},
-            permission="input", impact="reversible", handler=_h_drag),
+            permission="input", impact="reversible", handler=_h_drag,
+            settle=0.3),
         ToolSpec(
             name="hover",
             description="Move the pointer over an element without clicking (tooltips, hover menus).",
@@ -385,7 +456,8 @@ def specs() -> list["ToolSpec"]:
             json_schema={"type": "object", "properties": {
                 "path": {"type": "string", "description": "'Menu > Item > Subitem'"},
                 "app": {"type": "string"}}, "required": ["path"]},
-            permission="input", impact="reversible", handler=_h_menu_item),
+            permission="input", impact="reversible", handler=_h_menu_item,
+            settle=0.4),
         ToolSpec(
             name="list_menus",
             description=("List an app's menus, or one menu's items with their keyboard "
@@ -399,7 +471,8 @@ def specs() -> list["ToolSpec"]:
             json_schema={"type": "object", "properties": {
                 "app": {"type": "string"}, "title_contains": {"type": "string"}},
                 "required": ["app"]},
-            permission="input", impact="reversible", handler=_h_focus_window),
+            permission="input", impact="reversible", handler=_h_focus_window,
+            settle=0.4),
         ToolSpec(
             name="set_window_frame",
             description="Move and/or resize an app's window (screen points).",
@@ -472,4 +545,13 @@ def specs() -> list["ToolSpec"]:
                 "options": {"type": "array", "items": {"type": "string"}, "maxItems": 6}},
                 "required": ["question"]},
             permission="none", impact="read", handler=_h_agent_only),
+        ToolSpec(
+            name="start_guide",
+            description=("Guide the user through a task on their own screen: Aether points at "
+                         "each step and waits for the user to do it. Use when the user wants "
+                         "something done; answer questions yourself. This ends your turn."),
+            # The loop checks the goal itself, so that a missing and a blank one get one answer.
+            json_schema={"type": "object", "properties": {
+                "goal": {"type": "string", "description": "what the user wants done"}}},
+            permission="none", impact="read", handler=_h_start_guide),
     ]
